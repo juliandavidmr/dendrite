@@ -1,0 +1,11 @@
+[package]
+name = "notes-sync"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+notes-domain.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+uuid = { workspace = true, features = ["serde"] }
