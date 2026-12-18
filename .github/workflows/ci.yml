@@ -12,9 +12,12 @@ jobs:
       - uses: actions/checkout@v5
       - name: Install toolchain
         run: |
-          rustup toolchain install 1.96.0 --profile minimal --target wasm32-unknown-unknown
+          rustup toolchain install 1.96.0 --profile minimal
           rustup override set 1.96.0
           xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo check --locked --workspace
       - run: cargo test --locked --workspace
       - run: cargo xtask layers
-      - run: cargo check --locked --target wasm32-unknown-unknown -p notes-domain -p notes-eval -p notes-graph -p notes-web
+      - run: cargo check --locked --target wasm32-unknown-unknown -p notes-domain -p notes-eval -p notes-graph -p notes-ai -p notes-web
+      - run: cargo run --locked --release -p notes-graph --example dirty_invalidation
