@@ -50,6 +50,94 @@ const PROVIDERS: [(Kind, &str); 10] = [
     (Kind::Cli(DesktopCli::OpenCode), "OpenCode CLI"),
 ];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReasoningEffort {
+    Default,
+    Low,
+    Medium,
+    High,
+}
+
+const REASONING_EFFORTS: [(ReasoningEffort, &str); 4] = [
+    (ReasoningEffort::Default, "Default"),
+    (ReasoningEffort::Low, "Low (fastest)"),
+    (ReasoningEffort::Medium, "Medium"),
+    (ReasoningEffort::High, "High"),
+];
+
+impl ReasoningEffort {
+    fn from_label(label: &str) -> Self {
+        REASONING_EFFORTS
+            .iter()
+            .find(|(_, candidate)| *candidate == label)
+            .map_or(Self::Default, |(effort, _)| *effort)
+    }
+
+    fn index(self) -> usize {
+        REASONING_EFFORTS
+            .iter()
+            .position(|(effort, _)| *effort == self)
+            .unwrap_or(0)
+    }
+
+    fn to_extra_args(self, cli: DesktopCli) -> Vec<String> {
+        let level = match self {
+            Self::Default => return Vec::new(),
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        };
+        match cli {
+            DesktopCli::Codex => vec![
+                "-c".into(),
+                format!("model_reasoning_effort=\"{level}\""),
+            ],
+            DesktopCli::Grok => vec!["--effort".into(), level.into()],
+            DesktopCli::Claude | DesktopCli::OpenCode => Vec::new(),
+        }
+    }
+
+    fn from_extra_args(cli: DesktopCli, extra_args: &[String]) -> Self {
+        let parse_level = |value: &str| match value.trim().trim_matches('"') {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        };
+        match cli {
+            DesktopCli::Codex => {
+                for pair in extra_args.windows(2) {
+                    if pair[0] == "-c"
+                        && let Some(raw) = pair[1].strip_prefix("model_reasoning_effort=")
+                        && let Some(effort) = parse_level(raw)
+                    {
+                        return effort;
+                    }
+                }
+                Self::Default
+            }
+            DesktopCli::Grok => {
+                for pair in extra_args.windows(2) {
+                    if pair[0] == "--effort"
+                        && let Some(effort) = parse_level(&pair[1])
+                    {
+                        return effort;
+                    }
+                }
+                for arg in extra_args {
+                    if let Some(raw) = arg.strip_prefix("--effort=")
+                        && let Some(effort) = parse_level(raw)
+                    {
+                        return effort;
+                    }
+                }
+                Self::Default
+            }
+            DesktopCli::Claude | DesktopCli::OpenCode => Self::Default,
+        }
+    }
+}
+
 fn preset_models(kind: Kind) -> &'static [&'static str] {
     match kind {
         Kind::Fallback | Kind::Cloud(CloudProviderKind::OpenAiCompatible) => &[],
@@ -141,6 +229,7 @@ pub(super) struct Settings {
     custom_model: bool,
     provider_select: Entity<Dropdown>,
     model_select: Entity<Dropdown>,
+    effort_select: Entity<Dropdown>,
     endpoint: InputEntity,
     model: InputEntity,
     key: InputEntity,
@@ -164,6 +253,18 @@ impl Settings {
         });
         let model_select =
             cx.new(|cx| SelectState::new(SearchableVec::new(Vec::new()), None, window, cx));
+        let effort_items = REASONING_EFFORTS
+            .iter()
+            .map(|(_, label)| SharedString::from(*label))
+            .collect::<Vec<_>>();
+        let effort_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(effort_items),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
 
         let subscriptions = vec![
             cx.subscribe_in(
@@ -209,6 +310,7 @@ impl Settings {
             custom_model: false,
             provider_select,
             model_select,
+            effort_select,
             endpoint: field("Provider endpoint URL", window, cx),
             model: field("Enter custom model name", window, cx),
             sync_key: cx.new(|cx| {
@@ -312,13 +414,22 @@ impl Editor {
         }
     }
 
+    fn selected_effort(&self, cx: &Context<Self>) -> ReasoningEffort {
+        self.settings
+            .effort_select
+            .read(cx)
+            .selected_value()
+            .map(|value| ReasoningEffort::from_label(value.as_ref()))
+            .unwrap_or(ReasoningEffort::Default)
+    }
+
     fn load_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let config = &self.state.settings;
         let route = match self.settings.task {
             Some(task) => config.routes.get(&task),
             None => config.default_provider.as_ref(),
         };
-        let (kind, endpoint, model, key, enabled) = match route {
+        let (kind, endpoint, model, key, enabled, effort) = match route {
             Some(ProviderConfig::CloudByok {
                 kind,
                 endpoint,
@@ -331,6 +442,7 @@ impl Editor {
                 model.clone(),
                 api_key_env.clone(),
                 false,
+                ReasoningEffort::Default,
             ),
             Some(ProviderConfig::Ollama {
                 endpoint,
@@ -342,13 +454,19 @@ impl Editor {
                 model.clone(),
                 String::new(),
                 *enabled,
+                ReasoningEffort::Default,
             ),
-            Some(ProviderConfig::DesktopCli { cli, model, .. }) => (
+            Some(ProviderConfig::DesktopCli {
+                cli,
+                model,
+                extra_args,
+            }) => (
                 Kind::Cli(*cli),
                 String::new(),
                 model.clone().unwrap_or_default(),
                 String::new(),
                 false,
+                ReasoningEffort::from_extra_args(*cli, extra_args),
             ),
             None => (
                 Kind::Fallback,
@@ -356,6 +474,7 @@ impl Editor {
                 String::new(),
                 String::new(),
                 false,
+                ReasoningEffort::Default,
             ),
         };
         self.settings.provider = kind;
@@ -366,6 +485,9 @@ impl Editor {
             .map(IndexPath::new);
         self.settings.provider_select.update(cx, |select, cx| {
             select.set_selected_index(provider_index, window, cx);
+        });
+        self.settings.effort_select.update(cx, |select, cx| {
+            select.set_selected_index(Some(IndexPath::new(effort.index())), window, cx);
         });
         for (input, value) in [
             (&self.settings.endpoint, endpoint),
@@ -407,6 +529,9 @@ impl Editor {
             .key
             .update(cx, |input, cx| input.set_value(key, window, cx));
         self.sync_model_select(kind, None, false, window, cx);
+        self.settings.effort_select.update(cx, |select, cx| {
+            select.set_selected_index(Some(IndexPath::new(0)), window, cx);
+        });
         cx.notify();
     }
 
@@ -444,7 +569,7 @@ impl Editor {
             Kind::Cli(cli) => Some(ProviderConfig::DesktopCli {
                 cli,
                 model: (!model.is_empty() && model != "default").then_some(model),
-                extra_args: vec![],
+                extra_args: self.selected_effort(cx).to_extra_args(cli),
             }),
             _ => {
                 self.status = "Enter a valid endpoint, model, and API key environment variable where required.".into();
@@ -686,6 +811,15 @@ impl Editor {
                         )
                     })
                     .when(
+                        matches!(
+                            form.provider,
+                            Kind::Cli(DesktopCli::Codex | DesktopCli::Grok)
+                        ),
+                        |section| {
+                            section.child(labeled_select("Reasoning effort", &form.effort_select))
+                        },
+                    )
+                    .when(
                         matches!(form.provider, Kind::Cloud(_) | Kind::Ollama),
                         |section| section.child(labeled_field("Endpoint URL", &form.endpoint)),
                     )
@@ -850,4 +984,39 @@ fn labeled_select(label: &'static str, select: &Entity<Dropdown>) -> gpui::Div {
                 .child(label),
         )
         .child(Select::new(select).small())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_effort_round_trips_for_codex_and_grok() {
+        for effort in [
+            ReasoningEffort::Default,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+        ] {
+            let codex_args = effort.to_extra_args(DesktopCli::Codex);
+            assert_eq!(
+                ReasoningEffort::from_extra_args(DesktopCli::Codex, &codex_args),
+                effort
+            );
+            let grok_args = effort.to_extra_args(DesktopCli::Grok);
+            assert_eq!(
+                ReasoningEffort::from_extra_args(DesktopCli::Grok, &grok_args),
+                effort
+            );
+        }
+        assert_eq!(
+            ReasoningEffort::Low.to_extra_args(DesktopCli::Codex),
+            vec!["-c", "model_reasoning_effort=\"low\""]
+        );
+        assert_eq!(
+            ReasoningEffort::High.to_extra_args(DesktopCli::Grok),
+            vec!["--effort", "high"]
+        );
+        assert!(ReasoningEffort::Low.to_extra_args(DesktopCli::Claude).is_empty());
+    }
 }

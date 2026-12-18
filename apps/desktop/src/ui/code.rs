@@ -25,11 +25,7 @@ impl Editor {
                         CodeLanguage::JavaScript => "JavaScript",
                         CodeLanguage::Bash => "Bash (not sandboxed)",
                     };
-                    let revision = self
-                        .state
-                        .note
-                        .as_ref()
-                        .map(|note| (note.id, note.sync.revision));
+                    let note_id = self.state.note.as_ref().map(|note| note.id);
                     let result = self.code_output.get(&id);
                     div()
                         .bg(theme::paper_2())
@@ -101,10 +97,8 @@ impl Editor {
                                                             .state
                                                             .note
                                                             .as_ref()
-                                                            .map(|note| {
-                                                                (note.id, note.sync.revision)
-                                                            })
-                                                            != revision
+                                                            .map(|note| note.id)
+                                                            != note_id
                                                     {
                                                         return;
                                                     }

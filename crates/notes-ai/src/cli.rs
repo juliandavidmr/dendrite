@@ -1,9 +1,24 @@
 use std::{
     io,
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
 };
 
 use crate::{AiError, AiProvider, AiRequest, AiResponse, DesktopCli, http::completion};
+
+const MAX_STDERR_EXCERPT_CHARS: usize = 160;
+
+fn format_cli_failure(status: ExitStatus, stderr: &[u8]) -> io::Error {
+    let single_line = String::from_utf8_lossy(stderr)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let excerpt: String = single_line.chars().take(MAX_STDERR_EXCERPT_CHARS).collect();
+    if excerpt.is_empty() {
+        io::Error::other(format!("AI CLI returned an error ({status})"))
+    } else {
+        io::Error::other(format!("AI CLI returned an error ({status}): {excerpt}"))
+    }
+}
 
 pub trait CommandRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<String>;
@@ -26,13 +41,9 @@ impl CommandRunner for ProcessRunner {
         if program == "opencode" {
             command.env("OPENCODE_PERMISSION", r#""deny""#);
         }
-        let output = command
-            .args(args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()?;
+        let output = command.args(args).stdin(Stdio::null()).output()?;
         if !output.status.success() {
-            return Err(io::Error::other("AI CLI returned an error"));
+            return Err(format_cli_failure(output.status, &output.stderr));
         }
         String::from_utf8(output.stdout).map_err(io::Error::other)
     }
@@ -63,9 +74,24 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
             DesktopCli::Claude => ("claude", &["-p", "--tools", ""]),
             DesktopCli::Codex => (
                 "codex",
-                &["exec", "--skip-git-repo-check", "--sandbox", "read-only"],
+                &[
+                    "exec",
+                    "--ephemeral",
+                    "--no-subagents",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                ],
             ),
-            DesktopCli::Grok => ("grok", &["--no-auto-update", "--sandbox", "read-only"]),
+            DesktopCli::Grok => (
+                "grok",
+                &[
+                    "--no-auto-update",
+                    "--disable-web-search",
+                    "--sandbox",
+                    "read-only",
+                ],
+            ),
             DesktopCli::OpenCode => ("opencode", &["run"]),
         };
         let mut args: Vec<String> = flags.iter().map(|arg| (*arg).into()).collect();

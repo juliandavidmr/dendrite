@@ -226,6 +226,14 @@ fn desktop_cli_uses_literal_arguments_and_identifies_missing_binary() {
             if let Some(first) = first {
                 assert_eq!(args[0], first);
             }
+            if cli == DesktopCli::Codex {
+                assert!(args.contains(&"--ephemeral".into()));
+                assert!(args.contains(&"--no-subagents".into()));
+                assert!(args.contains(&"--skip-git-repo-check".into()));
+            }
+            if cli == DesktopCli::Grok {
+                assert!(args.contains(&"--disable-web-search".into()));
+            }
             assert!(args.windows(2).any(|args| args == ["--model", "demo"]));
             assert!(args.contains(&"--extra".into()));
             let prompt = args.last().unwrap();
@@ -248,4 +256,24 @@ fn desktop_cli_uses_literal_arguments_and_identifies_missing_binary() {
             Err(AiError::CliNotFound(cli))
         );
     }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[test]
+fn process_runner_includes_concise_single_line_stderr_excerpt_on_failure() {
+    let long_err = format!("  line one\n  line two {}  ", "x".repeat(220));
+    let err = ProcessRunner
+        .run(
+            "sh",
+            &[
+                "-c".into(),
+                format!("printf '%s' \"{long_err}\" >&2; exit 2"),
+            ],
+        )
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(!message.contains('\n'));
+    assert!(message.contains("line one line two"));
+    let (_, excerpt) = message.split_once("): ").expect("excerpt after status");
+    assert_eq!(excerpt.chars().count(), 160);
 }

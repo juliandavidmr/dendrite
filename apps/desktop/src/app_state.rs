@@ -38,6 +38,7 @@ pub struct Desktop {
     live_edges: HashMap<NoteId, HashSet<NoteId>>,
     headers: Vec<(NoteId, String, i64)>,
     previews: HashMap<NoteId, String>,
+    dirty: bool,
 }
 
 pub fn compiler(config: AiRoutingConfig) -> ViewSpecCompiler<AiRouter> {
@@ -73,6 +74,7 @@ impl Desktop {
             live_edges: HashMap::new(),
             headers,
             previews,
+            dirty: false,
         };
         app.load_edges()?;
         if let Some((id, _)) = app.notes("")?.first() {
@@ -181,6 +183,7 @@ impl Desktop {
         self.note = Some(note);
         self.view = pinned.first().cloned();
         self.pinned = pinned;
+        self.dirty = false;
         self.graph.mark_clean(id);
         Ok(())
     }
@@ -189,6 +192,7 @@ impl Desktop {
         self.dismiss()?;
         self.note = None;
         self.pinned.clear();
+        self.dirty = false;
         Ok(())
     }
 
@@ -204,6 +208,7 @@ impl Desktop {
         self.headers.retain(|row| row.0 != id);
         self.previews.remove(&id);
         self.note = None;
+        self.dirty = false;
         self.filters.clear();
         self.view = None;
         self.pinned.clear();
@@ -214,26 +219,50 @@ impl Desktop {
         Ok(())
     }
 
-    pub fn edit(&mut self, markdown: String) -> Result<()> {
-        let mut note = self.note.clone().ok_or("No note selected")?;
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn stage_edit(&mut self, markdown: String) -> Result<()> {
+        let note = self.note.as_mut().ok_or("No note selected")?;
         if note.markdown != markdown {
-            note.title = markdown
-                .lines()
-                .find(|line| !line.trim().is_empty())
-                .map(|line| line.trim().trim_start_matches('#').trim())
-                .filter(|title| !title.is_empty())
-                .unwrap_or("Untitled")
-                .chars()
-                .take(100)
-                .collect();
+            note.title = title_from_markdown(&markdown);
             note.markdown = markdown;
-            let saved = self.store.upsert_note(&note)?;
-            self.update_header(&saved);
-            self.note = Some(saved);
+            if let Some((_, title, _)) = self.headers.iter_mut().find(|(id, _, _)| *id == note.id) {
+                *title = note.title.clone();
+            }
+            self.previews
+                .insert(note.id, preview_from_markdown(&note.markdown));
+            self.dirty = true;
         }
+        Ok(())
+    }
+
+    pub fn flush_edit(&mut self) -> Result<bool> {
+        if !self.dirty {
+            return Ok(false);
+        }
+        let note = self.note.clone().ok_or("No note selected")?;
+        let saved = self.store.upsert_note(&note)?;
+        self.update_header(&saved);
+        self.note = Some(saved);
+        self.dirty = false;
         self.update_edges()?;
         self.graph.mark_dirty(note.id);
         self.graph.mark_clean(note.id);
+        Ok(true)
+    }
+
+    pub fn edit(&mut self, markdown: String) -> Result<()> {
+        self.stage_edit(markdown)?;
+        if self.dirty {
+            self.flush_edit()?;
+        } else {
+            let id = self.note.as_ref().ok_or("No note selected")?.id;
+            self.update_edges()?;
+            self.graph.mark_dirty(id);
+            self.graph.mark_clean(id);
+        }
         Ok(())
     }
 
@@ -525,6 +554,18 @@ pub fn annotations(text: &str) -> Vec<AnnotationRow> {
                 ends_with_equals,
             })
         })
+        .collect()
+}
+
+fn title_from_markdown(markdown: &str) -> String {
+    markdown
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().trim_start_matches('#').trim())
+        .filter(|title| !title.is_empty())
+        .unwrap_or("Untitled")
+        .chars()
+        .take(100)
         .collect()
 }
 

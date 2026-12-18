@@ -89,6 +89,8 @@ pub struct Editor {
     inspected_annotation: Option<usize>,
     status: SharedString,
     code_output: HashMap<usize, (bool, SharedString)>,
+    dirty_save: bool,
+    save_job: Option<Task<()>>,
     job: Option<Task<()>>,
     busy: bool,
     suggest_job: Option<Task<()>>,
@@ -155,6 +157,13 @@ impl Editor {
                 }
             }),
         ];
+        let entity = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = entity.update(cx, |editor, cx| {
+                editor.flush_editor(cx);
+            });
+            true
+        });
         let mut editor = Self {
             state,
             input,
@@ -178,6 +187,8 @@ impl Editor {
             inspected_annotation: None,
             status: "".into(),
             code_output: HashMap::new(),
+            dirty_save: false,
+            save_job: None,
             job: None,
             busy: false,
             suggest_job: None,
@@ -190,6 +201,8 @@ impl Editor {
     }
 
     fn load_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_save_job();
+        self.dirty_save = false;
         self.cancel_job();
         self.cancel_suggest_job();
         self.code_output.clear();
@@ -215,6 +228,24 @@ impl Editor {
         self.schedule_drift(window, cx);
         self.schedule_proactive_suggest(window, cx);
         cx.notify();
+    }
+
+    fn cancel_save_job(&mut self) {
+        self.save_job = None;
+    }
+
+    fn schedule_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let executor = cx.background_executor().clone();
+        self.save_job = Some(cx.spawn_in(window, async move |this, cx| {
+            executor.timer(Duration::from_millis(350)).await;
+            let _ = this.update_in(cx, |editor, _, cx| {
+                editor.save_job = None;
+                if editor.dirty_save {
+                    editor.flush_editor(cx);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn cancel_job(&mut self) {
@@ -318,15 +349,17 @@ impl Editor {
         self.ai_suggestions.clear();
         self.confirm_delete = false;
         self.annotations_dirty = true;
-        let result = self.state.edit(text.to_string());
-        if report(&mut self.status, result, "Saved locally").is_some() {
+        let result = self.state.stage_edit(text.to_string());
+        if report(&mut self.status, result, "Unsaved…").is_some() {
+            self.dirty_save = true;
+            self.schedule_save(window, cx);
             let cursor = self.input.read(cx).cursor();
             self.link_range = mention_at(&text, cursor);
             self.links = self.link_range.clone().and_then(|range| {
                 report(
                     &mut self.status,
                     self.state.candidates(&text[range.start + 1..range.end]),
-                    "Saved locally",
+                    "Unsaved…",
                 )
             });
             self.schedule_drift(window, cx);
@@ -336,20 +369,30 @@ impl Editor {
         cx.notify();
     }
 
-    fn flush_editor(&mut self, cx: &App) -> bool {
+    pub(super) fn flush_editor(&mut self, cx: &App) -> bool {
+        self.cancel_save_job();
         let text = self.input.read(cx).value();
-        if self
+        let text_changed = self
             .state
             .note
             .as_ref()
-            .is_some_and(|note| note.markdown != text.as_ref())
-        {
-            return report(
+            .is_some_and(|note| note.markdown != text.as_ref());
+        if text_changed
+            && report(
                 &mut self.status,
-                self.state.edit(text.to_string()),
-                "Saved locally",
+                self.state.stage_edit(text.to_string()),
+                "",
             )
-            .is_some();
+            .is_none()
+        {
+            return false;
+        }
+        if self.dirty_save || self.state.is_dirty() {
+            let ok = report(&mut self.status, self.state.flush_edit(), "Saved locally").is_some();
+            if ok {
+                self.dirty_save = false;
+            }
+            return ok;
         }
         true
     }
@@ -877,6 +920,7 @@ impl Editor {
                                         .small()
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             if this.state.note.is_some()
+                                                && this.flush_editor(cx)
                                                 && report(
                                                     &mut this.status,
                                                     this.state.delete(),

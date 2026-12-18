@@ -134,7 +134,9 @@ impl Editor {
                                     .xsmall()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.cancel_job();
-                                        report(&mut this.status, this.state.pin(!pinned), "");
+                                        if this.flush_editor(cx) {
+                                            report(&mut this.status, this.state.pin(!pinned), "");
+                                        }
                                         cx.notify();
                                     })),
                             )

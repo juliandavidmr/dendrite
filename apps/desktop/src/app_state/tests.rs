@@ -271,3 +271,71 @@ fn encrypted_sync_merges_notes_views_edges_and_tombstones_between_databases() {
     drop((source, target));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn staging_edits_updates_live_annotations_and_views_without_disk_writes_until_flushed() {
+    let mut app = app();
+    app.create().unwrap();
+    app.edit("Budget\n\nLunch: 10\n2 + 3 =".into()).unwrap();
+    let note = app.note.clone().unwrap();
+    let initial_revision = note.sync.revision;
+
+    let CompileOutcome::Compiled(mut spec) = compiler(Default::default())
+        .compile_view_spec(&note, "total", None, &[])
+        .unwrap()
+    else {
+        panic!("expected a compiled View Spec");
+    };
+    spec.extraction_rules = vec![notes_domain::ExtractionRule::KeyValueNumbers {
+        pattern: String::new(),
+        output_var: "numbers".into(),
+    }];
+    app.install(spec).unwrap();
+    assert_eq!(
+        app.evaluated().unwrap(),
+        EvaluatedView::Metric {
+            label: "Total".into(),
+            value: EvalValue::Number(10.0),
+            unit: None,
+        }
+    );
+
+    // Stage multiple keystroke-like edits in memory.
+    app.stage_edit("Budget Q2\n\nLunch: 15\n2 + 3 =".into())
+        .unwrap();
+    app.stage_edit("Budget Q2\n\nLunch: 25\n10 + 5 =".into())
+        .unwrap();
+    app.stage_edit("Budget Q2\n\nLunch: 40\n10 + 15 =".into())
+        .unwrap();
+
+    assert!(app.is_dirty());
+    // In-memory note, title, preview, annotations, and derived view reflect staged edits immediately.
+    let staged = app.note.as_ref().unwrap();
+    assert_eq!(staged.title, "Budget Q2");
+    assert_eq!(staged.sync.revision, initial_revision);
+    assert_eq!(app.note_preview(note.id), "Lunch: 40");
+    assert_eq!(annotations(&staged.markdown)[0].display, "25");
+    assert_eq!(
+        app.evaluated().unwrap(),
+        EvaluatedView::Metric {
+            label: "Total".into(),
+            value: EvalValue::Number(40.0),
+            unit: None,
+        }
+    );
+
+    // SQLite still holds the pre-staged revision and markdown.
+    let stored_before = app.store.get(note.id).unwrap().unwrap();
+    assert_eq!(stored_before.sync.revision, initial_revision);
+    assert_eq!(stored_before.markdown, "Budget\n\nLunch: 10\n2 + 3 =");
+
+    // Flushing persists once and advances revision by exactly 1.
+    assert!(app.flush_edit().unwrap());
+    assert!(!app.is_dirty());
+    assert!(!app.flush_edit().unwrap());
+
+    let stored_after = app.store.get(note.id).unwrap().unwrap();
+    assert_eq!(stored_after.sync.revision, initial_revision + 1);
+    assert_eq!(stored_after.markdown, "Budget Q2\n\nLunch: 40\n10 + 15 =");
+    assert_eq!(stored_after.title, "Budget Q2");
+}
