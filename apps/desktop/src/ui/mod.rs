@@ -98,15 +98,10 @@ impl Editor {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .multi_line(true)
-                .rows(20)
                 .placeholder("Start writing…")
         });
         let search = field("Search notes", window, cx);
-        let ask = field(
-            "Ask Dendrite to organize, calculate, or build a view…",
-            window,
-            cx,
-        );
+        let ask = field("Ask Dendrite…", window, cx);
         let refine = field("Refine this view…", window, cx);
         let link_search = field("Find a note to link", window, cx);
         let inspector = cx.new(|cx| InputState::new(window, cx).multi_line(true).rows(12));
@@ -470,9 +465,14 @@ impl Editor {
                     )
                     .child(
                         Button::new("new")
-                            .label("+ New")
+                            .label("+")
                             .primary()
                             .small()
+                            .tooltip("New note")
+                            .size_6()
+                            .px_0()
+                            .text_base()
+                            .font_medium()
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.create_note(window, cx)),
                             ),
@@ -548,7 +548,7 @@ impl Editor {
                     .border_t_1()
                     .border_color(theme::rule())
                     .px_3()
-                    .py_2()
+                    .py_2p5()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -563,6 +563,8 @@ impl Editor {
                                     .label("Settings")
                                     .ghost()
                                     .small()
+                                    .compact()
+                                    .px_1()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_settings(window, cx)
                                     })),
@@ -572,6 +574,8 @@ impl Editor {
                                     .label("Export .md")
                                     .ghost()
                                     .small()
+                                    .compact()
+                                    .px_1()
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.export(window, cx)),
                                     ),
@@ -580,7 +584,8 @@ impl Editor {
                     .when(!self.status.is_empty(), |bar| {
                         bar.child(
                             div()
-                                .text_xs()
+                                .px_1()
+                                .text_size(px(11.))
                                 .text_color(theme::muted())
                                 .truncate()
                                 .child(self.status.clone()),
@@ -610,13 +615,14 @@ impl Editor {
         });
         let clay = theme::clay_button(cx);
 
-        // Minimalist 44px top bar
+        // Minimalist 44px top navbar: sidebar toggle | Ask Dendrite + Generate + Suggest | note actions
         let top_bar = div()
             .h(px(theme::TOP_BAR_HEIGHT))
             .flex_shrink_0()
+            .bg(theme::paper())
             .border_b_1()
             .border_color(theme::rule())
-            .px_4()
+            .px_3()
             .flex()
             .items_center()
             .justify_between()
@@ -625,17 +631,19 @@ impl Editor {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .min_w_0()
+                    .gap_1p5()
+                    .flex_shrink_0()
                     .child(
                         Button::new("sidebar-toggle")
-                            .label(if self.sidebar {
+                            .label(if self.sidebar { "Hide" } else { "Notes" })
+                            .tooltip(if self.sidebar {
                                 "Hide sidebar"
                             } else {
                                 "Show sidebar"
                             })
                             .ghost()
                             .small()
+                            .compact()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar = !this.sidebar;
                                 cx.notify();
@@ -647,6 +655,7 @@ impl Editor {
                                 .label("Settings")
                                 .ghost()
                                 .small()
+                                .compact()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_settings(window, cx)
                                 })),
@@ -658,7 +667,7 @@ impl Editor {
                                 .bg(theme::tint_clay())
                                 .text_color(theme::clay_ink())
                                 .rounded(px(theme::RADIUS_PILL))
-                                .px_2p5()
+                                .px_2()
                                 .py_0p5()
                                 .text_xs()
                                 .font_medium()
@@ -670,14 +679,50 @@ impl Editor {
             .when(!self.show_settings && note_present, |bar| {
                 bar.child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .max_w(px(520.))
+                        .mx_auto()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().min_w_0().flex_1().child(Input::new(&self.ask).small()))
+                        .child(
+                            Button::new("generate")
+                                .label("Generate")
+                                .primary()
+                                .small()
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.generate(window, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("suggest-ai")
+                                .label("Suggest")
+                                .ghost()
+                                .small()
+                                .compact()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.flush_editor(cx) {
+                                        this.run(Job::Suggest(this.selection.clone()), window, cx);
+                                    }
+                                })),
+                        ),
+                )
+            })
+            .when(!self.show_settings && note_present, |bar| {
+                bar.child(
+                    div()
                         .flex()
                         .items_center()
                         .gap_1()
+                        .flex_shrink_0()
                         .child(
                             Button::new("link-note")
                                 .label("Link note")
                                 .ghost()
                                 .small()
+                                .compact()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if this.links.take().is_none() {
                                         this.link_range = None;
@@ -700,6 +745,7 @@ impl Editor {
                                     .label("Delete")
                                     .ghost()
                                     .small()
+                                    .compact()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_delete = this.state.note.is_some();
                                         cx.notify();
@@ -732,6 +778,7 @@ impl Editor {
                                         .label("Cancel")
                                         .ghost()
                                         .small()
+                                        .compact()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.confirm_delete = false;
                                             cx.notify();
@@ -790,259 +837,25 @@ impl Editor {
         }
 
         let has_pills = !suggestions.is_empty() || !self.state.pinned.is_empty();
+        let has_dock = has_pills || self.links.is_some() || self.choice.is_some();
         let active_view_id = self.state.view.as_ref().map(|view| view.id);
         let moss_pill = theme::pill_button(true, cx);
         let neutral_pill = theme::pill_button(false, cx);
 
-        let mut dock = div()
-            .border_t_1()
-            .border_color(theme::rule())
-            .pt_3()
-            .flex()
-            .flex_col()
-            .gap_2();
-
-        if has_pills {
-            dock = dock.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1p5()
-                    .children(self.state.pinned.iter().map(|spec| {
-                        let id = spec.id;
-                        let active = active_view_id == Some(id);
-                        Button::new(SharedString::from(format!("pinned-{}", id.0)))
-                            .label(spec.label.clone())
-                            .custom(if active { moss_pill } else { neutral_pill })
-                            .xsmall()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.cancel_job();
-                                this.controls.clear();
-                                this.inspecting = false;
-                                report(&mut this.status, this.state.show_pinned(id), "");
-                                this.schedule_drift(window, cx);
-                                cx.notify();
-                            }))
-                    }))
-                    .children(suggestions.into_iter().map(|suggestion| {
-                        Button::new(SharedString::from(suggestion.id))
-                            .label(suggestion.label)
-                            .custom(moss_pill)
-                            .xsmall()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cancel_job();
-                                this.controls.clear();
-                                this.inspecting = false;
-                                report(
-                                    &mut this.status,
-                                    this.state.install(suggestion.view.clone()),
-                                    "",
-                                );
-                                cx.notify();
-                            }))
-                    })),
-            );
-        }
-
-        if let Some(links) = self.links.clone() {
-            dock = dock.child(
-                div()
-                    .bg(theme::paper_2())
-                    .border_1()
-                    .border_color(theme::rule())
-                    .rounded(px(theme::RADIUS_MD))
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(theme::muted())
-                                    .child("Link a note"),
-                            )
-                            .child(
-                                Button::new("close-links")
-                                    .label("Close")
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.links = None;
-                                        this.link_range = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .when(self.link_range.is_none(), |picker| {
-                        picker.child(Input::new(&self.link_search).small())
-                    })
-                    .when(links.is_empty(), |picker| {
-                        picker.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::muted())
-                                .child("No matching notes"),
-                        )
-                    })
-                    .child(div().flex().flex_col().gap_1().children(
-                        links.into_iter().map(|candidate| {
-                            let short_id = candidate.id.0.to_string()[..8].to_owned();
-                            let title = candidate.title.clone();
-                            div()
-                                .id(SharedString::from(format!("link-{}", candidate.id.0)))
-                                .cursor_pointer()
-                                .rounded(px(theme::RADIUS_SM))
-                                .px_2()
-                                .py_1p5()
-                                .hover(|style| style.bg(theme::paper_3()))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.choose_link(candidate.clone(), window, cx)
-                                }))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme::ink())
-                                        .truncate()
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(SharedString::from("monospace"))
-                                        .text_color(theme::muted())
-                                        .child(short_id),
-                                )
-                        }),
-                    )),
-            );
-        }
-
-        if let Some(choice) = &self.choice {
-            dock = dock.child(
-                div()
-                    .bg(theme::paper_2())
-                    .border_1()
-                    .border_color(theme::rule())
-                    .rounded(px(theme::RADIUS_MD))
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_medium()
-                            .text_color(theme::ink())
-                            .child(format!("Which note is “{}”?", choice.mention)),
-                    )
-                    .child(div().flex().flex_col().gap_1().children(
-                        choice.options.iter().map(|(id, title)| {
-                            let id = *id;
-                            let short_id = id.0.to_string()[..8].to_owned();
-                            div()
-                                .id(SharedString::from(format!("choose-{}", id.0)))
-                                .cursor_pointer()
-                                .rounded(px(theme::RADIUS_SM))
-                                .px_2()
-                                .py_1p5()
-                                .hover(|style| style.bg(theme::paper_3()))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(choice) = this.choice.take() {
-                                        let candidates = choice
-                                            .candidates
-                                            .into_iter()
-                                            .filter(|(candidate, _)| {
-                                                *candidate == id
-                                                    || !choice
-                                                        .options
-                                                        .iter()
-                                                        .any(|(other, _)| other == candidate)
-                                            })
-                                            .collect();
-                                        this.run(
-                                            Job::Compile {
-                                                intent: choice.intent,
-                                                selection: choice.selection,
-                                                candidates,
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme::ink())
-                                        .truncate()
-                                        .child(title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(SharedString::from("monospace"))
-                                        .text_color(theme::muted())
-                                        .child(short_id),
-                                )
-                        }),
-                    )),
-            );
-        }
-
-        dock = dock.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().min_w_0().flex_1().child(Input::new(&self.ask).small()))
-                .child(
-                    Button::new("generate")
-                        .label("Generate")
-                        .primary()
-                        .small()
-                        .on_click(cx.listener(|this, _, window, cx| this.generate(window, cx))),
-                )
-                .child(
-                    Button::new("suggest-ai")
-                        .label("Suggest")
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.flush_editor(cx) {
-                                this.run(Job::Suggest(this.selection.clone()), window, cx);
-                            }
-                        })),
-                ),
-        );
-
         let _ = window;
-        let mut column = div()
+        let mut canvas = div()
+            .id("writing-canvas")
+            .flex_1()
+            .min_h_0()
             .w_full()
-            .max_w(px(theme::WRITING_MAX_WIDTH))
-            .mx_auto()
-            .px_8()
-            .py_6()
             .flex()
             .flex_col()
-            .gap_4()
             .child(
                 div()
                     .id("markdown")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .on_key_up(
                         cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
                     )
@@ -1050,17 +863,26 @@ impl Editor {
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
                     )
-                    .child(Input::new(&self.input).appearance(false)),
+                    .child(
+                        Input::new(&self.input)
+                            .appearance(false)
+                            .h_full()
+                            .px_4()
+                            .py_3(),
+                    ),
             );
 
         if !inline_annotations.is_empty() {
-            column = column.child(
+            canvas = canvas.child(
                 div()
                     .id("annotations")
-                    .bg(theme::tint_moss())
-                    .rounded(px(theme::RADIUS_MD))
-                    .px_3()
-                    .py_2()
+                    .flex_shrink_0()
+                    .max_h(px(140.))
+                    .overflow_y_scroll()
+                    .border_t_1()
+                    .border_color(theme::rule())
+                    .px_4()
+                    .py_1p5()
                     .flex()
                     .flex_col()
                     .children(inline_annotations.into_iter().enumerate().map(|(i, row)| {
@@ -1075,14 +897,19 @@ impl Editor {
                             })
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_xs()
                                     .text_color(theme::muted())
                                     .truncate()
                                     .child(row.expression),
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .flex_shrink_0()
+                                    .bg(theme::tint_moss())
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .px_2()
+                                    .py_0p5()
+                                    .text_xs()
                                     .font_semibold()
                                     .text_color(theme::ink())
                                     .child(row.display),
@@ -1092,19 +919,238 @@ impl Editor {
         }
 
         if let Some(code) = self.code_panel(cx) {
-            column = column.child(code);
+            canvas = canvas.child(
+                div()
+                    .id("code-strip")
+                    .flex_shrink_0()
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .border_t_1()
+                    .border_color(theme::rule())
+                    .px_4()
+                    .py_2()
+                    .child(code),
+            );
         }
 
-        column = column.child(dock);
+        if has_dock {
+            let mut dock = div()
+                .id("conditional-dock")
+                .flex_shrink_0()
+                .border_t_1()
+                .border_color(theme::rule())
+                .px_4()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_2();
 
-        root = root.child(
-            div()
-                .id("writing-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(column),
-        );
+            if has_pills {
+                dock = dock.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .children(self.state.pinned.iter().map(|spec| {
+                            let id = spec.id;
+                            let active = active_view_id == Some(id);
+                            Button::new(SharedString::from(format!("pinned-{}", id.0)))
+                                .label(spec.label.clone())
+                                .custom(if active { moss_pill } else { neutral_pill })
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.cancel_job();
+                                    this.controls.clear();
+                                    this.inspecting = false;
+                                    report(&mut this.status, this.state.show_pinned(id), "");
+                                    this.schedule_drift(window, cx);
+                                    cx.notify();
+                                }))
+                        }))
+                        .children(suggestions.into_iter().map(|suggestion| {
+                            Button::new(SharedString::from(suggestion.id))
+                                .label(suggestion.label)
+                                .custom(moss_pill)
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_job();
+                                    this.controls.clear();
+                                    this.inspecting = false;
+                                    report(
+                                        &mut this.status,
+                                        this.state.install(suggestion.view.clone()),
+                                        "",
+                                    );
+                                    cx.notify();
+                                }))
+                        })),
+                );
+            }
+
+            if let Some(links) = self.links.clone() {
+                dock = dock.child(
+                    div()
+                        .bg(theme::paper_2())
+                        .border_1()
+                        .border_color(theme::rule())
+                        .rounded(px(theme::RADIUS_MD))
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme::muted())
+                                        .child("Link a note"),
+                                )
+                                .child(
+                                    Button::new("close-links")
+                                        .label("Close")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.links = None;
+                                            this.link_range = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(self.link_range.is_none(), |picker| {
+                            picker.child(Input::new(&self.link_search).small())
+                        })
+                        .when(links.is_empty(), |picker| {
+                            picker.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    .child("No matching notes"),
+                            )
+                        })
+                        .child(div().flex().flex_col().gap_1().children(
+                            links.into_iter().map(|candidate| {
+                                let short_id = candidate.id.0.to_string()[..8].to_owned();
+                                let title = candidate.title.clone();
+                                div()
+                                    .id(SharedString::from(format!("link-{}", candidate.id.0)))
+                                    .cursor_pointer()
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .px_2()
+                                    .py_1p5()
+                                    .hover(|style| style.bg(theme::paper_3()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.choose_link(candidate.clone(), window, cx)
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme::ink())
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(SharedString::from("monospace"))
+                                            .text_color(theme::muted())
+                                            .child(short_id),
+                                    )
+                            }),
+                        )),
+                );
+            }
+
+            if let Some(choice) = &self.choice {
+                dock = dock.child(
+                    div()
+                        .bg(theme::paper_2())
+                        .border_1()
+                        .border_color(theme::rule())
+                        .rounded(px(theme::RADIUS_MD))
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(theme::ink())
+                                .child(format!("Which note is “{}”?", choice.mention)),
+                        )
+                        .child(div().flex().flex_col().gap_1().children(
+                            choice.options.iter().map(|(id, title)| {
+                                let id = *id;
+                                let short_id = id.0.to_string()[..8].to_owned();
+                                div()
+                                    .id(SharedString::from(format!("choose-{}", id.0)))
+                                    .cursor_pointer()
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .px_2()
+                                    .py_1p5()
+                                    .hover(|style| style.bg(theme::paper_3()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(choice) = this.choice.take() {
+                                            let candidates = choice
+                                                .candidates
+                                                .into_iter()
+                                                .filter(|(candidate, _)| {
+                                                    *candidate == id
+                                                        || !choice
+                                                            .options
+                                                            .iter()
+                                                            .any(|(other, _)| other == candidate)
+                                                })
+                                                .collect();
+                                            this.run(
+                                                Job::Compile {
+                                                    intent: choice.intent,
+                                                    selection: choice.selection,
+                                                    candidates,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme::ink())
+                                            .truncate()
+                                            .child(title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(SharedString::from("monospace"))
+                                            .text_color(theme::muted())
+                                            .child(short_id),
+                                    )
+                            }),
+                        )),
+                );
+            }
+
+            canvas = canvas.child(dock);
+        }
+
+        root = root.child(canvas);
         root
     }
 }

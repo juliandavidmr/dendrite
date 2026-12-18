@@ -35,7 +35,6 @@ pub const WINDOW_HEIGHT: f32 = 820.0;
 pub const SIDEBAR_WIDTH: f32 = 264.0;
 pub const DRAWER_WIDTH: f32 = 380.0;
 pub const TOP_BAR_HEIGHT: f32 = 44.0;
-pub const WRITING_MAX_WIDTH: f32 = 740.0;
 pub const SETTINGS_MAX_WIDTH: f32 = 680.0;
 pub const RADIUS_SM: f32 = 4.0;
 pub const RADIUS_MD: f32 = 6.0;
