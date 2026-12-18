@@ -1,13 +1,21 @@
-use gpui::{Context, PathPromptOptions, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    Context, Entity, PathPromptOptions, SharedString, Subscription, Window, div, prelude::*, px,
+    transparent_black,
+};
 use gpui_component::{
-    Sizable, StyledExt,
+    IndexPath, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputState},
+    select::{SearchableVec, Select, SelectEvent, SelectState},
 };
 use notes_domain::{CloudProviderKind, DesktopCli, ProviderConfig, TaskCategory};
 
 use super::{Editor, InputEntity, field, report, theme};
+
+type Dropdown = SelectState<SearchableVec<SharedString>>;
+
+const CUSTOM_MODEL: &str = "Custom model…";
 
 const TASKS: [(Option<TaskCategory>, &str); 6] = [
     (None, "Default"),
@@ -36,36 +44,112 @@ const PROVIDERS: [(Kind, &str); 10] = [
         "Compatible",
     ),
     (Kind::Ollama, "Ollama"),
-    (Kind::Cli(DesktopCli::Claude), "Claude"),
-    (Kind::Cli(DesktopCli::Codex), "Codex"),
-    (Kind::Cli(DesktopCli::Grok), "Grok"),
-    (Kind::Cli(DesktopCli::OpenCode), "OpenCode"),
+    (Kind::Cli(DesktopCli::Claude), "Claude CLI"),
+    (Kind::Cli(DesktopCli::Codex), "Codex CLI"),
+    (Kind::Cli(DesktopCli::Grok), "Grok CLI"),
+    (Kind::Cli(DesktopCli::OpenCode), "OpenCode CLI"),
 ];
+
+fn preset_models(kind: Kind) -> &'static [&'static str] {
+    match kind {
+        Kind::Fallback | Kind::Cloud(CloudProviderKind::OpenAiCompatible) => &[],
+        Kind::Cloud(CloudProviderKind::OpenAi) => &["gpt-5.4", "gpt-5.4-mini", "gpt-4.1", "o4-mini"],
+        Kind::Cloud(CloudProviderKind::Anthropic) => {
+            &["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"]
+        }
+        Kind::Cloud(CloudProviderKind::Gemini) => &["gemini-2.5-pro", "gemini-2.5-flash"],
+        Kind::Ollama => &["llama3.2", "qwen2.5:14b", "mistral", "deepseek-r1:8b"],
+        Kind::Cli(DesktopCli::Claude) => &["default", "sonnet", "opus", "haiku"],
+        Kind::Cli(DesktopCli::Codex) => &["gpt-6.2-sol", "gpt-6.2-astra", "gpt-5.4"],
+        Kind::Cli(DesktopCli::Grok) => &["grok-4.7", "grok-4.6", "default"],
+        Kind::Cli(DesktopCli::OpenCode) => &["default"],
+    }
+}
 
 pub(super) struct Settings {
     task: Option<TaskCategory>,
     provider: Kind,
     enabled: bool,
+    custom_model: bool,
+    provider_select: Entity<Dropdown>,
+    model_select: Entity<Dropdown>,
     endpoint: InputEntity,
     model: InputEntity,
     key: InputEntity,
     sync_key: InputEntity,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Settings {
     pub fn new(window: &mut Window, cx: &mut Context<Editor>) -> Self {
+        let provider_items = PROVIDERS
+            .iter()
+            .map(|(_, label)| SharedString::from(*label))
+            .collect::<Vec<_>>();
+        let provider_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(provider_items),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        let model_select =
+            cx.new(|cx| SelectState::new(SearchableVec::new(Vec::new()), None, window, cx));
+
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &provider_select,
+                window,
+                |this, _, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(label)) = event
+                        && let Some((kind, _)) = PROVIDERS
+                            .iter()
+                            .find(|(_, candidate)| *candidate == label.as_ref())
+                        && *kind != this.settings.provider
+                    {
+                        this.choose_provider(*kind, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &model_select,
+                window,
+                |this, _, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(selected)) = event {
+                        if selected.as_ref() == CUSTOM_MODEL {
+                            if !this.settings.custom_model {
+                                this.settings.custom_model = true;
+                                this.settings.model.update(cx, |input, cx| {
+                                    input.set_value("", window, cx);
+                                    input.focus(window, cx);
+                                });
+                            }
+                        } else {
+                            this.settings.custom_model = false;
+                        }
+                        cx.notify();
+                    }
+                },
+            ),
+        ];
+
         Self {
             task: None,
             provider: Kind::Fallback,
             enabled: false,
+            custom_model: false,
+            provider_select,
+            model_select,
             endpoint: field("Provider endpoint URL", window, cx),
-            model: field("Model name", window, cx),
+            model: field("Enter custom model name", window, cx),
             sync_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Shared sync key (64 hex digits)")
                     .masked(true)
             }),
             key: field("API key environment variable", window, cx),
+            _subscriptions: subscriptions,
         }
     }
 }
@@ -77,6 +161,85 @@ impl Editor {
             self.load_route(window, cx);
         }
         cx.notify();
+    }
+
+    fn sync_model_select(
+        &mut self,
+        kind: Kind,
+        saved_model: Option<&str>,
+        prefer_default_when_empty: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if kind == Kind::Fallback {
+            self.settings.custom_model = false;
+            self.settings.model_select.update(cx, |select, cx| {
+                select.set_items(SearchableVec::new(Vec::new()), window, cx);
+                select.set_selected_index(None, window, cx);
+            });
+            self.settings
+                .model
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            return;
+        }
+
+        let trimmed = saved_model.map(str::trim).unwrap_or("");
+        let mut items: Vec<SharedString> = preset_models(kind)
+            .iter()
+            .map(|&m| SharedString::from(m))
+            .collect();
+        if kind == Kind::Cloud(CloudProviderKind::OpenAiCompatible) && !trimmed.is_empty() {
+            items.push(SharedString::from(trimmed.to_owned()));
+        }
+        items.push(SharedString::from(CUSTOM_MODEL));
+
+        let (selected_index, custom_model, custom_value) = if trimmed.is_empty() {
+            let default_pos = prefer_default_when_empty
+                .then(|| items.iter().position(|item| item.as_ref() == "default"))
+                .flatten();
+            if let Some(pos) = default_pos {
+                (Some(IndexPath::new(pos)), false, String::new())
+            } else if items.len() > 1 {
+                (Some(IndexPath::new(0)), false, String::new())
+            } else {
+                (Some(IndexPath::new(0)), true, String::new())
+            }
+        } else if let Some(pos) = items
+            .iter()
+            .take(items.len() - 1)
+            .position(|item| item.as_ref() == trimmed)
+        {
+            (Some(IndexPath::new(pos)), false, String::new())
+        } else {
+            (
+                Some(IndexPath::new(items.len() - 1)),
+                true,
+                trimmed.to_owned(),
+            )
+        };
+
+        self.settings.custom_model = custom_model;
+        self.settings.model_select.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(items), window, cx);
+            select.set_selected_index(selected_index, window, cx);
+        });
+        self.settings
+            .model
+            .update(cx, |input, cx| input.set_value(custom_value, window, cx));
+    }
+
+    fn selected_model(&self, cx: &Context<Self>) -> String {
+        if self.settings.custom_model {
+            self.settings.model.read(cx).value().trim().to_string()
+        } else {
+            self.settings
+                .model_select
+                .read(cx)
+                .selected_value()
+                .filter(|value| value.as_ref() != CUSTOM_MODEL)
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default()
+        }
     }
 
     fn load_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -94,9 +257,9 @@ impl Editor {
                 ..
             }) => (
                 Kind::Cloud(*kind),
-                endpoint.as_str(),
-                model.as_str(),
-                api_key_env.as_str(),
+                endpoint.clone(),
+                model.clone(),
+                api_key_env.clone(),
                 false,
             ),
             Some(ProviderConfig::Ollama {
@@ -105,31 +268,48 @@ impl Editor {
                 enabled,
             }) => (
                 Kind::Ollama,
-                endpoint.as_str(),
-                model.as_str(),
-                "",
+                endpoint.clone(),
+                model.clone(),
+                String::new(),
                 *enabled,
             ),
             Some(ProviderConfig::DesktopCli { cli, model, .. }) => (
                 Kind::Cli(*cli),
-                "",
-                model.as_deref().unwrap_or_default(),
-                "",
+                String::new(),
+                model.clone().unwrap_or_default(),
+                String::new(),
                 false,
             ),
-            None => (Kind::Fallback, "", "", "", false),
+            None => (
+                Kind::Fallback,
+                String::new(),
+                String::new(),
+                String::new(),
+                false,
+            ),
         };
         self.settings.provider = kind;
         self.settings.enabled = enabled;
+        let provider_index = PROVIDERS
+            .iter()
+            .position(|(candidate, _)| *candidate == kind)
+            .map(IndexPath::new);
+        self.settings.provider_select.update(cx, |select, cx| {
+            select.set_selected_index(provider_index, window, cx);
+        });
         for (input, value) in [
             (&self.settings.endpoint, endpoint),
-            (&self.settings.model, model),
             (&self.settings.key, key),
         ] {
-            input.update(cx, |input, cx| {
-                input.set_value(value.to_owned(), window, cx)
-            });
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
+        self.sync_model_select(
+            kind,
+            (!model.is_empty()).then_some(model.as_str()),
+            true,
+            window,
+            cx,
+        );
     }
 
     fn choose_provider(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
@@ -156,16 +336,14 @@ impl Editor {
         self.settings
             .key
             .update(cx, |input, cx| input.set_value(key, window, cx));
-        self.settings
-            .model
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.sync_model_select(kind, None, false, window, cx);
         cx.notify();
     }
 
     fn save_route(&mut self, cx: &mut Context<Self>) {
+        let model = self.selected_model(cx);
         let form = &self.settings;
         let endpoint = form.endpoint.read(cx).value().trim().to_string();
-        let model = form.model.read(cx).value().trim().to_string();
         let key = form.key.read(cx).value().trim().to_string();
         let route = match form.provider {
             Kind::Fallback => None,
@@ -195,7 +373,7 @@ impl Editor {
             }
             Kind::Cli(cli) => Some(ProviderConfig::DesktopCli {
                 cli,
-                model: (!model.is_empty()).then_some(model),
+                model: (!model.is_empty() && model != "default").then_some(model),
                 extra_args: vec![],
             }),
             _ => {
@@ -301,6 +479,7 @@ impl Editor {
             .gap_6()
             .child(
                 div()
+                    .w_full()
                     .pb_3()
                     .border_b_1()
                     .border_color(theme::rule())
@@ -328,11 +507,15 @@ impl Editor {
             // Section 1: AI Routing & Providers
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_4()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -345,6 +528,8 @@ impl Editor {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_sm()
                                     .text_color(theme::muted())
                                     .child("Configured providers receive note text only when invoked. API keys are read from environment variables."),
@@ -352,9 +537,11 @@ impl Editor {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .text_xs()
@@ -362,48 +549,66 @@ impl Editor {
                                     .text_color(theme::muted())
                                     .child("Task"),
                             )
-                            .child(div().flex().flex_wrap().gap_1p5().children(
-                                TASKS.into_iter().map(|(task, label)| {
-                                    let active = form.task == task;
-                                    Button::new(SharedString::from(format!("task-{label}")))
-                                        .label(label)
-                                        .custom(theme::pill_button(active, cx))
-                                        .small()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.settings.task = task;
-                                            this.load_route(window, cx);
-                                            cx.notify();
-                                        }))
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(theme::muted())
-                                    .child("Provider"),
-                            )
-                            .child(div().flex().flex_wrap().gap_1p5().children(
-                                PROVIDERS.into_iter().map(|(kind, label)| {
-                                    let active = form.provider == kind;
-                                    Button::new(SharedString::from(format!("provider-{label}")))
-                                        .label(label)
-                                        .custom(theme::pill_button(active, cx))
-                                        .small()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.choose_provider(kind, window, cx)
-                                        }))
-                                }),
-                            )),
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_4()
+                                    .border_b_1()
+                                    .border_color(theme::rule())
+                                    .children(TASKS.into_iter().map(|(task, label)| {
+                                        let active = form.task == task;
+                                        div()
+                                            .id(SharedString::from(format!("task-{label}")))
+                                            .pb_2()
+                                            .mb(px(-1.))
+                                            .text_sm()
+                                            .cursor_pointer()
+                                            .border_b_2()
+                                            .border_color(if active {
+                                                theme::accent()
+                                            } else {
+                                                transparent_black()
+                                            })
+                                            .when(active, |tab| {
+                                                tab.font_semibold().text_color(theme::ink())
+                                            })
+                                            .when(!active, |tab| {
+                                                tab.text_color(theme::muted())
+                                                    .hover(|s| s.text_color(theme::ink_2()))
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.settings.task = task;
+                                                this.load_route(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(label)
+                                    })),
+                            ),
                     )
+                    .child(labeled_select("Provider", &form.provider_select))
                     .when(form.provider != Kind::Fallback, |section| {
-                        section.child(labeled_field("Model", &form.model))
+                        section.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme::ink_2())
+                                        .child("Model"),
+                                )
+                                .child(Select::new(&form.model_select).small())
+                                .when(form.custom_model, |field| {
+                                    field.child(Input::new(&form.model).small())
+                                }),
+                        )
                     })
                     .when(
                         matches!(form.provider, Kind::Cloud(_) | Kind::Ollama),
@@ -424,7 +629,7 @@ impl Editor {
                         )
                     })
                     .child(
-                        div().pt_1().child(
+                        div().flex().items_center().pt_2().child(
                             Button::new("save-route")
                                 .label("Save route")
                                 .primary()
@@ -436,12 +641,14 @@ impl Editor {
             // Section 2: Code Execution
             .child(
                 div()
-                    .pt_5()
+                    .w_full()
+                    .min_w_0()
+                    .pt_6()
                     .border_t_1()
                     .border_color(theme::rule())
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_2p5()
                     .child(
                         div()
                             .text_base()
@@ -464,15 +671,19 @@ impl Editor {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_sm()
                             .text_color(theme::muted())
-                            .child("JavaScript blocks run sandboxed. Bash runs directly on macOS/Unix with your account permissions; only run code you trust."),
+                            .child("JavaScript blocks run sandboxed. Bash runs directly on macOS/Unix with your account permissions. Only run code you trust."),
                     ),
             )
             // Section 3: Encrypted Local Sync
             .child(
                 div()
-                    .pt_5()
+                    .w_full()
+                    .min_w_0()
+                    .pt_6()
                     .border_t_1()
                     .border_color(theme::rule())
                     .flex()
@@ -480,6 +691,8 @@ impl Editor {
                     .gap_3()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -492,9 +705,11 @@ impl Editor {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_sm()
                                     .text_color(theme::muted())
-                                    .child("Use the same 64-hex shared key on both devices. Importing can replace or remove conflicting notes; only import from trusted peers."),
+                                    .child("Use the same 64-hex shared key on both devices. Importing can replace or remove conflicting notes. Only import from trusted peers."),
                             ),
                     )
                     .child(labeled_field("Shared sync key", &form.sync_key))
@@ -528,6 +743,8 @@ impl Editor {
 
 fn labeled_field(label: &'static str, input: &InputEntity) -> gpui::Div {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap_1()
@@ -539,4 +756,21 @@ fn labeled_field(label: &'static str, input: &InputEntity) -> gpui::Div {
                 .child(label),
         )
         .child(Input::new(input).small())
+}
+
+fn labeled_select(label: &'static str, select: &Entity<Dropdown>) -> gpui::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .font_medium()
+                .text_color(theme::ink_2())
+                .child(label),
+        )
+        .child(Select::new(select).small())
 }
