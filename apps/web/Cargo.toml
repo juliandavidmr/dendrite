@@ -1,0 +1,13 @@
+[package]
+name = "notes-web"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+notes-domain.workspace = true
+notes-eval.workspace = true
+notes-graph.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]

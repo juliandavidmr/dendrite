@@ -1,0 +1,20 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  spike:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --target wasm32-unknown-unknown
+          rustup override set 1.96.0
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - run: cargo test --locked --workspace
+      - run: cargo xtask layers
+      - run: cargo check --locked --target wasm32-unknown-unknown -p notes-domain -p notes-eval -p notes-graph -p notes-web

@@ -1,0 +1,10 @@
+[package]
+name = "notes-storage"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+notes-domain.workspace = true
+rusqlite = { version = "=0.38.0", features = ["bundled"] }
+serde_json.workspace = true
