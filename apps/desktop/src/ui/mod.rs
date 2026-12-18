@@ -28,10 +28,13 @@ const EDITOR_PAD_Y: f32 = 12.0;
 const ANNOTATION_GAP_X: f32 = 12.0;
 
 struct PositionedAnnotation {
+    line: usize,
     left: Pixels,
     top: Pixels,
     height: Pixels,
     label: String,
+    expression: String,
+    display: String,
     is_error: bool,
 }
 
@@ -83,6 +86,7 @@ pub struct Editor {
     show_settings: bool,
     confirm_delete: bool,
     annotations_dirty: bool,
+    inspected_annotation: Option<usize>,
     status: SharedString,
     code_output: HashMap<usize, (bool, SharedString)>,
     job: Option<Task<()>>,
@@ -168,6 +172,7 @@ impl Editor {
             show_settings: false,
             confirm_delete: false,
             annotations_dirty: true,
+            inspected_annotation: None,
             status: "".into(),
             code_output: HashMap::new(),
             job: None,
@@ -186,6 +191,7 @@ impl Editor {
         self.links = None;
         self.confirm_delete = false;
         self.annotations_dirty = true;
+        self.inspected_annotation = None;
         self.inspecting = false;
         self.controls.clear();
         let text = self
@@ -895,21 +901,54 @@ impl Editor {
                         let top = px(EDITOR_PAD_Y) + (bounds.origin.y - visible_top);
                         let left = px(EDITOR_PAD_X) + bounds.origin.x + px(ANNOTATION_GAP_X);
                         let label = if row.ends_with_equals {
-                            row.display
+                            row.display.clone()
                         } else {
                             format!("= {}", row.display)
                         };
                         Some(PositionedAnnotation {
+                            line: row.line,
                             left,
                             top,
                             height: bounds.size.height,
                             label,
+                            expression: row.expression,
+                            display: row.display,
                             is_error: row.is_error,
                         })
                     })
                     .collect()
             })
         };
+
+        let inspected_popover = self.inspected_annotation.and_then(|target_line| {
+            positioned_annotations
+                .iter()
+                .find(|pill| pill.line == target_line)
+                .map(|pill| {
+                    let sidebar_w = if self.sidebar {
+                        theme::SIDEBAR_WIDTH
+                    } else {
+                        0.0
+                    };
+                    let drawer_w = if self.state.view.is_some() {
+                        theme::DRAWER_WIDTH
+                    } else {
+                        0.0
+                    };
+                    let max_left =
+                        (window.viewport_size().width - px(sidebar_w + drawer_w + 376.0))
+                            .max(px(EDITOR_PAD_X));
+                    let left = pill.left.clamp(px(EDITOR_PAD_X), max_left);
+                    let top = pill.top + pill.height + px(6.);
+                    (
+                        left,
+                        top,
+                        pill.expression.clone(),
+                        pill.display.clone(),
+                        pill.is_error,
+                    )
+                })
+        });
 
         let mut canvas = div()
             .id("writing-canvas")
@@ -929,6 +968,14 @@ impl Editor {
                     .on_key_up(
                         cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
                     )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.inspected_annotation.take().is_some() {
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
@@ -945,37 +992,133 @@ impl Editor {
                             .py(px(EDITOR_PAD_Y)),
                     )
                     .when(!positioned_annotations.is_empty(), |editor_wrap| {
+                        let inspected_line = self.inspected_annotation;
                         editor_wrap.child(
                             div()
                                 .absolute()
                                 .inset_0()
                                 .overflow_hidden()
-                                .children(positioned_annotations.into_iter().map(|pill| {
-                                    let (bg, fg) = if pill.is_error {
-                                        (theme::tint_clay(), theme::clay_ink())
-                                    } else {
-                                        (theme::tint_moss(), theme::ink())
-                                    };
-                                    div()
-                                        .absolute()
-                                        .left(pill.left)
-                                        .top(pill.top)
-                                        .h(pill.height)
-                                        .flex()
-                                        .items_center()
-                                        .child(
+                                .children(positioned_annotations.into_iter().enumerate().map(
+                                    |(idx, pill)| {
+                                        let is_inspected = inspected_line == Some(pill.line);
+                                        let line = pill.line;
+                                        let (bg, fg) = if pill.is_error {
+                                            (theme::tint_clay(), theme::clay_ink())
+                                        } else {
+                                            (theme::tint_moss(), theme::ink())
+                                        };
+                                        div()
+                                            .absolute()
+                                            .left(pill.left)
+                                            .top(pill.top)
+                                            .h(pill.height)
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .id(("ann-pill", idx))
+                                                    .cursor_pointer()
+                                                    .bg(bg)
+                                                    .when(is_inspected, |s| {
+                                                        s.border_1().border_color(theme::accent())
+                                                    })
+                                                    .hover(|s| s.bg(theme::paper_3()))
+                                                    .rounded(px(theme::RADIUS_SM))
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(fg)
+                                                    .whitespace_nowrap()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if this.inspected_annotation
+                                                                == Some(line)
+                                                            {
+                                                                this.inspected_annotation = None;
+                                                            } else {
+                                                                this.inspected_annotation =
+                                                                    Some(line);
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(pill.label),
+                                            )
+                                    },
+                                ))
+                                .when_some(
+                                    inspected_popover,
+                                    |overlay, (left, top, expression, display, is_error)| {
+                                        overlay.child(
                                             div()
-                                                .bg(bg)
-                                                .rounded(px(theme::RADIUS_SM))
-                                                .px_2()
-                                                .py_0p5()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(fg)
-                                                .whitespace_nowrap()
-                                                .child(pill.label),
+                                                .id("formula-inspector")
+                                                .absolute()
+                                                .left(left)
+                                                .top(top)
+                                                .max_w(px(360.))
+                                                .bg(theme::paper_2())
+                                                .border_1()
+                                                .border_color(theme::rule_2())
+                                                .rounded(px(theme::RADIUS_MD))
+                                                .p_3()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1p5()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    |_, _, cx| cx.stop_propagation(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_3()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme::muted())
+                                                                .child("Inferred formula"),
+                                                        )
+                                                        .child(
+                                                            Button::new("close-formula-inspector")
+                                                                .label("Close")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .compact()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.inspected_annotation =
+                                                                            None;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(theme::ink())
+                                                        .child(expression),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .text_color(if is_error {
+                                                            theme::clay_ink()
+                                                        } else {
+                                                            theme::accent()
+                                                        })
+                                                        .child(display),
+                                                ),
                                         )
-                                })),
+                                    },
+                                ),
                         )
                     }),
             );
@@ -1373,5 +1516,17 @@ mod tests {
         );
         assert_eq!(rows[2].display, "4");
         assert!(rows[2].ends_with_equals);
+    }
+
+    #[test]
+    fn prose_total_line_annotation_suppresses_equals_prefix_and_keeps_formula() {
+        let note = "Compré 3 productos de $45.000 cada uno, con un descuento del 15% y envío de $8.000.\n\nTotal a pagar: [ ]";
+        let rows = annotations(note);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].line, 2);
+        assert_eq!(&note[..rows[0].anchor_byte], note);
+        assert_eq!(rows[0].display, "$122.750");
+        assert_eq!(rows[0].expression, "3 × $45.000 × (1 - 15%) + $8.000");
+        assert!(rows[0].ends_with_equals);
     }
 }

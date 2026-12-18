@@ -37,3 +37,73 @@ fn differentiates_dates_and_versions_from_signed_arithmetic() {
     );
     assert_eq!(&source[result[0].source_bytes.clone()], "-3.5 + 2");
 }
+
+#[test]
+fn infers_spanish_prose_calculation_and_anchors_to_total_line() {
+    let source = "Compré 3 productos de $45.000 cada uno, con un descuento del 15% y envío de $8.000.\n\nTotal a pagar: [ ]";
+    let result = annotate(source);
+    assert_eq!(result.len(), 1);
+    let ann = &result[0];
+    assert_eq!(ann.line, 2);
+    assert_eq!(&source[ann.source_bytes.clone()], "Total a pagar: [ ]");
+    assert_eq!(ann.value, Some(122_750.0));
+    assert_eq!(ann.display, "$122.750");
+    assert_eq!(ann.error, None);
+    assert_eq!(ann.expression, "3 × $45.000 × (1 - 15%) + $8.000");
+}
+
+#[test]
+fn recalculates_accurately_when_modifying_any_prose_quantity() {
+    let modified_qty = "Compré 4 productos de $45.000 cada uno, con un descuento del 15% y envío de $8.000.\n\nTotal a pagar: [ ]";
+    let ann = &annotate(modified_qty)[0];
+    assert_eq!(ann.value, Some(161_000.0));
+    assert_eq!(ann.display, "$161.000");
+
+    let modified_price = "Compré 3 productos de $50.000 cada uno, con un descuento del 15% y envío de $8.000.\n\nTotal a pagar: [ ]";
+    let ann = &annotate(modified_price)[0];
+    assert_eq!(ann.value, Some(135_500.0));
+    assert_eq!(ann.display, "$135.500");
+
+    let modified_discount = "Compré 3 productos de $45.000 cada uno, con un descuento del 20% y envío de $8.000.\n\nTotal a pagar: [ ]";
+    let ann = &annotate(modified_discount)[0];
+    assert_eq!(ann.value, Some(116_000.0));
+    assert_eq!(ann.display, "$116.000");
+
+    let modified_shipping = "Compré 3 productos de $45.000 cada uno, con un descuento del 15% y envío de $10.000.\n\nTotal a pagar: [ ]";
+    let ann = &annotate(modified_shipping)[0];
+    assert_eq!(ann.value, Some(124_750.0));
+    assert_eq!(ann.display, "$124.750");
+
+    let all_modified = "Compré 4 productos de $50.000 cada uno, con un descuento del 20% y envío de $10.000.\n\nTotal a pagar: [ ]";
+    let ann = &annotate(all_modified)[0];
+    assert_eq!(ann.value, Some(170_000.0));
+    assert_eq!(ann.display, "$170.000");
+}
+
+#[test]
+fn infers_english_prose_calculation_with_comma_thousands() {
+    let source = "Bought 3 items at $45,000 each with 15% discount and $8,000 shipping.\n\nTotal: [ ]";
+    let result = annotate(source);
+    assert_eq!(result.len(), 1);
+    let ann = &result[0];
+    assert_eq!(ann.line, 2);
+    assert_eq!(&source[ann.source_bytes.clone()], "Total: [ ]");
+    assert_eq!(ann.value, Some(122_750.0));
+    assert_eq!(ann.display, "$122,750");
+    assert_eq!(ann.expression, "3 × $45,000 × (1 - 15%) + $8,000");
+}
+
+#[test]
+fn handles_tax_tip_coupons_and_ignores_ordinary_prose() {
+    let tax_and_tip = "Subtotal de $100.000 con IVA del 19% y propina del 10% y cupón de $5.000.";
+    let result = annotate(tax_and_tip);
+    assert_eq!(result.len(), 1);
+    let ann = &result[0];
+    assert_eq!(ann.line, 0);
+    assert_eq!(ann.value, Some(125_900.0));
+    assert_eq!(ann.display, "$125.900");
+    assert_eq!(ann.expression, "$100.000 × (1 + 19%) × (1 + 10%) - $5.000");
+
+    let ordinary_prose = "I have 3 cats and 2 dogs.\nMeeting on 2026-12-17 at 3pm.\nTengo 2 casas de 3 pisos.\nCompré algo de $80.000.";
+    assert!(annotate(ordinary_prose).is_empty());
+}
