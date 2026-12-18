@@ -8,7 +8,7 @@ use std::{
 use crate::{AiError, AiProvider, AiRequest, AiResponse, DesktopCli, http::completion};
 
 const MAX_STDERR_EXCERPT_CHARS: usize = 160;
-const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(30);
 const CLI_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 fn format_cli_failure(status: ExitStatus, stderr: &[u8]) -> io::Error {
@@ -61,6 +61,9 @@ impl CommandRunner for ProcessRunner {
         let mut command = Command::new(program);
         if program == "opencode" {
             command.env("OPENCODE_PERMISSION", r#""deny""#);
+        }
+        if program == "codex" {
+            command.current_dir(std::env::temp_dir());
         }
         let mut child = command
             .args(args)
@@ -143,6 +146,10 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
                     "--skip-git-repo-check",
                     "--sandbox",
                     "read-only",
+                    "-c",
+                    "mcp_servers={}",
+                    "-c",
+                    "features.hooks=false",
                 ],
             ),
             DesktopCli::Grok => (
@@ -173,7 +180,7 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
                 if error.kind() == io::ErrorKind::NotFound {
                     AiError::CliNotFound(self.cli)
                 } else {
-                    AiError::CliFailed
+                    AiError::CliFailed(error.to_string())
                 }
             })
             .and_then(completion)

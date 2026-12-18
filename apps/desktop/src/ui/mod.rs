@@ -332,7 +332,8 @@ impl Editor {
                             editor.annotations_dirty = true;
                             editor.last_suggested = Some((note_id, note_markdown));
                         }
-                        Err(_) => {
+                        Err(error) => {
+                            editor.status = format!("AI: {error}").into();
                             editor.last_suggested = Some((note_id, note_markdown));
                         }
                         Ok(_) => {}

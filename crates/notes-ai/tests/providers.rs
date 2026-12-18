@@ -230,6 +230,11 @@ fn desktop_cli_uses_literal_arguments_and_identifies_missing_binary() {
                 assert!(args.contains(&"--ephemeral".into()));
                 assert!(args.contains(&"--no-subagents".into()));
                 assert!(args.contains(&"--skip-git-repo-check".into()));
+                assert!(args.windows(2).any(|pair| pair == ["-c", "mcp_servers={}"]));
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["-c", "features.hooks=false"])
+                );
             }
             if cli == DesktopCli::Grok {
                 assert!(args.contains(&"--disable-web-search".into()));
@@ -255,6 +260,12 @@ fn desktop_cli_uses_literal_arguments_and_identifies_missing_binary() {
             DesktopCliProvider::new(cli, None, vec![], missing).complete(&request),
             Err(AiError::CliNotFound(cli))
         );
+        let failed = |_: &str, _: &[String]| Err(io::Error::other("AI CLI timed out"));
+        let err = DesktopCliProvider::new(cli, None, vec![], failed)
+            .complete(&request)
+            .unwrap_err();
+        assert_eq!(err, AiError::CliFailed("AI CLI timed out".into()));
+        assert_eq!(err.to_string(), "AI CLI failed: AI CLI timed out");
     }
 }
 

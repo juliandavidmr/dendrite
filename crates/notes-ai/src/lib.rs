@@ -38,7 +38,7 @@ pub struct AiResponse {
     pub text: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AiError {
     ProviderDisabled,
     MissingApiKey,
@@ -46,7 +46,7 @@ pub enum AiError {
     UnsupportedPlatform,
     TransportFailed,
     CliNotFound(DesktopCli),
-    CliFailed,
+    CliFailed(String),
     InvalidResponse,
     InvalidSelection,
     InvalidViewSpec,
@@ -56,17 +56,17 @@ impl fmt::Display for AiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CliNotFound(cli) => write!(f, "Desktop CLI not found: {cli:?}"),
+            Self::CliFailed(msg) => write!(f, "AI CLI failed: {msg}"),
             error => f.write_str(match error {
                 Self::ProviderDisabled => "AI provider is disabled",
                 Self::MissingApiKey => "Cloud AI API key is not configured",
                 Self::InvalidEndpoint => "Invalid AI endpoint",
                 Self::UnsupportedPlatform => "AI transport is unavailable on this platform",
                 Self::TransportFailed => "AI HTTP request failed",
-                Self::CliFailed => "Desktop AI CLI failed",
                 Self::InvalidResponse => "Invalid AI response",
                 Self::InvalidSelection => "Selection is not a valid UTF-8 byte range",
                 Self::InvalidViewSpec => "Invalid View Spec",
-                Self::CliNotFound(_) => unreachable!(),
+                Self::CliNotFound(_) | Self::CliFailed(_) => unreachable!(),
             }),
         }
     }
