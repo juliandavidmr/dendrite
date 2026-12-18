@@ -13,14 +13,15 @@ use std::{
 };
 
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, EntityInputHandler, KeyDownEvent, MouseButton,
-    Pixels, SharedString, Subscription, Task, Window, WindowControlArea, div, point, prelude::*,
-    px,
+    Animation, AnimationExt as _, App, AppContext, Bounds, Context, Entity, EntityInputHandler,
+    KeyDownEvent, MouseButton, Pixels, SharedString, Subscription, Task, Transformation, Window,
+    WindowControlArea, div, percentage, point, prelude::*, px,
 };
 use gpui_component::{
     InteractiveElementExt as _, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
+    tooltip::Tooltip,
 };
 use notes_ai::{AiError, CompileOutcome};
 use notes_domain::{
@@ -35,8 +36,8 @@ use sidebar::FolderDraftMode;
 
 type InputEntity = Entity<InputState>;
 
-const EDITOR_PAD_X: f32 = 24.0;
-const EDITOR_PAD_Y: f32 = 16.0;
+const EDITOR_PAD_X: f32 = 20.0;
+const EDITOR_PAD_Y: f32 = 8.0;
 const ANNOTATION_GAP_X: f32 = 12.0;
 
 struct PositionedAnnotation {
@@ -53,7 +54,7 @@ struct PositionedAnnotation {
     is_loading: bool,
 }
 
-enum Job {
+pub(super) enum Job {
     Analyze(Option<Range<usize>>),
     Compile {
         intent: String,
@@ -104,6 +105,7 @@ pub struct Editor {
     folder_draft: Option<FolderDraftMode>,
     context_menu: Option<ContextMenuState>,
     sidebar: bool,
+    views_panel: bool,
     inspecting: bool,
     show_settings: bool,
     annotations_dirty: bool,
@@ -203,6 +205,7 @@ impl Editor {
             folder_draft: None,
             context_menu: None,
             sidebar: true,
+            views_panel: false,
             inspecting: false,
             show_settings: false,
             annotations_dirty: true,
@@ -317,13 +320,13 @@ impl Editor {
         }));
     }
 
-    fn cancel_job(&mut self) {
+    pub(super) fn cancel_job(&mut self) {
         self.job = None;
         self.busy = false;
         self.choice = None;
     }
 
-    fn cancel_suggest_job(&mut self) {
+    pub(super) fn cancel_suggest_job(&mut self) {
         self.suggest_job = None;
         self.suggest_busy = false;
     }
@@ -525,7 +528,7 @@ impl Editor {
         cx.notify();
     }
 
-    fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let intent = self.ask.read(cx).value().trim().to_owned();
         if intent.is_empty() || !self.flush_editor(cx) {
             return;
@@ -545,14 +548,14 @@ impl Editor {
         }
     }
 
-    fn refine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let instruction = self.refine.read(cx).value().trim().to_owned();
         if !instruction.is_empty() {
             self.revise(Some(instruction), false, window, cx);
         }
     }
 
-    fn schedule_drift(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn schedule_drift(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.drift() {
             self.revise(None, true, window, cx);
         }
@@ -578,7 +581,7 @@ impl Editor {
         }
     }
 
-    fn run(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn run(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
         let Some(note) = self.state.note.clone() else {
             return;
         };
@@ -602,9 +605,15 @@ impl Editor {
                         if report(&mut editor.status, editor.state.install(*view), "").is_some() {
                             editor.inspecting = false;
                             editor.controls.clear();
+                            editor.views_panel = true;
+                            editor.annotations_dirty = true;
                         }
                     }
-                    Ok(JobResult::Choice(choice)) => editor.choice = Some(*choice),
+                    Ok(JobResult::Choice(choice)) => {
+                        editor.choice = Some(*choice);
+                        editor.views_panel = true;
+                        editor.annotations_dirty = true;
+                    }
                     Ok(JobResult::Analysis(analysis)) => {
                         if analysis.suggestions.is_empty() && analysis.inline_calcs.is_empty() {
                             editor.status = "No additional suggestions".into();
@@ -642,7 +651,7 @@ impl Editor {
         cx.notify();
     }
 
-    fn apply_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn apply_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.flush_editor(cx) {
             return;
         }
@@ -717,6 +726,20 @@ impl Editor {
         cx.notify();
     }
 
+    pub(super) fn collected_suggestions(&self) -> Vec<Suggestion> {
+        let mut suggestions = self.state.suggestions(self.selection.clone());
+        for suggestion in &self.ai_suggestions {
+            let label = suggestion.label.trim();
+            let duplicate = suggestions.iter().any(|item| {
+                item.id == suggestion.id || item.label.trim().eq_ignore_ascii_case(label)
+            });
+            if !duplicate {
+                suggestions.push(suggestion.clone());
+            }
+        }
+        suggestions
+    }
+
     fn center(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let note_present = self.state.note.is_some();
         let active_note_id = self.state.note.as_ref().map(|n| n.id);
@@ -729,16 +752,6 @@ impl Editor {
             .as_ref()
             .is_some_and(|n| n.folder_id.is_some() || n.parent_note_id.is_some());
 
-        let mut suggestions = self.state.suggestions(self.selection.clone());
-        for suggestion in &self.ai_suggestions {
-            let label = suggestion.label.trim();
-            let duplicate = suggestions.iter().any(|item| {
-                item.id == suggestion.id || item.label.trim().eq_ignore_ascii_case(label)
-            });
-            if !duplicate {
-                suggestions.push(suggestion.clone());
-            }
-        }
         let text = self.input.read(cx).value();
         let ai_pending = self.suggest_job.is_some() || self.suggest_busy || self.busy;
         let inline_annotations = merged_annotations(
@@ -763,6 +776,29 @@ impl Editor {
             14.0
         };
         let viewport_width = window.viewport_size().width;
+        let sidebar_w = if self.sidebar {
+            theme::SIDEBAR_WIDTH
+        } else {
+            0.0
+        };
+        let right_w = if !self.show_settings && self.views_panel {
+            theme::DRAWER_WIDTH
+        } else {
+            0.0
+        };
+        let editor_width = (viewport_width - px(sidebar_w + right_w)).max(px(320.));
+        let views_panel_open = self.views_panel;
+        let ai_processing = self.suggest_busy || self.busy;
+        let ai_status_label = if self.busy {
+            "Generating…"
+        } else {
+            "Analyzing…"
+        };
+        let views_icon_color = if views_panel_open || ai_processing {
+            theme::claude_warm()
+        } else {
+            theme::ink_secondary()
+        };
 
         // Clean borderless 48px integrated top bar (no Link note button, no Trash button)
         let top_bar = div()
@@ -865,33 +901,170 @@ impl Editor {
                 active_note_id.filter(|_| !self.show_settings),
                 |bar, note_id| {
                     bar.child(
-                        Button::new("note-actions-menu")
-                            .ghost()
-                            .small()
-                            .compact()
-                            .size(px(28.))
-                            .px_0()
-                            .rounded(px(theme::RADIUS_MD))
-                            .tooltip("Note actions")
-                            .child(icons::icon_sized(
-                                icons::MORE_HORIZONTAL,
-                                16.0,
-                                theme::ink_secondary(),
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let pos = point(
-                                    (viewport_width - px(216.)).max(px(12.)),
-                                    px(theme::TOP_BAR_HEIGHT - 6.),
-                                );
-                                this.open_context_menu(
-                                    pos,
-                                    ContextMenuTarget::Note {
-                                        id: note_id,
-                                        is_nested: active_note_nested,
-                                    },
-                                    cx,
-                                );
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .when(ai_processing, |right| {
+                                right.child(
+                                    div()
+                                        .id("ai-processing-pill")
+                                        .h(px(24.))
+                                        .px_2p5()
+                                        .rounded(px(theme::RADIUS_PILL))
+                                        .bg(theme::tint_warm())
+                                        .border_1()
+                                        .border_color(theme::tint_warm_border())
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .cursor_pointer()
+                                        .hover(|s| s.border_color(theme::claude_warm()))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Click to cancel AI processing")
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_job();
+                                            this.cancel_suggest_job();
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w(px(15.))
+                                                .h(px(15.))
+                                                .flex_shrink_0()
+                                                .child(
+                                                    icons::icon_sized(
+                                                        icons::LOADER_RING,
+                                                        15.0,
+                                                        theme::claude_warm().opacity(0.22),
+                                                    )
+                                                    .absolute()
+                                                    .inset_0(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .child(
+                                                            icons::icon_sized(
+                                                                icons::LOADER_ARC,
+                                                                15.0,
+                                                                theme::claude_warm(),
+                                                            )
+                                                            .with_animation(
+                                                                "ai-loader-spin",
+                                                                Animation::new(
+                                                                    Duration::from_millis(900),
+                                                                )
+                                                                .repeat(),
+                                                                |icon, delta| {
+                                                                    icon.with_transformation(
+                                                                        Transformation::rotate(
+                                                                            percentage(delta),
+                                                                        ),
+                                                                    )
+                                                                },
+                                                            ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(icons::icon_sized(
+                                                            icons::AI_SPARK,
+                                                            7.0,
+                                                            theme::claude_warm(),
+                                                        ))
+                                                        .with_animation(
+                                                            "ai-loader-pulse",
+                                                            Animation::new(Duration::from_millis(
+                                                                1400,
+                                                            ))
+                                                            .repeat(),
+                                                            |el, delta| {
+                                                                let alpha = 0.35
+                                                                    + 0.65
+                                                                        * (0.5
+                                                                            - 0.5
+                                                                                * (delta
+                                                                                    * std::f32::consts::TAU)
+                                                                                    .cos());
+                                                                el.opacity(alpha)
+                                                            },
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_medium()
+                                                .text_color(theme::claude_warm())
+                                                .whitespace_nowrap()
+                                                .child(ai_status_label),
+                                        ),
+                                )
+                            })
+                            .child(
+                                Button::new("views-panel-toggle")
+                                    .ghost()
+                                    .small()
+                                    .compact()
+                                    .size(px(28.))
+                                    .px_0()
+                                    .rounded(px(theme::RADIUS_MD))
+                                    .when(views_panel_open, |b| b.bg(theme::sidebar_active()))
+                                    .tooltip("Ask Dendrite & views")
+                                    .child(icons::icon_sized(
+                                        icons::SPARKLES,
+                                        15.0,
+                                        views_icon_color,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.views_panel = !this.views_panel;
+                                        this.annotations_dirty = true;
+                                        if this.views_panel {
+                                            this.ask.update(cx, |input, cx| input.focus(window, cx));
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("note-actions-menu")
+                                    .ghost()
+                                    .small()
+                                    .compact()
+                                    .size(px(28.))
+                                    .px_0()
+                                    .rounded(px(theme::RADIUS_MD))
+                                    .tooltip("Note actions")
+                                    .child(icons::icon_sized(
+                                        icons::MORE_HORIZONTAL,
+                                        16.0,
+                                        theme::ink_secondary(),
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let pos = point(
+                                            (viewport_width - px(right_w) - px(216.)).max(px(12.)),
+                                            px(theme::TOP_BAR_HEIGHT - 6.),
+                                        );
+                                        this.open_context_menu(
+                                            pos,
+                                            ContextMenuTarget::Note {
+                                                id: note_id,
+                                                is_nested: active_note_nested,
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            ),
                     )
                 },
             );
@@ -976,11 +1149,6 @@ impl Editor {
             );
         }
 
-        let has_pills = !suggestions.is_empty() || !self.state.pinned.is_empty();
-        let active_view_id = self.state.view.as_ref().map(|view| view.id);
-        let active_chip = theme::chip_button(true, cx);
-        let neutral_chip = theme::chip_button(false, cx);
-
         if (!inline_annotations.is_empty() || self.links.is_some()) && self.annotations_dirty {
             self.annotations_dirty = false;
             let entity = cx.entity().downgrade();
@@ -1052,13 +1220,13 @@ impl Editor {
                     let visible_top = origin_bounds.origin.y;
                     let line_top = px(EDITOR_PAD_Y) + (bounds.origin.y - visible_top);
                     let below_top = line_top + bounds.size.height + px(6.);
-                    let editor_height = window.viewport_size().height - px(theme::TOP_BAR_HEIGHT + 160.);
+                    let editor_height = window.viewport_size().height - px(theme::TOP_BAR_HEIGHT + 24.);
                     let top = if below_top + px(220.) > editor_height && line_top > px(220.) {
                         line_top - px(226.)
                     } else {
                         below_top
                     };
-                    let max_left = px(theme::EDITOR_MAX_WIDTH - 296.0).max(px(EDITOR_PAD_X));
+                    let max_left = (editor_width - px(296.0)).max(px(EDITOR_PAD_X));
                     let left = (px(EDITOR_PAD_X) + bounds.origin.x).clamp(px(EDITOR_PAD_X), max_left);
                     Some((left, top))
                 })
@@ -1077,7 +1245,7 @@ impl Editor {
                 .iter()
                 .find(|pill| pill.line == target_line && !pill.is_loading)
                 .map(|pill| {
-                    let max_left = px(theme::EDITOR_MAX_WIDTH - 368.0).max(px(EDITOR_PAD_X));
+                    let max_left = (editor_width - px(368.0)).max(px(EDITOR_PAD_X));
                     let left = pill.left.clamp(px(EDITOR_PAD_X), max_left);
                     let top = pill.top + pill.height + px(6.);
                     (
@@ -1117,24 +1285,15 @@ impl Editor {
             .w_full()
             .flex()
             .flex_col()
-            // Centered writing column matching Claude editorial calm
+            // Full-width borderless editor canvas
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(theme::EDITOR_MAX_WIDTH))
-                    .mx_auto()
+                    .id("markdown")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .id("markdown")
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_hidden()
+                    .w_full()
+                    .overflow_hidden()
                             .capture_key_down(cx.listener(
                                 |this, event: &KeyDownEvent, window, cx| {
                                     let Some(links) = this.links.as_ref() else {
@@ -1547,7 +1706,6 @@ impl Editor {
                                         ),
                                 )
                             }),
-                    ),
             );
 
         if let Some(code) = self.code_panel(cx) {
@@ -1558,255 +1716,12 @@ impl Editor {
                     .max_h(px(220.))
                     .overflow_y_scroll()
                     .w_full()
-                    .max_w(px(theme::EDITOR_MAX_WIDTH))
-                    .mx_auto()
-                    .px_6()
+                    .px_5()
                     .py_2()
                     .child(code),
             );
         }
 
-        // Claude-style floating bottom composer dock + action chips
-        let mut composer_dock = div()
-            .id("composer-dock")
-            .flex_shrink_0()
-            .w_full()
-            .max_w(px(theme::COMPOSER_MAX_WIDTH))
-            .mx_auto()
-            .px_6()
-            .pt_2()
-            .pb_5()
-            .flex()
-            .flex_col()
-            .gap_2p5();
-
-        if let Some(choice) = &self.choice {
-            composer_dock = composer_dock.child(
-                div()
-                    .bg(theme::surface_elevated())
-                    .border_1()
-                    .border_color(theme::border_card())
-                    .rounded(px(theme::RADIUS_LG))
-                    .shadow(theme::shadow_card())
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_medium()
-                            .text_color(theme::ink())
-                            .child(format!("Which note is “{}”?", choice.mention)),
-                    )
-                    .child(div().flex().flex_col().gap_1().children(
-                        choice.options.iter().map(|(id, title)| {
-                            let id = *id;
-                            let short_id = id.0.to_string()[..8].to_owned();
-                            div()
-                                .id(SharedString::from(format!("choose-{}", id.0)))
-                                .cursor_pointer()
-                                .rounded(px(theme::RADIUS_SM))
-                                .px_2()
-                                .py_1p5()
-                                .hover(|style| style.bg(theme::sidebar_hover()))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(choice) = this.choice.take() {
-                                        let candidates = choice
-                                            .candidates
-                                            .into_iter()
-                                            .filter(|(candidate, _)| {
-                                                *candidate == id
-                                                    || !choice
-                                                        .options
-                                                        .iter()
-                                                        .any(|(other, _)| other == candidate)
-                                            })
-                                            .collect();
-                                        this.run(
-                                            Job::Compile {
-                                                intent: choice.intent,
-                                                selection: choice.selection,
-                                                candidates,
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme::ink())
-                                        .truncate()
-                                        .child(title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(SharedString::from(theme::FONT_MONO))
-                                        .text_color(theme::ink_muted())
-                                        .child(short_id),
-                                )
-                        }),
-                    )),
-            );
-        }
-
-        // Elevated Claude composer card
-        composer_dock = composer_dock.child(
-            div()
-                .bg(theme::surface_elevated())
-                .border_1()
-                .border_color(theme::border_card())
-                .rounded(px(theme::RADIUS_XL))
-                .shadow(theme::shadow_card())
-                .px_3p5()
-                .py_2()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(Input::new(&self.ask).appearance(false).small())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("suggest-ai")
-                                        .ghost()
-                                        .xsmall()
-                                        .compact()
-                                        .px_2()
-                                        .rounded(px(theme::RADIUS_MD))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .text_size(px(12.))
-                                                .text_color(theme::ink_secondary())
-                                                .child(icons::icon_sized(
-                                                    icons::SPARKLES,
-                                                    13.0,
-                                                    theme::ink_muted(),
-                                                ))
-                                                .child("Suggest"),
-                                        )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if this.flush_editor(cx) {
-                                                this.run(
-                                                    Job::Analyze(this.selection.clone()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        })),
-                                )
-                                .when(self.suggest_busy, |row| {
-                                    row.child(
-                                        Button::new("cancel-suggest")
-                                            .ghost()
-                                            .xsmall()
-                                            .compact()
-                                            .cursor_pointer()
-                                            .tooltip("Cancel AI analysis")
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme::ink_muted())
-                                                    .child("Thinking… ×"),
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.cancel_suggest_job();
-                                                cx.notify();
-                                            })),
-                                    )
-                                }),
-                        )
-                        .child(
-                            Button::new("generate")
-                                .custom(theme::primary_icon_button(cx))
-                                .small()
-                                .size(px(28.))
-                                .px_0()
-                                .rounded(px(theme::RADIUS_MD))
-                                .tooltip("Generate view")
-                                .child(icons::icon_sized(
-                                    icons::ARROW_UP,
-                                    14.5,
-                                    theme::accent_ink(),
-                                ))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.generate(window, cx)),
-                                ),
-                        ),
-                ),
-        );
-
-        if has_pills {
-            composer_dock = composer_dock.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_center()
-                    .gap_1p5()
-                    .children(self.state.pinned.iter().map(|spec| {
-                        let id = spec.id;
-                        let active = active_view_id == Some(id);
-                        Button::new(SharedString::from(format!("pinned-{}", id.0)))
-                            .label(spec.label.clone())
-                            .custom(if active { active_chip } else { neutral_chip })
-                            .shadow(theme::shadow_chip())
-                            .rounded(px(theme::RADIUS_MD))
-                            .xsmall()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.cancel_job();
-                                this.controls.clear();
-                                this.inspecting = false;
-                                report(&mut this.status, this.state.show_pinned(id), "");
-                                this.schedule_drift(window, cx);
-                                cx.notify();
-                            }))
-                    }))
-                    .children(suggestions.into_iter().map(|suggestion| {
-                        let mut button = Button::new(SharedString::from(suggestion.id))
-                            .label(suggestion.label)
-                            .custom(neutral_chip)
-                            .shadow(theme::shadow_chip())
-                            .rounded(px(theme::RADIUS_MD))
-                            .xsmall()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cancel_job();
-                                this.controls.clear();
-                                this.inspecting = false;
-                                report(
-                                    &mut this.status,
-                                    this.state.install(suggestion.view.clone()),
-                                    "",
-                                );
-                                cx.notify();
-                            }));
-                        if !suggestion.description.trim().is_empty() {
-                            button = button.tooltip(suggestion.description);
-                        }
-                        button
-                    })),
-            );
-        }
-
-        canvas = canvas.child(composer_dock);
         root = root.child(canvas);
         root
     }
@@ -1828,9 +1743,10 @@ impl Render for Editor {
             }))
             .when(self.sidebar, |root| root.child(self.sidebar(window, cx)))
             .child(self.center(window, cx))
-            .when(!self.show_settings && self.state.view.is_some(), |root| {
-                root.child(self.derived(window, cx))
-            })
+            .when(
+                !self.show_settings && self.state.note.is_some() && self.views_panel,
+                |root| root.child(self.derived(window, cx)),
+            )
             .when_some(context_menu, |root, menu| root.child(menu))
     }
 }

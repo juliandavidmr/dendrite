@@ -23,6 +23,9 @@ pub const ARROW_UP: &str = "icons/arrow-up.svg";
 pub const SPARKLES: &str = "icons/sparkles.svg";
 pub const PENCIL: &str = "icons/pencil.svg";
 pub const CORNER_UP_LEFT: &str = "icons/corner-up-left.svg";
+pub const LOADER_RING: &str = "icons/loader-ring.svg";
+pub const LOADER_ARC: &str = "icons/loader-arc.svg";
+pub const AI_SPARK: &str = "icons/ai-spark.svg";
 
 const PANEL_LEFT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>"#;
 const SEND_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>"#;
@@ -45,6 +48,9 @@ const ARROW_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="2
 const SPARKLES_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></svg>"#;
 const PENCIL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>"#;
 const CORNER_UP_LEFT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>"#;
+const LOADER_RING_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/></svg>"#;
+const LOADER_ARC_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round"><path d="M12 2.5a9.5 9.5 0 0 1 9.04 6.56"/></svg>"#;
+const AI_SPARK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2Z"/></svg>"#;
 
 const ALL_PATHS: &[&str] = &[
     PANEL_LEFT,
@@ -68,6 +74,9 @@ const ALL_PATHS: &[&str] = &[
     SPARKLES,
     PENCIL,
     CORNER_UP_LEFT,
+    LOADER_RING,
+    LOADER_ARC,
+    AI_SPARK,
 ];
 
 pub struct Assets;
@@ -96,6 +105,9 @@ impl AssetSource for Assets {
             SPARKLES => Some(SPARKLES_SVG),
             PENCIL => Some(PENCIL_SVG),
             CORNER_UP_LEFT => Some(CORNER_UP_LEFT_SVG),
+            LOADER_RING => Some(LOADER_RING_SVG),
+            LOADER_ARC => Some(LOADER_ARC_SVG),
+            AI_SPARK => Some(AI_SPARK_SVG),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))

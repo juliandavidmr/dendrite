@@ -14,7 +14,7 @@ use gpui_component::{
 use notes_domain::{ButtonAction, ChartKind, ControlValue, LayoutDirection};
 use notes_eval::{ControlInput, EvaluatedView};
 
-use super::{Editor, InputEntity, field, report, theme};
+use super::{Editor, InputEntity, Job, field, icons, report, theme};
 use crate::app_state::scalar;
 
 type Dropdown = SelectState<SearchableVec<SharedString>>;
@@ -38,23 +38,39 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let spec = self.state.view.as_ref().expect("active view");
-        let (label, pinned) = (spec.label.clone(), spec.pinned);
-        let drifted = self.state.drift();
+        let has_view = self.state.view.is_some();
+        let header_title = self
+            .state
+            .view
+            .as_ref()
+            .map(|spec| spec.label.clone())
+            .unwrap_or_else(|| "Ask Dendrite".to_owned());
+        let pinned = self.state.view.as_ref().is_some_and(|spec| spec.pinned);
+        let active_view_id = self.state.view.as_ref().map(|spec| spec.id);
+        let drifted = has_view && self.state.drift();
         let busy = self.busy;
         let subtle = theme::subtle_button(cx);
+        let active_chip = theme::chip_button(true, cx);
+        let neutral_chip = theme::chip_button(false, cx);
+        let suggestions = self.collected_suggestions();
+        let has_pills = !self.state.pinned.is_empty() || !suggestions.is_empty();
+        let choice = self.choice.as_ref().map(|c| (c.mention.clone(), c.options.clone()));
 
-        let evaluated_body = match self.state.evaluated() {
-            Ok(view) => self.primitive(view, "root", window, cx),
-            Err(error) => div()
-                .bg(theme::tint_danger())
-                .rounded(px(theme::RADIUS_LG))
-                .px_3()
-                .py_2p5()
-                .text_sm()
-                .text_color(theme::danger())
-                .child(format!("Cannot evaluate view: {error}"))
-                .into_any_element(),
+        let evaluated_body = if has_view {
+            Some(match self.state.evaluated() {
+                Ok(view) => self.primitive(view, "root", window, cx),
+                Err(error) => div()
+                    .bg(theme::tint_danger())
+                    .rounded(px(theme::RADIUS_LG))
+                    .px_3()
+                    .py_2p5()
+                    .text_sm()
+                    .text_color(theme::danger())
+                    .child(format!("Cannot evaluate view: {error}"))
+                    .into_any_element(),
+            })
+        } else {
+            None
         };
 
         div()
@@ -65,14 +81,13 @@ impl Editor {
             .bg(theme::sidebar_bg_solid())
             .border_l_1()
             .border_color(theme::border_sidebar())
-            .p_4()
             .flex()
             .flex_col()
-            .gap_3()
-            // Drawer header
+            // Panel header
             .child(
                 div()
-                    .pb_3()
+                    .px_4()
+                    .py_3()
                     .border_b_1()
                     .border_color(theme::border_subtle())
                     .flex()
@@ -92,7 +107,7 @@ impl Editor {
                                     .font_family(SharedString::from(theme::FONT_SERIF))
                                     .text_size(px(19.))
                                     .text_color(theme::ink())
-                                    .child(label),
+                                    .child(header_title),
                             )
                             .when(busy, |header| {
                                 header.child(
@@ -119,175 +134,463 @@ impl Editor {
                                         .font_medium()
                                         .child("Structure changed"),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1()
+                            })
                             .child(
-                                Button::new("pin")
-                                    .label(if pinned { "Unpin" } else { "Pin" })
-                                    .custom(theme::chip_button(pinned, cx))
-                                    .rounded(px(theme::RADIUS_MD))
-                                    .xsmall()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cancel_job();
-                                        if this.flush_editor(cx) {
-                                            report(&mut this.status, this.state.pin(!pinned), "");
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("recompile")
-                                    .label("Recompile")
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.revise(None, false, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("apply")
-                                    .label("Apply")
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.apply_view(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("dismiss")
+                                Button::new("close-views-panel")
                                     .label("Close")
                                     .ghost()
                                     .xsmall()
+                                    .compact()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_job();
-                                        this.inspecting = false;
-                                        this.controls.clear();
-                                        report(&mut this.status, this.state.dismiss(), "");
+                                        this.views_panel = false;
+                                        this.annotations_dirty = true;
                                         cx.notify();
                                     })),
                             ),
-                    ),
+                    )
+                    .when(has_view, |header| {
+                        header.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("pin")
+                                        .label(if pinned { "Unpin" } else { "Pin" })
+                                        .custom(theme::chip_button(pinned, cx))
+                                        .rounded(px(theme::RADIUS_MD))
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cancel_job();
+                                            if this.flush_editor(cx) {
+                                                report(
+                                                    &mut this.status,
+                                                    this.state.pin(!pinned),
+                                                    "",
+                                                );
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("recompile")
+                                        .label("Recompile")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.revise(None, false, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("apply")
+                                        .label("Apply")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.apply_view(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("dismiss")
+                                        .label("Clear view")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_job();
+                                            this.inspecting = false;
+                                            this.controls.clear();
+                                            report(&mut this.status, this.state.dismiss(), "");
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    }),
             )
-            // Scrollable evaluated primitives
+            // Scrollable body: disambiguation, active view / empty guidance, refine + inspector, and chips
             .child(
                 div()
                     .id("derived-body")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .px_4()
+                    .py_3()
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(evaluated_body),
+                    .when_some(choice, |body, (mention, options)| {
+                        body.child(
+                            div()
+                                .bg(theme::surface_elevated())
+                                .border_1()
+                                .border_color(theme::border_card())
+                                .rounded(px(theme::RADIUS_LG))
+                                .shadow(theme::shadow_card())
+                                .p_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(theme::ink())
+                                        .child(format!("Which note is “{mention}”?")),
+                                )
+                                .child(div().flex().flex_col().gap_1().children(
+                                    options.into_iter().map(|(id, title)| {
+                                        let short_id = id.0.to_string()[..8].to_owned();
+                                        div()
+                                            .id(SharedString::from(format!("choose-{}", id.0)))
+                                            .cursor_pointer()
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .px_2()
+                                            .py_1p5()
+                                            .hover(|style| style.bg(theme::sidebar_hover()))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(choice) = this.choice.take() {
+                                                    let candidates = choice
+                                                        .candidates
+                                                        .into_iter()
+                                                        .filter(|(candidate, _)| {
+                                                            *candidate == id
+                                                                || !choice
+                                                                    .options
+                                                                    .iter()
+                                                                    .any(|(other, _)| {
+                                                                        other == candidate
+                                                                    })
+                                                        })
+                                                        .collect();
+                                                    this.run(
+                                                        Job::Compile {
+                                                            intent: choice.intent,
+                                                            selection: choice.selection,
+                                                            candidates,
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(theme::ink())
+                                                    .truncate()
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family(SharedString::from(
+                                                        theme::FONT_MONO,
+                                                    ))
+                                                    .text_color(theme::ink_muted())
+                                                    .child(short_id),
+                                            )
+                                    }),
+                                )),
+                        )
+                    })
+                    .when_some(evaluated_body, |body, view_el| {
+                        body.child(view_el)
+                            .child(
+                                div()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .bg(theme::surface_elevated())
+                                            .border_1()
+                                            .border_color(theme::border_card())
+                                            .rounded(px(theme::RADIUS_LG))
+                                            .shadow(theme::shadow_chip())
+                                            .pl_2p5()
+                                            .pr_1p5()
+                                            .py_1()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(
+                                                        Input::new(&self.refine)
+                                                            .appearance(false)
+                                                            .small(),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("refine")
+                                                    .label("Refine")
+                                                    .primary()
+                                                    .small()
+                                                    .rounded(px(theme::RADIUS_MD))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.refine(window, cx)
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div().flex().items_center().child(
+                                            Button::new("inspect")
+                                                .label(if self.inspecting {
+                                                    "Hide View Spec"
+                                                } else {
+                                                    "Inspect View Spec"
+                                                })
+                                                .ghost()
+                                                .xsmall()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.inspecting = !this.inspecting;
+                                                    if this.inspecting
+                                                        && let Some(view) = &this.state.view
+                                                    {
+                                                        match serde_json::to_string_pretty(view) {
+                                                            Ok(json) => {
+                                                                this.inspector.update(
+                                                                    cx,
+                                                                    |input, cx| {
+                                                                        input.set_value(
+                                                                            json, window, cx,
+                                                                        )
+                                                                    },
+                                                                )
+                                                            }
+                                                            Err(error) => {
+                                                                this.status =
+                                                                    error.to_string().into()
+                                                            }
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    )
+                                    .when(self.inspecting, |footer| {
+                                        footer.child(
+                                            div()
+                                                .bg(theme::canvas())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .rounded(px(theme::RADIUS_LG))
+                                                .shadow(theme::shadow_chip())
+                                                .p_2p5()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
+                                                .child(Input::new(&self.inspector).appearance(false))
+                                                .child(
+                                                    div().flex().justify_end().child(
+                                                        Button::new("apply-spec")
+                                                            .label("Apply View Spec")
+                                                            .custom(subtle)
+                                                            .small()
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.cancel_job();
+                                                                    let json = this
+                                                                        .inspector
+                                                                        .read(cx)
+                                                                        .value();
+                                                                    if report(
+                                                                        &mut this.status,
+                                                                        this.state.inspect(&json),
+                                                                        "View Spec updated",
+                                                                    )
+                                                                    .is_some()
+                                                                    {
+                                                                        this.controls.clear();
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                                ),
+                                        )
+                                    }),
+                            )
+                    })
+                    .when(!has_view && self.choice.is_none(), |body| {
+                        body.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(theme::ink_muted())
+                                .child("Ask Dendrite to project a table, chart, checklist, or summary from this note, or run Suggest."),
+                        )
+                    })
+                    .when(has_pills, |body| {
+                        body.child(
+                            div()
+                                .pt_2()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .children(self.state.pinned.iter().map(|spec| {
+                                    let id = spec.id;
+                                    let active = active_view_id == Some(id);
+                                    Button::new(SharedString::from(format!("pinned-{}", id.0)))
+                                        .label(spec.label.clone())
+                                        .custom(if active { active_chip } else { neutral_chip })
+                                        .shadow(theme::shadow_chip())
+                                        .rounded(px(theme::RADIUS_MD))
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cancel_job();
+                                            this.controls.clear();
+                                            this.inspecting = false;
+                                            report(
+                                                &mut this.status,
+                                                this.state.show_pinned(id),
+                                                "",
+                                            );
+                                            this.schedule_drift(window, cx);
+                                            cx.notify();
+                                        }))
+                                }))
+                                .children(suggestions.into_iter().map(|suggestion| {
+                                    let mut button = Button::new(SharedString::from(suggestion.id))
+                                        .label(suggestion.label)
+                                        .custom(neutral_chip)
+                                        .shadow(theme::shadow_chip())
+                                        .rounded(px(theme::RADIUS_MD))
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cancel_job();
+                                            this.controls.clear();
+                                            this.inspecting = false;
+                                            report(
+                                                &mut this.status,
+                                                this.state.install(suggestion.view.clone()),
+                                                "",
+                                            );
+                                            cx.notify();
+                                        }));
+                                    if !suggestion.description.trim().is_empty() {
+                                        button = button.tooltip(suggestion.description);
+                                    }
+                                    button
+                                })),
+                        )
+                    }),
             )
-            // Footer refinement & opt-in View Spec inspector
+            // Bottom-anchored Ask Dendrite composer card
             .child(
                 div()
-                    .pt_3()
+                    .flex_shrink_0()
+                    .px_3p5()
+                    .py_3()
                     .border_t_1()
                     .border_color(theme::border_subtle())
-                    .flex()
-                    .flex_col()
-                    .gap_2()
                     .child(
                         div()
                             .bg(theme::surface_elevated())
                             .border_1()
                             .border_color(theme::border_card())
-                            .rounded(px(theme::RADIUS_LG))
-                            .shadow(theme::shadow_chip())
-                            .pl_2p5()
-                            .pr_1p5()
-                            .py_1()
+                            .rounded(px(theme::RADIUS_XL))
+                            .shadow(theme::shadow_card())
+                            .px_3p5()
+                            .py_2()
                             .flex()
-                            .items_center()
+                            .flex_col()
                             .gap_1p5()
+                            .child(Input::new(&self.ask).appearance(false).small())
                             .child(
                                 div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(Input::new(&self.refine).appearance(false).small()),
-                            )
-                            .child(
-                                Button::new("refine")
-                                    .label("Refine")
-                                    .primary()
-                                    .small()
-                                    .rounded(px(theme::RADIUS_MD))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.refine(window, cx)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div().flex().items_center().child(
-                            Button::new("inspect")
-                                .label(if self.inspecting {
-                                    "Hide View Spec"
-                                } else {
-                                    "Inspect View Spec"
-                                })
-                                .ghost()
-                                .xsmall()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.inspecting = !this.inspecting;
-                                    if this.inspecting
-                                        && let Some(view) = &this.state.view
-                                    {
-                                        match serde_json::to_string_pretty(view) {
-                                            Ok(json) => this.inspector.update(cx, |input, cx| {
-                                                input.set_value(json, window, cx)
-                                            }),
-                                            Err(error) => this.status = error.to_string().into(),
-                                        }
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .when(self.inspecting, |footer| {
-                        footer.child(
-                            div()
-                                .bg(theme::canvas())
-                                .border_1()
-                                .border_color(theme::border_subtle())
-                                .rounded(px(theme::RADIUS_LG))
-                                .shadow(theme::shadow_chip())
-                                .p_2p5()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(Input::new(&self.inspector).appearance(false))
-                                .child(
-                                    div().flex().justify_end().child(
-                                        Button::new("apply-spec")
-                                            .label("Apply View Spec")
-                                            .custom(subtle)
-                                            .small()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.cancel_job();
-                                                let json = this.inspector.read(cx).value();
-                                                if report(
-                                                    &mut this.status,
-                                                    this.state.inspect(&json),
-                                                    "View Spec updated",
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                Button::new("suggest-ai")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .compact()
+                                                    .px_2()
+                                                    .rounded(px(theme::RADIUS_MD))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .text_size(px(12.))
+                                                            .text_color(theme::ink_secondary())
+                                                            .child(icons::icon_sized(
+                                                                icons::SPARKLES,
+                                                                13.0,
+                                                                theme::ink_muted(),
+                                                            ))
+                                                            .child("Suggest"),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        if this.flush_editor(cx) {
+                                                            this.run(
+                                                                Job::Analyze(
+                                                                    this.selection.clone(),
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    })),
+                                            )
+                                            .when(self.suggest_busy, |row| {
+                                                row.child(
+                                                    Button::new("cancel-suggest")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .compact()
+                                                        .cursor_pointer()
+                                                        .tooltip("Cancel AI analysis")
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme::ink_muted())
+                                                                .child("Thinking… ×"),
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.cancel_suggest_job();
+                                                            cx.notify();
+                                                        })),
                                                 )
-                                                .is_some()
-                                                {
-                                                    this.controls.clear();
-                                                }
-                                                cx.notify();
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("generate")
+                                            .custom(theme::primary_icon_button(cx))
+                                            .small()
+                                            .size(px(28.))
+                                            .px_0()
+                                            .rounded(px(theme::RADIUS_MD))
+                                            .tooltip("Generate view")
+                                            .child(icons::icon_sized(
+                                                icons::ARROW_UP,
+                                                14.5,
+                                                theme::accent_ink(),
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.generate(window, cx)
                                             })),
                                     ),
-                                ),
-                        )
-                    }),
+                            ),
+                    ),
             )
     }
 
