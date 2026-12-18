@@ -16,10 +16,13 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
 };
 use notes_ai::{AiError, CompileOutcome};
-use notes_domain::{AiRoutingConfig, Note, NoteId, ProviderConfig, Suggestion, TaskCategory, ViewSpec};
+use notes_domain::{
+    AiRoutingConfig, CompiledInlineCalc, Note, NoteId, ProactiveAnalysis, ProviderConfig,
+    Suggestion, TaskCategory, ViewSpec,
+};
 use notes_storage::NoteCandidate;
 
-use crate::app_state::{Desktop, Result, annotations, compiler};
+use crate::app_state::{Desktop, Result, compiler, merged_annotations};
 
 type InputEntity = Entity<InputState>;
 
@@ -36,10 +39,11 @@ struct PositionedAnnotation {
     expression: String,
     display: String,
     is_error: bool,
+    is_ai: bool,
 }
 
 enum Job {
-    Suggest(Option<Range<usize>>),
+    Analyze(Option<Range<usize>>),
     Compile {
         intent: String,
         selection: Option<Range<usize>>,
@@ -55,7 +59,7 @@ enum Job {
 enum JobResult {
     View(Box<ViewSpec>),
     Choice(Box<Choice>),
-    Suggestions(Vec<Suggestion>),
+    Analysis(ProactiveAnalysis),
 }
 
 struct Choice {
@@ -81,6 +85,7 @@ pub struct Editor {
     link_range: Option<Range<usize>>,
     choice: Option<Choice>,
     ai_suggestions: Vec<Suggestion>,
+    ai_inline_calcs: Vec<CompiledInlineCalc>,
     sidebar: bool,
     inspecting: bool,
     show_settings: bool,
@@ -179,6 +184,7 @@ impl Editor {
             link_range: None,
             choice: None,
             ai_suggestions: vec![],
+            ai_inline_calcs: vec![],
             sidebar: true,
             inspecting: false,
             show_settings: false,
@@ -208,6 +214,7 @@ impl Editor {
         self.code_output.clear();
         self.selection = None;
         self.ai_suggestions.clear();
+        self.ai_inline_calcs.clear();
         self.last_suggested = None;
         self.links = None;
         self.confirm_delete = false;
@@ -307,7 +314,7 @@ impl Editor {
                 return;
             }
             let result = executor
-                .spawn(async move { run_job(settings, &note, Job::Suggest(None)) })
+                .spawn(async move { run_job(settings, &note, Job::Analyze(None)) })
                 .await;
             let _ = this.update_in(cx, |editor, _, cx| {
                 editor.suggest_busy = false;
@@ -319,8 +326,10 @@ impl Editor {
                     .is_some_and(|n| n.id == note_id && n.markdown == note_markdown);
                 if matches {
                     match result {
-                        Ok(JobResult::Suggestions(suggestions)) => {
-                            editor.ai_suggestions = suggestions;
+                        Ok(JobResult::Analysis(analysis)) => {
+                            editor.ai_suggestions = analysis.suggestions;
+                            editor.ai_inline_calcs = analysis.inline_calcs;
+                            editor.annotations_dirty = true;
                             editor.last_suggested = Some((note_id, note_markdown));
                         }
                         Err(_) => {
@@ -515,11 +524,13 @@ impl Editor {
                         }
                     }
                     Ok(JobResult::Choice(choice)) => editor.choice = Some(*choice),
-                    Ok(JobResult::Suggestions(suggestions)) => {
-                        if suggestions.is_empty() {
+                    Ok(JobResult::Analysis(analysis)) => {
+                        if analysis.suggestions.is_empty() && analysis.inline_calcs.is_empty() {
                             editor.status = "No additional suggestions".into();
                         }
-                        editor.ai_suggestions = suggestions;
+                        editor.ai_suggestions = analysis.suggestions;
+                        editor.ai_inline_calcs = analysis.inline_calcs;
+                        editor.annotations_dirty = true;
                     }
                     Err(error) => {
                         editor.status = format!("Could not generate the view: {error}").into()
@@ -762,7 +773,7 @@ impl Editor {
             }
         }
         let text = self.input.read(cx).value();
-        let inline_annotations = annotations(&text);
+        let inline_annotations = merged_annotations(&text, &self.ai_inline_calcs);
         let cycle = self.state.cycles.first().map(|cycle| {
             let labels = cycle
                 .path
@@ -869,7 +880,7 @@ impl Editor {
                                 .compact()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if this.flush_editor(cx) {
-                                        this.run(Job::Suggest(this.selection.clone()), window, cx);
+                                        this.run(Job::Analyze(this.selection.clone()), window, cx);
                                     }
                                 })),
                         ),
@@ -1054,6 +1065,7 @@ impl Editor {
                             expression: row.expression,
                             display: row.display,
                             is_error: row.is_error,
+                            is_ai: row.is_ai,
                         })
                     })
                     .collect()
@@ -1086,6 +1098,7 @@ impl Editor {
                         pill.expression.clone(),
                         pill.display.clone(),
                         pill.is_error,
+                        pill.is_ai,
                     )
                 })
         });
@@ -1191,7 +1204,7 @@ impl Editor {
                                 ))
                                 .when_some(
                                     inspected_popover,
-                                    |overlay, (left, top, expression, display, is_error)| {
+                                    |overlay, (left, top, expression, display, is_error, is_ai)| {
                                         overlay.child(
                                             div()
                                                 .id("formula-inspector")
@@ -1221,7 +1234,11 @@ impl Editor {
                                                             div()
                                                                 .text_xs()
                                                                 .text_color(theme::muted())
-                                                                .child("Inferred formula"),
+                                                                .child(if is_ai {
+                                                                    "AI inferred formula"
+                                                                } else {
+                                                                    "Inferred formula"
+                                                                }),
                                                         )
                                                         .child(
                                                             Button::new("close-formula-inspector")
@@ -1572,13 +1589,13 @@ fn run_job(
 ) -> std::result::Result<JobResult, AiError> {
     let compiler = compiler(config);
     match job {
-        Job::Suggest(selection) => {
-            let mut suggestions = compiler.suggest_views(note, selection)?;
-            for suggestion in &mut suggestions {
+        Job::Analyze(selection) => {
+            let mut analysis = compiler.analyze_note(note, selection)?;
+            for suggestion in &mut analysis.suggestions {
                 suggestion.view.drift_signature =
                     notes_eval::compute_drift_signature(&note.markdown);
             }
-            Ok(JobResult::Suggestions(suggestions))
+            Ok(JobResult::Analysis(analysis))
         }
         Job::Compile {
             intent,
@@ -1646,6 +1663,7 @@ fn mention_at(text: &str, cursor: usize) -> Option<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_state::annotations;
 
     #[test]
     fn picker_only_accepts_at_token_at_cursor() {
@@ -1811,5 +1829,89 @@ mod tests {
             },
         );
         assert!(proactive_suggest_eligible(&routed, Some(&rich), None));
+    }
+
+    #[test]
+    fn merged_annotations_prefers_deterministic_and_fills_uncovered_lines_with_ai() {
+        let note = "2 + 2 =\nHow much is 30 USD in COP?  \nSplit 180 between 3 people:";
+        let ai_calcs = vec![
+            CompiledInlineCalc {
+                line: 0,
+                formula: "AI guess for line 0".into(),
+                display: "5".into(),
+                value: Some(5.0),
+                extraction_rules: vec![],
+                expr: None,
+            },
+            CompiledInlineCalc {
+                line: 1,
+                formula: "30 USD × 4000 COP/USD".into(),
+                display: "$120.000 COP".into(),
+                value: Some(120000.0),
+                extraction_rules: vec![],
+                expr: None,
+            },
+            CompiledInlineCalc {
+                line: 2,
+                formula: "180 / 3".into(),
+                display: "60".into(),
+                value: Some(60.0),
+                extraction_rules: vec![],
+                expr: None,
+            },
+        ];
+
+        let rows = merged_annotations(note, &ai_calcs);
+        assert_eq!(rows.len(), 3);
+
+        // Line 0: deterministic wins.
+        assert_eq!(rows[0].line, 0);
+        assert_eq!(rows[0].display, "4");
+        assert!(!rows[0].is_ai);
+
+        // Line 1: AI fills uncovered line, anchored to trimmed end of line.
+        assert_eq!(rows[1].line, 1);
+        assert_eq!(rows[1].display, "$120.000 COP");
+        assert_eq!(rows[1].expression, "30 USD × 4000 COP/USD");
+        assert!(rows[1].is_ai);
+        assert!(rows[1].ends_with_equals);
+        assert_eq!(&note[..rows[1].anchor_byte], "2 + 2 =\nHow much is 30 USD in COP?");
+
+        // Line 2: AI fills uncovered line.
+        assert_eq!(rows[2].line, 2);
+        assert_eq!(rows[2].display, "60");
+        assert!(rows[2].is_ai);
+        assert!(rows[2].ends_with_equals);
+    }
+
+    #[test]
+    fn ai_inline_calc_with_expr_re_evaluates_locally_on_note_edits() {
+        use notes_domain::{Expr, ExtractionRule};
+
+        let ai_calcs = vec![CompiledInlineCalc {
+            line: 2,
+            formula: "Sum of all items".into(),
+            display: "$70 USD".into(),
+            value: Some(70.0),
+            extraction_rules: vec![ExtractionRule::KeyValueNumbers {
+                pattern: String::new(),
+                output_var: "items".into(),
+            }],
+            expr: Some(Expr::Sum(Box::new(Expr::Var("items".into())))),
+        }];
+
+        let initial = "Coffee: 30\nTaxi: 40\nTrip subtotal:";
+        let rows_initial = merged_annotations(initial, &ai_calcs);
+        assert_eq!(rows_initial.len(), 1);
+        assert_eq!(rows_initial[0].line, 2);
+        assert_eq!(rows_initial[0].display, "$70 USD");
+        assert!(rows_initial[0].is_ai);
+
+        let edited = "Coffee: 50\nTaxi: 65\nTrip subtotal:";
+        let rows_edited = merged_annotations(edited, &ai_calcs);
+        assert_eq!(rows_edited.len(), 1);
+        assert_eq!(rows_edited[0].line, 2);
+        assert_eq!(rows_edited[0].display, "$115 USD");
+        assert!(rows_edited[0].is_ai);
     }
 }

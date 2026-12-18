@@ -24,6 +24,23 @@ Suggestion shape (for suggestion tasks, return a JSON array of these objects, or
   "view": { ...ViewSpec... }
 }
 
+CompiledInlineCalc shape (an inline calculation anchored to a 0-based line from numbered_lines):
+{
+  "line": 2,
+  "formula": "human-readable inferred formula (e.g. 3 × $45.000 × (1 - 15%) + $8.000)",
+  "display": "formatted result string (e.g. \"$122.750\", \"$12.000 COP\", \"42.5 km\")",
+  "value": 122750.0,
+  "extraction_rules": [],
+  "expr": null
+}
+Emit a CompiledInlineCalc for any freeform natural-language line that implies a calculation, unit/currency conversion, split, projection, or answer (especially lines ending with ":", "?", "[ ]", or prose math). Use the exact 0-based line index from numbered_lines, a clear formula, a formatted display, numeric value when applicable, and optional deterministic extraction_rules + expr when expressible so the calculation updates locally on edits.
+
+ProactiveAnalysis shape (for proactive note analysis, return this single JSON object):
+{
+  "inline_calcs": [ ...CompiledInlineCalc... ],
+  "suggestions": [ ...Suggestion... ]
+}
+
 ExtractionRule variants (pattern is a literal line prefix, "" for default Markdown recognition, or a "{field}: {value}" template — NOT regex):
 - {"KeyValueNumbers":{"pattern":"","output_var":"expenses"}}
 - {"LineItems":{"pattern":"","fields":["item","amount"],"output_var":"items"}}

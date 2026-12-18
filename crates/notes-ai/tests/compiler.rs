@@ -226,9 +226,141 @@ fn prompts_include_exact_serde_contract_and_example() {
         "ChartKind",
         "CompareOp",
         "Suggestion",
+        "CompiledInlineCalc",
+        "ProactiveAnalysis",
         "Slider",
         "source_note",
     ] {
         assert!(hint.contains(term), "schema hint missing {term}");
     }
+}
+
+#[test]
+fn analyze_note_decodes_inline_calcs_and_suggestions_and_sends_numbered_lines() {
+    let payload = json!({
+        "inline_calcs": [
+            {
+                "line": 1,
+                "formula": "30 + 40",
+                "display": "$70",
+                "value": 70.0,
+                "extraction_rules": [
+                    {"KeyValueNumbers": {"pattern": "", "output_var": "expenses"}}
+                ],
+                "expr": {"Sum": {"Var": "expenses"}}
+            }
+        ],
+        "suggestions": [
+            {
+                "id": "expense-total",
+                "label": "Expense total",
+                "description": "Sum all expense entries",
+                "source_selection": null,
+                "view": spec()
+            }
+        ]
+    });
+
+    struct CapturingProvider {
+        response: String,
+        requests: RefCell<Vec<AiRequest>>,
+    }
+    impl AiProvider for CapturingProvider {
+        fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
+            self.requests.borrow_mut().push(request.clone());
+            Ok(AiResponse {
+                text: self.response.clone(),
+            })
+        }
+    }
+
+    let provider = CapturingProvider {
+        response: format!("```json\n{payload}\n```"),
+        requests: RefCell::new(Vec::new()),
+    };
+    let compiler = ViewSpecCompiler::new(&provider);
+    let analysis = compiler.analyze_note(&note(), None).unwrap();
+
+    assert_eq!(analysis.inline_calcs.len(), 1);
+    assert_eq!(analysis.inline_calcs[0].line, 1);
+    assert_eq!(analysis.inline_calcs[0].formula, "30 + 40");
+    assert_eq!(analysis.inline_calcs[0].display, "$70");
+    assert_eq!(analysis.inline_calcs[0].value, Some(70.0));
+    assert_eq!(analysis.inline_calcs[0].extraction_rules.len(), 1);
+    assert!(analysis.inline_calcs[0].expr.is_some());
+    assert_eq!(analysis.suggestions.len(), 1);
+    assert_eq!(analysis.suggestions[0].label, "Expense total");
+
+    let recorded = provider.requests.borrow();
+    let req = recorded.last().unwrap();
+    let user_json: Value = serde_json::from_str(&req.user_prompt).unwrap();
+    assert_eq!(
+        user_json["numbered_lines"].as_str(),
+        Some("0: Café: 30\n1: Taxi: 40")
+    );
+}
+
+#[test]
+fn analyze_note_filters_out_of_bounds_and_invalid_inline_calcs() {
+    let payload = json!({
+        "inline_calcs": [
+            {
+                "line": 0,
+                "formula": "30 USD in COP",
+                "display": "$120.000 COP",
+                "value": 120000.0
+            },
+            {
+                "line": 5,
+                "formula": "out of bounds",
+                "display": "$999",
+                "value": 999.0
+            },
+            {
+                "line": 1,
+                "formula": "   ",
+                "display": "$40",
+                "value": 40.0
+            },
+            {
+                "line": 1,
+                "formula": "40",
+                "display": "  ",
+                "value": 40.0
+            },
+            {
+                "line": 0,
+                "formula": "duplicate line 0",
+                "display": "$99",
+                "value": 99.0
+            }
+        ],
+        "suggestions": []
+    });
+
+    let compiler = ViewSpecCompiler::new(MockProvider(payload.to_string()));
+    let analysis = compiler.analyze_note(&note(), None).unwrap();
+    assert_eq!(analysis.inline_calcs.len(), 1);
+    assert_eq!(analysis.inline_calcs[0].line, 0);
+    assert_eq!(analysis.inline_calcs[0].display, "$120.000 COP");
+    assert!(analysis.suggestions.is_empty());
+}
+
+#[test]
+fn analyze_note_falls_back_from_bare_suggestion_array() {
+    let bare_array = json!([
+        {
+            "id": "expense-total",
+            "label": "Expense total",
+            "description": "Sum all expense entries",
+            "source_selection": null,
+            "view": spec()
+        }
+    ]);
+    let compiler = ViewSpecCompiler::new(MockProvider(bare_array.to_string()));
+    let analysis = compiler.analyze_note(&note(), None).unwrap();
+    assert!(analysis.inline_calcs.is_empty());
+    assert_eq!(analysis.suggestions.len(), 1);
+    assert_eq!(analysis.suggestions[0].id, "expense-total");
+    assert_eq!(analysis.suggestions[0].label, "Expense total");
 }

@@ -1,6 +1,9 @@
 use std::{collections::HashSet, ops::Range};
 
-use notes_domain::{ExtractionRule, Note, NoteId, Suggestion, ViewPrimitive, ViewSpec};
+use notes_domain::{
+    CompiledInlineCalc, ExtractionRule, Note, NoteId, ProactiveAnalysis, Suggestion, ViewPrimitive,
+    ViewSpec,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -117,19 +120,44 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
         );
         let response = self.complete(TaskCategory::Suggestion, &contract, &input)?;
         let mut suggestions: Vec<Suggestion> = decode(&response).ok_or(AiError::InvalidResponse)?;
-        let mut ids = HashSet::new();
-        for suggestion in &mut suggestions {
-            if suggestion.id.trim().is_empty()
-                || suggestion.label.trim().is_empty()
-                || !ids.insert(suggestion.id.clone())
-            {
-                return Err(AiError::InvalidResponse);
-            }
-            validate(&suggestion.view, note.id, |_| false)?;
-            suggestion.source_selection = selection.clone();
-            suggestion.view.pinned = false;
-        }
+        validate_suggestions(&mut suggestions, note.id, &selection)?;
         Ok(suggestions)
+    }
+
+    pub fn analyze_note(
+        &self,
+        note: &Note,
+        selection: Option<Range<usize>>,
+    ) -> Result<ProactiveAnalysis, AiError> {
+        let lines: Vec<&str> = note.markdown.lines().collect();
+        let total_lines = lines.len();
+        let numbered_lines = lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| format!("{idx}: {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let input = json!({
+            "note": note,
+            "numbered_lines": numbered_lines,
+            "selection": selection,
+            "selection_text": selected_text(note, &selection)?,
+        });
+        let contract = format!(
+            "Return ONLY a ProactiveAnalysis JSON object: {{\"inline_calcs\":[...],\"suggestions\":[...]}}. Emit a CompiledInlineCalc for any freeform natural-language line that implies a calculation, unit/currency conversion, split, projection, or answer (especially lines ending with \":\", \"?\", \"[ ]\", or prose math), using the exact 0-based line index from numbered_lines, a clear formula, a formatted display, numeric value when applicable, and optional deterministic extraction_rules + expr when expressible. Also emit Suggestion objects for ephemeral Derived Views (simulators, tables, grouped lists, checklists, charts) when useful, with each view.source_note set to the exact input note.id UUID. Return {{\"inline_calcs\":[],\"suggestions\":[]}} when nothing applies.\n\n{VIEW_CONTRACT}"
+        );
+        let response = self.complete(TaskCategory::Suggestion, &contract, &input)?;
+        let mut analysis = decode::<ProactiveAnalysis>(&response)
+            .or_else(|| {
+                decode::<Vec<Suggestion>>(&response).map(|suggestions| ProactiveAnalysis {
+                    inline_calcs: Vec::new(),
+                    suggestions,
+                })
+            })
+            .ok_or(AiError::InvalidResponse)?;
+        analysis.inline_calcs = filter_inline_calcs(analysis.inline_calcs, total_lines);
+        validate_suggestions(&mut analysis.suggestions, note.id, &selection)?;
+        Ok(analysis)
     }
 
     fn revise(
@@ -300,6 +328,53 @@ fn known_shape(incoming: &Value, canonical: &Value) -> bool {
         (Value::Object(_) | Value::Array(_), _) => false,
         _ => true,
     }
+}
+
+fn validate_suggestions(
+    suggestions: &mut [Suggestion],
+    note_id: NoteId,
+    selection: &Option<Range<usize>>,
+) -> Result<(), AiError> {
+    let mut ids = HashSet::new();
+    for suggestion in suggestions {
+        if suggestion.id.trim().is_empty()
+            || suggestion.label.trim().is_empty()
+            || !ids.insert(suggestion.id.clone())
+        {
+            return Err(AiError::InvalidResponse);
+        }
+        validate(&suggestion.view, note_id, |_| false)?;
+        suggestion.source_selection = selection.clone();
+        suggestion.view.pinned = false;
+    }
+    Ok(())
+}
+
+fn filter_inline_calcs(
+    calcs: Vec<CompiledInlineCalc>,
+    total_lines: usize,
+) -> Vec<CompiledInlineCalc> {
+    let no_refs = HashSet::new();
+    let mut seen_lines = HashSet::new();
+    calcs
+        .into_iter()
+        .filter(|calc| {
+            calc.line < total_lines
+                && !calc.formula.trim().is_empty()
+                && !calc.display.trim().is_empty()
+                && calc.value.is_none_or(f64::is_finite)
+                && !calc
+                    .extraction_rules
+                    .iter()
+                    .any(|rule| matches!(rule, ExtractionRule::NoteReference { .. }))
+                && calc.expr.as_ref().is_none_or(|expr| {
+                    serde_json::to_value(expr)
+                        .ok()
+                        .is_some_and(|value| valid_expression_references(&value, &no_refs))
+                })
+                && seen_lines.insert(calc.line)
+        })
+        .collect()
 }
 
 fn validate(

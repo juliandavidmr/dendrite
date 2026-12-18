@@ -62,6 +62,27 @@ pub struct Suggestion {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompiledInlineCalc {
+    /// Zero-based line index in the source note.
+    pub line: usize,
+    pub formula: String,
+    pub display: String,
+    pub value: Option<f64>,
+    #[serde(default)]
+    pub extraction_rules: Vec<ExtractionRule>,
+    #[serde(default)]
+    pub expr: Option<Expr>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProactiveAnalysis {
+    #[serde(default)]
+    pub inline_calcs: Vec<CompiledInlineCalc>,
+    #[serde(default)]
+    pub suggestions: Vec<Suggestion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ViewSpec {
     pub id: ViewSpecId,
     pub source_note: NoteId,

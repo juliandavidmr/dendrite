@@ -9,11 +9,12 @@ use std::{
 
 use notes_ai::{AiRouter, CurlTransport, MockProvider, ViewSpecCompiler};
 use notes_domain::{
-    AiRoutingConfig, ControlValue, Note, NoteId, ProviderConfig, Suggestion, ViewSpec, ViewSpecId,
+    AiRoutingConfig, CompiledInlineCalc, ControlValue, Note, NoteId, ProviderConfig, Suggestion,
+    ViewSpec, ViewSpecId,
 };
 use notes_eval::{
     EvalContext, EvalValue, EvaluatedView, annotate, detect_drift, detect_suggestion_opportunities,
-    evaluate_view, extract_vars,
+    eval_expr, evaluate_view, extract_vars,
 };
 use notes_graph::{CycleDiagnostic, DependencyGraph};
 use notes_runner::{
@@ -524,6 +525,15 @@ pub struct AnnotationRow {
     pub display: String,
     pub is_error: bool,
     pub ends_with_equals: bool,
+    pub is_ai: bool,
+}
+
+fn line_ends_with_prompt(line_text: &str) -> bool {
+    line_text.ends_with(':')
+        || line_text.ends_with("[ ]")
+        || line_text.ends_with("[]")
+        || line_text.ends_with('?')
+        || line_text.ends_with("___")
 }
 
 pub fn annotations(text: &str) -> Vec<AnnotationRow> {
@@ -540,11 +550,7 @@ pub fn annotations(text: &str) -> Vec<AnnotationRow> {
             let ends_with_equals = text
                 .get(end..anchor_byte)
                 .is_some_and(|tail| tail.trim_end().ends_with('='))
-                || line_text.ends_with(':')
-                || line_text.ends_with("[ ]")
-                || line_text.ends_with("[]")
-                || line_text.ends_with('?')
-                || line_text.ends_with("___");
+                || line_ends_with_prompt(line_text);
             Some(AnnotationRow {
                 line: annotation.line,
                 anchor_byte,
@@ -552,9 +558,104 @@ pub fn annotations(text: &str) -> Vec<AnnotationRow> {
                 display: annotation.display,
                 is_error: annotation.error.is_some(),
                 ends_with_equals,
+                is_ai: false,
             })
         })
         .collect()
+}
+
+pub fn merged_annotations(text: &str, ai_calcs: &[CompiledInlineCalc]) -> Vec<AnnotationRow> {
+    let mut rows = annotations(text);
+    if ai_calcs.is_empty() {
+        return rows;
+    }
+    let mut covered: HashSet<usize> = rows.iter().map(|row| row.line).collect();
+    let mut line_spans = Vec::new();
+    let mut offset = 0;
+    for raw in text.split_inclusive('\n') {
+        let line_end = offset + raw.trim_end_matches(['\r', '\n']).len();
+        line_spans.push((offset, line_end));
+        offset += raw.len();
+    }
+    for calc in ai_calcs {
+        if covered.contains(&calc.line)
+            || calc.formula.trim().is_empty()
+            || calc.display.trim().is_empty()
+        {
+            continue;
+        }
+        let Some(&(line_start, line_end)) = line_spans.get(calc.line) else {
+            continue;
+        };
+        let trimmed_line = text[line_start..line_end].trim_end();
+        if trimmed_line.is_empty() {
+            continue;
+        }
+        let anchor_byte = line_start + trimmed_line.len();
+        let ends_with_equals = trimmed_line.ends_with('=') || line_ends_with_prompt(trimmed_line);
+        let display = evaluate_inline_calc(text, calc).unwrap_or_else(|| calc.display.clone());
+        covered.insert(calc.line);
+        rows.push(AnnotationRow {
+            line: calc.line,
+            anchor_byte,
+            expression: calc.formula.clone(),
+            display,
+            is_error: false,
+            ends_with_equals,
+            is_ai: true,
+        });
+    }
+    rows.sort_by_key(|row| row.line);
+    rows
+}
+
+fn evaluate_inline_calc(text: &str, calc: &CompiledInlineCalc) -> Option<String> {
+    let expr = calc.expr.as_ref()?;
+    let ctx = EvalContext {
+        vars: extract_vars(text, &calc.extraction_rules),
+        ..Default::default()
+    };
+    match eval_expr(expr, &ctx).ok()? {
+        EvalValue::Number(n) if n.is_finite() => {
+            if calc.value.is_some_and(|orig| (orig - n).abs() <= 1e-9) {
+                Some(calc.display.clone())
+            } else {
+                Some(format_like_display(n, &calc.display))
+            }
+        }
+        EvalValue::Text(s) if !s.trim().is_empty() => Some(s),
+        EvalValue::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn format_like_display(n: f64, template: &str) -> String {
+    let n = if n == 0.0 { 0.0 } else { n };
+    let negative = n < 0.0;
+    let abs = n.abs();
+    let num_str = if abs.fract().abs() < 1e-9 && abs < 1e15 {
+        format!("{}", abs.round() as i64)
+    } else {
+        let s = format!("{abs:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    };
+
+    let first_digit = template.find(|c: char| c.is_ascii_digit());
+    let last_digit = template.rfind(|c: char| c.is_ascii_digit());
+    if let (Some(first), Some(last)) = (first_digit, last_digit) {
+        let raw_prefix = &template[..first];
+        let prefix = raw_prefix.trim_start_matches('-').trim_end_matches('-');
+        let suffix = &template[last + 1..];
+        if negative {
+            format!("-{prefix}{num_str}{suffix}")
+        } else {
+            format!("{prefix}{num_str}{suffix}")
+        }
+    } else if negative {
+        format!("-{num_str}")
+    } else {
+        num_str
+    }
 }
 
 fn title_from_markdown(markdown: &str) -> String {
