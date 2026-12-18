@@ -38,10 +38,16 @@ fn allowed(
             &["notes-domain"],
             &["rusqlite", "serde_json"],
         ),
-        "notes-ai" => ("crates/notes-ai", &["notes-domain"], &[]),
+        "notes-ai" => ("crates/notes-ai", &["notes-domain"], &["serde", "serde_json"]),
         "notes-desktop" => (
             "apps/desktop",
-            &["notes-domain", "notes-eval", "notes-storage"],
+            &[
+                "notes-domain",
+                "notes-eval",
+                "notes-graph",
+                "notes-storage",
+                "notes-ai",
+            ],
             &["gpui", "gpui-component", "uuid"],
         ),
         "notes-web" => (

@@ -3661,6 +3661,8 @@ name = "notes-ai"
 version = "0.1.0"
 dependencies = [
  "notes-domain",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
