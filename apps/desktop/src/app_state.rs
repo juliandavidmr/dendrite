@@ -174,7 +174,11 @@ impl Desktop {
         Ok(self
             .headers
             .iter()
-            .filter(|row| matched.as_ref().is_none_or(|matched| matched.contains(&row.id)))
+            .filter(|row| {
+                matched
+                    .as_ref()
+                    .is_none_or(|matched| matched.contains(&row.id))
+            })
             .map(|row| (row.id, row.title.clone()))
             .collect())
     }
@@ -317,6 +321,7 @@ impl Desktop {
 
     pub fn open(&mut self, id: NoteId) -> Result<()> {
         let note = self.store.get(id)?.ok_or("Note no longer exists")?;
+        self.flush_controls()?;
         let pinned = self.store.list_pinned_views(id)?;
         self.leave()?;
         self.note = Some(note);
@@ -561,6 +566,7 @@ impl Desktop {
             return Err("The View Spec must name this note and have a label".into());
         }
         if self.view.as_ref().is_none_or(|view| view.id != spec.id) {
+            self.flush_controls()?;
             self.filters.clear();
         }
         spec.pinned |= self.pinned.iter().any(|pinned| pinned.id == spec.id);
@@ -587,18 +593,19 @@ impl Desktop {
     }
 
     pub fn show_pinned(&mut self, id: ViewSpecId) -> Result<()> {
+        let index = self
+            .pinned
+            .iter()
+            .position(|spec| spec.id == id)
+            .ok_or("Pinned view no longer exists")?;
+        self.flush_controls()?;
         self.filters.clear();
-        self.view = Some(
-            self.pinned
-                .iter()
-                .find(|spec| spec.id == id)
-                .cloned()
-                .ok_or("Pinned view no longer exists")?,
-        );
+        self.view = Some(self.pinned[index].clone());
         self.update_edges()
     }
 
     pub fn dismiss(&mut self) -> Result<()> {
+        self.flush_controls()?;
         self.view = None;
         self.filters.clear();
         self.update_edges()
@@ -669,15 +676,43 @@ impl Desktop {
     }
 
     pub fn control(&mut self, id: String, value: ControlValue) -> Result<()> {
-        let mut view = self.view.clone().ok_or("No active Derived View")?;
-        view.controls_state.insert(id, value);
-        self.install(view)
+        self.stage_control(id, value)?;
+        self.flush_controls()
+    }
+
+    pub fn stage_control(&mut self, id: String, value: ControlValue) -> Result<()> {
+        self.control_view()?.controls_state.insert(id, value);
+        Ok(())
     }
 
     pub fn reset_controls(&mut self) -> Result<()> {
-        let mut view = self.view.clone().ok_or("No active Derived View")?;
-        view.controls_state.clear();
-        self.install(view)
+        self.control_view()?.controls_state.clear();
+        self.flush_controls()
+    }
+
+    fn control_view(&mut self) -> Result<&mut ViewSpec> {
+        let view = self.view.as_mut().ok_or("No active Derived View")?;
+        let note = self.note.as_ref().ok_or("No note selected")?;
+        if view.source_note != note.id || view.label.trim().is_empty() {
+            return Err("The View Spec must name this note and have a label".into());
+        }
+        Ok(view)
+    }
+
+    pub fn flush_controls(&mut self) -> Result<()> {
+        let Some(view) = self.view.as_ref().filter(|view| view.pinned) else {
+            return Ok(());
+        };
+        let stored = self
+            .pinned
+            .iter_mut()
+            .find(|pinned| pinned.id == view.id)
+            .ok_or("Pinned view no longer exists")?;
+        if stored.controls_state != view.controls_state {
+            self.store.save_pinned_view(view)?;
+            stored.controls_state.clone_from(&view.controls_state);
+        }
+        Ok(())
     }
 
     pub fn apply(&mut self) -> Result<()> {
@@ -788,27 +823,58 @@ pub fn annotations(text: &str) -> Vec<AnnotationRow> {
         .collect()
 }
 
-pub fn capture_line_snapshots(
-    text: &str,
-    ai_calcs: &[CompiledInlineCalc],
-) -> HashMap<usize, String> {
-    let lines: Vec<&str> = text
-        .split_inclusive('\n')
-        .map(|raw| raw.trim_end_matches(['\r', '\n']).trim())
-        .collect();
-    let mut snapshots = HashMap::with_capacity(ai_calcs.len());
-    for calc in ai_calcs {
-        if let Some(&line_text) = lines.get(calc.line) {
-            snapshots.insert(calc.line, line_text.to_owned());
-        }
+#[derive(Default)]
+pub struct InlineCalcSnapshot {
+    source: String,
+    lines: HashMap<usize, Range<usize>>,
+    ambiguous: HashSet<usize>,
+}
+
+fn line_spans(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    text.split_inclusive('\n').scan(0, |start, raw| {
+        let span = *start..(*start + raw.trim_end_matches(['\r', '\n']).len());
+        *start += raw.len();
+        Some(span)
+    })
+}
+
+fn ambiguous_lines(text: &str) -> HashSet<&str> {
+    let mut seen = HashSet::new();
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !seen.insert(*line))
+        .collect()
+}
+
+pub fn capture_line_snapshots(text: &str, ai_calcs: &[CompiledInlineCalc]) -> InlineCalcSnapshot {
+    if ai_calcs.is_empty() {
+        return InlineCalcSnapshot::default();
     }
-    snapshots
+    let spans: Vec<_> = line_spans(text).collect();
+    let duplicates = ambiguous_lines(text);
+    let lines: HashMap<_, _> = ai_calcs
+        .iter()
+        .filter_map(|calc| Some((calc.line, spans.get(calc.line)?.clone())))
+        .collect();
+    let ambiguous = lines
+        .iter()
+        .filter_map(|(&line, span)| {
+            duplicates
+                .contains(text[span.clone()].trim())
+                .then_some(line)
+        })
+        .collect();
+    InlineCalcSnapshot {
+        source: text.to_owned(),
+        lines,
+        ambiguous,
+    }
 }
 
 pub fn merged_annotations(
     text: &str,
     ai_calcs: &[CompiledInlineCalc],
-    snapshots: &HashMap<usize, String>,
+    snapshot: &InlineCalcSnapshot,
     ai_pending: bool,
 ) -> Vec<AnnotationRow> {
     let mut rows = annotations(text);
@@ -816,13 +882,17 @@ pub fn merged_annotations(
         return rows;
     }
     let mut covered: HashSet<usize> = rows.iter().map(|row| row.line).collect();
-    let mut line_spans = Vec::new();
-    let mut offset = 0;
-    for raw in text.split_inclusive('\n') {
-        let line_end = offset + raw.trim_end_matches(['\r', '\n']).len();
-        line_spans.push((offset, line_end));
-        offset += raw.len();
-    }
+    let unchanged = snapshot.source == text;
+    let spans: Vec<_> = if unchanged {
+        Vec::new()
+    } else {
+        line_spans(text).collect()
+    };
+    let duplicates = if unchanged {
+        HashSet::new()
+    } else {
+        ambiguous_lines(text)
+    };
     for calc in ai_calcs {
         if covered.contains(&calc.line)
             || calc.formula.trim().is_empty()
@@ -830,30 +900,49 @@ pub fn merged_annotations(
         {
             continue;
         }
-        let Some(&(line_start, line_end)) = line_spans.get(calc.line) else {
+        let Some(original) = snapshot.lines.get(&calc.line) else {
             continue;
         };
-        let trimmed_line = text[line_start..line_end].trim_end();
+        let Some(span) = (if unchanged {
+            Some(original)
+        } else {
+            spans.get(calc.line)
+        }) else {
+            continue;
+        };
+        let trimmed_line = text[span.clone()].trim_end();
         if trimmed_line.is_empty() {
             continue;
         }
-        let current_trimmed = trimmed_line.trim();
-        let line_changed = snapshots
-            .get(&calc.line)
-            .is_some_and(|snapshot| snapshot != current_trimmed);
-        let (display, is_loading) = if line_changed && calc.extraction_rules.is_empty() {
-            if ai_pending {
-                ("Updating…".to_owned(), true)
-            } else {
-                continue;
-            }
+        let line_changed = snapshot.source[original.clone()].trim() != trimmed_line.trim();
+        if !unchanged
+            && (snapshot.ambiguous.contains(&calc.line) || duplicates.contains(trimmed_line.trim()))
+        {
+            continue;
+        }
+        // A changed anchor may show pending only if the edit is confined to that line.
+        if line_changed
+            && (!ai_pending
+                || snapshot.source[..original.start] != text[..span.start]
+                || snapshot.source[original.end..] != text[span.end..])
+        {
+            continue;
+        }
+        let display = if line_changed
+            || (!unchanged && (calc.expr.is_none() || calc.extraction_rules.is_empty()))
+        {
+            None
+        } else if calc.expr.is_some() {
+            evaluate_inline_calc(text, calc)
         } else {
-            (
-                evaluate_inline_calc(text, calc).unwrap_or_else(|| calc.display.clone()),
-                false,
-            )
+            Some(calc.display.clone())
         };
-        let anchor_byte = line_start + trimmed_line.len();
+        let (display, is_loading) = match display {
+            Some(display) => (display, false),
+            None if ai_pending => ("Updating…".to_owned(), true),
+            None => continue,
+        };
+        let anchor_byte = span.start + trimmed_line.len();
         let ends_with_equals = trimmed_line.ends_with('=') || line_ends_with_prompt(trimmed_line);
         covered.insert(calc.line);
         rows.push(AnnotationRow {
@@ -1026,3 +1115,144 @@ fn summary(view: &EvaluatedView) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod live_regressions {
+    use super::*;
+    use notes_domain::{Expr, ExtractionRule};
+
+    fn ratio() -> [CompiledInlineCalc; 1] {
+        [CompiledInlineCalc {
+            line: 2,
+            kind: InlineCalcKind::Equality,
+            formula: "100 / count".into(),
+            display: "50".into(),
+            value: Some(50.0),
+            extraction_rules: vec![ExtractionRule::KeyValueNumbers {
+                pattern: String::new(),
+                output_var: "items".into(),
+            }],
+            expr: Some(Expr::Div(
+                Box::new(Expr::Number(100.0)),
+                Box::new(Expr::Sum(Box::new(Expr::Var("items".into())))),
+            )),
+        }]
+    }
+
+    #[test]
+    fn failed_inline_calculation_never_shows_the_old_value() {
+        let calcs = ratio();
+        let original = "Inventory\nCount: 2\nPer item:";
+        let snapshots = capture_line_snapshots(original, &calcs);
+        assert_eq!(
+            merged_annotations(original, &calcs, &snapshots, false)[0].display,
+            "50"
+        );
+        assert!(
+            merged_annotations("Inventory\nCount: 0\nPer item:", &calcs, &snapshots, false)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn moved_inline_calculation_never_anchors_to_the_line_in_its_old_slot() {
+        let calcs = ratio();
+        let snapshots = capture_line_snapshots("Inventory\nCount: 2\nPer item:", &calcs);
+        let updated =
+            merged_annotations("Inventory\nCount: 4\nPer item:", &calcs, &snapshots, false);
+        assert_eq!(updated[0].display, "25");
+        let moved = "Inventory\nCount: 4\nUnrelated text\nPer item:";
+        assert!(merged_annotations(moved, &calcs, &snapshots, true).is_empty());
+        let ambiguous = "Inventory\nCount: 4\nPer item:\nPer item:";
+        assert!(merged_annotations(ambiguous, &calcs, &snapshots, true).is_empty());
+    }
+
+    #[test]
+    fn frozen_inline_calculation_hides_when_any_source_input_changes() {
+        let mut calcs = ratio();
+        calcs[0].expr = None;
+        let original = "Inventory\nCount: 2\nPer item:";
+        let snapshots = capture_line_snapshots(original, &calcs);
+        assert_eq!(
+            merged_annotations(original, &calcs, &snapshots, false)[0].display,
+            "50"
+        );
+        assert!(
+            merged_annotations("Inventory\nCount: 4\nPer item:", &calcs, &snapshots, false)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn control_changes_do_not_refresh_edges_or_clear_filters() {
+        let (mut app, id) = app_with_active_view();
+        app.filters.insert("items".into(), "apple".into());
+        app.live_edges.remove(&id);
+
+        app.control("count".into(), ControlValue::Number(2.0))
+            .unwrap();
+        assert_eq!(
+            app.view.as_ref().unwrap().controls_state["count"],
+            ControlValue::Number(2.0)
+        );
+        assert!(!app.live_edges.contains_key(&id));
+        app.reset_controls().unwrap();
+        assert!(app.view.as_ref().unwrap().controls_state.is_empty());
+        assert!(!app.live_edges.contains_key(&id));
+        assert_eq!(app.filters["items"], "apple");
+    }
+
+    fn app_with_active_view() -> (Desktop, NoteId) {
+        let mut app = Desktop::new(SqliteNoteStore::open(":memory:").unwrap()).unwrap();
+        app.create().unwrap();
+        let note = app.note.as_ref().unwrap();
+        let notes_ai::CompileOutcome::Compiled(spec) = compiler(Default::default())
+            .compile_view_spec(note, "total", None, &[])
+            .unwrap()
+        else {
+            panic!("expected a compiled view");
+        };
+        let id = note.id;
+        app.install(spec).unwrap();
+        (app, id)
+    }
+
+    #[test]
+    fn pinned_control_preview_persists_only_the_final_value() {
+        let (mut app, id) = app_with_active_view();
+        app.pin(true).unwrap();
+        app.stage_control("count".into(), ControlValue::Number(2.0))
+            .unwrap();
+        app.stage_control("count".into(), ControlValue::Number(3.0))
+            .unwrap();
+        assert_eq!(
+            app.view.as_ref().unwrap().controls_state["count"],
+            ControlValue::Number(3.0)
+        );
+        assert!(
+            app.store.list_pinned_views(id).unwrap()[0]
+                .controls_state
+                .is_empty()
+        );
+
+        app.flush_controls().unwrap();
+        assert_eq!(
+            app.store.list_pinned_views(id).unwrap()[0].controls_state["count"],
+            ControlValue::Number(3.0)
+        );
+
+        app.stage_control("count".into(), ControlValue::Number(4.0))
+            .unwrap();
+        app.open(id).unwrap();
+        assert_eq!(
+            app.view.as_ref().unwrap().controls_state["count"],
+            ControlValue::Number(4.0)
+        );
+        app.reset_controls().unwrap();
+        assert!(
+            app.store.list_pinned_views(id).unwrap()[0]
+                .controls_state
+                .is_empty()
+        );
+    }
+}

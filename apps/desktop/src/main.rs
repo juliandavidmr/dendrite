@@ -1,4 +1,5 @@
 mod app_state;
+mod bindings;
 mod ui;
 
 use std::{env, error::Error, fs::OpenOptions, io::Write, path::Path};

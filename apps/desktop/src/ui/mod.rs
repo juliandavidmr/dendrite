@@ -15,7 +15,7 @@ use std::{
 use gpui::{
     Animation, AnimationExt as _, App, AppContext, Bounds, Context, Entity, EntityInputHandler,
     KeyDownEvent, MouseButton, Pixels, SharedString, Subscription, Task, Transformation, Window,
-    WindowControlArea, div, percentage, point, prelude::*, px,
+    WindowControlArea, div, percentage, point, prelude::*, px, size,
 };
 use gpui_component::{
     InteractiveElementExt as _, Sizable, StyledExt,
@@ -30,7 +30,9 @@ use notes_domain::{
 };
 use notes_storage::NoteCandidate;
 
-use crate::app_state::{Desktop, Result, capture_line_snapshots, compiler, merged_annotations};
+use crate::app_state::{
+    Desktop, InlineCalcSnapshot, Result, capture_line_snapshots, compiler, merged_annotations,
+};
 use context_menu::{ContextMenuState, ContextMenuTarget};
 use sidebar::FolderDraftMode;
 
@@ -99,7 +101,7 @@ pub struct Editor {
     choice: Option<Choice>,
     ai_suggestions: Vec<Suggestion>,
     ai_inline_calcs: Vec<CompiledInlineCalc>,
-    ai_calc_snapshots: HashMap<usize, String>,
+    ai_calc_snapshots: InlineCalcSnapshot,
     expanded_folders: HashSet<FolderId>,
     expanded_notes: HashSet<NoteId>,
     folder_draft: Option<FolderDraftMode>,
@@ -199,7 +201,7 @@ impl Editor {
             choice: None,
             ai_suggestions: vec![],
             ai_inline_calcs: vec![],
-            ai_calc_snapshots: HashMap::new(),
+            ai_calc_snapshots: InlineCalcSnapshot::default(),
             expanded_folders: HashSet::new(),
             expanded_notes: HashSet::new(),
             folder_draft: None,
@@ -269,7 +271,7 @@ impl Editor {
         self.selection = None;
         self.ai_suggestions.clear();
         self.ai_inline_calcs.clear();
-        self.ai_calc_snapshots.clear();
+        self.ai_calc_snapshots = InlineCalcSnapshot::default();
         self.last_suggested = None;
         self.links = None;
         self.link_range = None;
@@ -790,12 +792,12 @@ impl Editor {
         let editor_width = (viewport_width - px(sidebar_w + right_w)).max(px(320.));
         let views_panel_open = self.views_panel;
         let ai_processing = self.suggest_busy || self.busy;
-        let ai_status_label = if self.busy {
-            "Generating…"
+        let ai_tooltip = if self.busy {
+            "Generating view… Click to cancel"
         } else {
-            "Analyzing…"
+            "Analyzing note… Click to cancel"
         };
-        let views_icon_color = if views_panel_open || ai_processing {
+        let views_icon_color = if views_panel_open {
             theme::claude_warm()
         } else {
             theme::ink_secondary()
@@ -910,107 +912,23 @@ impl Editor {
                             .when(ai_processing, |right| {
                                 right.child(
                                     div()
-                                        .id("ai-processing-pill")
-                                        .h(px(24.))
-                                        .px_2p5()
-                                        .rounded(px(theme::RADIUS_PILL))
-                                        .bg(theme::tint_warm())
-                                        .border_1()
-                                        .border_color(theme::tint_warm_border())
+                                        .id("ai-processing-indicator")
+                                        .size(px(28.))
+                                        .rounded(px(theme::RADIUS_MD))
                                         .flex()
                                         .items_center()
-                                        .gap_1p5()
+                                        .justify_center()
                                         .cursor_pointer()
-                                        .hover(|s| s.border_color(theme::claude_warm()))
-                                        .tooltip(|window, cx| {
-                                            Tooltip::new("Click to cancel AI processing")
-                                                .build(window, cx)
+                                        .hover(|s| s.bg(theme::sidebar_hover()))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(ai_tooltip).build(window, cx)
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.cancel_job();
                                             this.cancel_suggest_job();
                                             cx.notify();
                                         }))
-                                        .child(
-                                            div()
-                                                .relative()
-                                                .w(px(15.))
-                                                .h(px(15.))
-                                                .flex_shrink_0()
-                                                .child(
-                                                    icons::icon_sized(
-                                                        icons::LOADER_RING,
-                                                        15.0,
-                                                        theme::claude_warm().opacity(0.22),
-                                                    )
-                                                    .absolute()
-                                                    .inset_0(),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .inset_0()
-                                                        .child(
-                                                            icons::icon_sized(
-                                                                icons::LOADER_ARC,
-                                                                15.0,
-                                                                theme::claude_warm(),
-                                                            )
-                                                            .with_animation(
-                                                                "ai-loader-spin",
-                                                                Animation::new(
-                                                                    Duration::from_millis(900),
-                                                                )
-                                                                .repeat(),
-                                                                |icon, delta| {
-                                                                    icon.with_transformation(
-                                                                        Transformation::rotate(
-                                                                            percentage(delta),
-                                                                        ),
-                                                                    )
-                                                                },
-                                                            ),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .inset_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .child(icons::icon_sized(
-                                                            icons::AI_SPARK,
-                                                            7.0,
-                                                            theme::claude_warm(),
-                                                        ))
-                                                        .with_animation(
-                                                            "ai-loader-pulse",
-                                                            Animation::new(Duration::from_millis(
-                                                                1400,
-                                                            ))
-                                                            .repeat(),
-                                                            |el, delta| {
-                                                                let alpha = 0.35
-                                                                    + 0.65
-                                                                        * (0.5
-                                                                            - 0.5
-                                                                                * (delta
-                                                                                    * std::f32::consts::TAU)
-                                                                                    .cos());
-                                                                el.opacity(alpha)
-                                                            },
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .font_medium()
-                                                .text_color(theme::claude_warm())
-                                                .whitespace_nowrap()
-                                                .child(ai_status_label),
-                                        ),
+                                        .child(ai_loader_emblem()),
                                 )
                             })
                             .child(
@@ -1752,6 +1670,115 @@ impl Render for Editor {
     }
 }
 
+fn ai_loader_emblem() -> impl IntoElement {
+    div()
+        .relative()
+        .size(px(18.))
+        .flex_shrink_0()
+        // Outer organic dual-arc orbit with gentle sinusoidal wobble
+        .child(
+            div().absolute().inset_0().child(
+                icons::icon_sized(
+                    icons::AI_ORBIT_OUTER,
+                    18.0,
+                    theme::claude_warm().opacity(0.45),
+                )
+                .with_animation(
+                    "ai-orbit-outer",
+                    Animation::new(Duration::from_millis(2400)).repeat(),
+                    |icon, delta| {
+                        let angle = delta + 0.06 * (delta * std::f32::consts::TAU).sin();
+                        icon.with_transformation(Transformation::rotate(percentage(angle)))
+                    },
+                ),
+            ),
+        )
+        // Counter-rotating tilted orbital ellipse that breathes in scale
+        .child(
+            div().absolute().inset_0().child(
+                icons::icon_sized(
+                    icons::AI_ORBIT_INNER,
+                    18.0,
+                    theme::claude_warm().opacity(0.28),
+                )
+                .with_animation(
+                    "ai-orbit-inner",
+                    Animation::new(Duration::from_millis(3600)).repeat(),
+                    |icon, delta| {
+                        let breath = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
+                        let scale = 0.90 + 0.14 * breath;
+                        icon.with_transformation(
+                            Transformation::rotate(percentage(1.0 - delta))
+                                .with_scaling(size(scale, scale)),
+                        )
+                    },
+                ),
+            ),
+        )
+        // Echo 45-degree offset counter-rotating Bezier star (4 <-> 8 point bloom)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    icons::icon_sized(icons::AI_BLOOM, 10.0, theme::claude_warm()).with_animation(
+                        "ai-bloom-echo-xf",
+                        Animation::new(Duration::from_millis(2200)).repeat(),
+                        |icon, delta| {
+                            let echo = 0.5 + 0.5 * (delta * std::f32::consts::TAU).cos();
+                            let scale = 0.65 + 0.38 * echo;
+                            icon.with_transformation(
+                                Transformation::rotate(percentage(0.125 - delta * 0.25))
+                                    .with_scaling(size(scale, scale)),
+                            )
+                        },
+                    ),
+                )
+                .with_animation(
+                    "ai-bloom-echo-op",
+                    Animation::new(Duration::from_millis(2200)).repeat(),
+                    |el, delta| {
+                        let echo = 0.5 + 0.5 * (delta * std::f32::consts::TAU).cos();
+                        el.opacity(0.16 + 0.34 * echo)
+                    },
+                ),
+        )
+        // Primary breathing Bezier star
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    icons::icon_sized(icons::AI_BLOOM, 11.5, theme::claude_warm()).with_animation(
+                        "ai-bloom-main-xf",
+                        Animation::new(Duration::from_millis(2200)).repeat(),
+                        |icon, delta| {
+                            let breath = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
+                            let scale = 0.76 + 0.30 * breath;
+                            icon.with_transformation(
+                                Transformation::rotate(percentage(delta * 0.5))
+                                    .with_scaling(size(scale, scale)),
+                            )
+                        },
+                    ),
+                )
+                .with_animation(
+                    "ai-bloom-main-op",
+                    Animation::new(Duration::from_millis(2200)).repeat(),
+                    |el, delta| {
+                        let breath = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
+                        el.opacity(0.55 + 0.40 * breath)
+                    },
+                ),
+        )
+}
+
 fn format_annotation_label(
     kind: InlineCalcKind,
     display: &str,
@@ -2103,7 +2130,8 @@ mod tests {
             },
         ];
 
-        let rows = merged_annotations(note, &ai_calcs, &HashMap::new(), false);
+        let snapshots = capture_line_snapshots(note, &ai_calcs);
+        let rows = merged_annotations(note, &ai_calcs, &snapshots, false);
         assert_eq!(rows.len(), 3);
 
         // Line 0: deterministic wins.
