@@ -37,6 +37,7 @@ pub struct Desktop {
     edges: HashMap<NoteId, HashSet<NoteId>>,
     live_edges: HashMap<NoteId, HashSet<NoteId>>,
     headers: Vec<(NoteId, String, i64)>,
+    previews: HashMap<NoteId, String>,
 }
 
 pub fn compiler(config: AiRoutingConfig) -> ViewSpecCompiler<AiRouter> {
@@ -50,10 +51,14 @@ impl Desktop {
             .map(|json| serde_json::from_str(&json))
             .transpose()?
             .unwrap_or_default();
-        let headers = store
-            .list_notes()?
+        let stored_notes = store.list_notes()?;
+        let mut previews = HashMap::with_capacity(stored_notes.len());
+        let headers = stored_notes
             .into_iter()
-            .map(|note| (note.id, note.title, note.sync.modified_at_ms))
+            .map(|note| {
+                previews.insert(note.id, preview_from_markdown(&note.markdown));
+                (note.id, note.title, note.sync.modified_at_ms)
+            })
             .collect();
         let mut app = Self {
             store,
@@ -67,6 +72,7 @@ impl Desktop {
             edges: HashMap::new(),
             live_edges: HashMap::new(),
             headers,
+            previews,
         };
         app.load_edges()?;
         if let Some((id, _)) = app.notes("")?.first() {
@@ -152,6 +158,10 @@ impl Desktop {
             .collect())
     }
 
+    pub fn note_preview(&self, id: NoteId) -> &str {
+        self.previews.get(&id).map_or("", String::as_str)
+    }
+
     fn update_header(&mut self, note: &Note) {
         self.headers.retain(|(id, _, _)| *id != note.id);
         let time = note.sync.modified_at_ms;
@@ -160,6 +170,8 @@ impl Desktop {
             .partition_point(|(_, _, modified)| *modified > time);
         self.headers
             .insert(index, (note.id, note.title.clone(), time));
+        self.previews
+            .insert(note.id, preview_from_markdown(&note.markdown));
     }
 
     pub fn open(&mut self, id: NoteId) -> Result<()> {
@@ -190,6 +202,7 @@ impl Desktop {
         let id = self.note.as_ref().ok_or("No note selected")?.id;
         self.store.soft_delete_note(id)?;
         self.headers.retain(|row| row.0 != id);
+        self.previews.remove(&id);
         self.note = None;
         self.filters.clear();
         self.view = None;
@@ -475,22 +488,33 @@ impl Desktop {
     }
 }
 
-pub fn annotations(text: &str) -> Vec<String> {
+pub struct AnnotationRow {
+    pub expression: String,
+    pub display: String,
+}
+
+pub fn annotations(text: &str) -> Vec<AnnotationRow> {
     annotate(text)
         .into_iter()
         .filter_map(|annotation| {
             let expression = text.get(annotation.source_bytes.clone())?;
-            let line = text[..annotation.source_bytes.start]
-                .bytes()
-                .filter(|&c| c == b'\n')
-                .count()
-                + 1;
-            Some(format!(
-                "Line {line} · {expression} → {}",
-                annotation.display
-            ))
+            Some(AnnotationRow {
+                expression: expression.trim().to_owned(),
+                display: annotation.display,
+            })
         })
         .collect()
+}
+
+pub(crate) fn preview_from_markdown(markdown: &str) -> String {
+    markdown
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .nth(1)
+        .map(|line| line.trim().trim_start_matches(['#', '-', '*', '>']).trim())
+        .filter(|line| !line.is_empty())
+        .map(|line| line.chars().take(80).collect())
+        .unwrap_or_default()
 }
 
 pub fn scalar(value: &EvalValue) -> String {

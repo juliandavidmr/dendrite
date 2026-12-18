@@ -13,7 +13,7 @@ use notes_sync::{
 };
 use uuid::Uuid;
 
-use super::{Desktop, Result};
+use super::{Desktop, Result, preview_from_markdown};
 
 const MAX_ENVELOPE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -69,11 +69,15 @@ impl Desktop {
                 merged.new_ops,
             ))
         })?;
-        self.headers = self
-            .store
-            .list_notes()?
+        let stored_notes = self.store.list_notes()?;
+        self.previews.clear();
+        self.headers = stored_notes
             .into_iter()
-            .map(|note| (note.id, note.title, note.sync.modified_at_ms))
+            .map(|note| {
+                self.previews
+                    .insert(note.id, preview_from_markdown(&note.markdown));
+                (note.id, note.title, note.sync.modified_at_ms)
+            })
             .collect();
         // Opening normally dismisses the outgoing view, which would rewrite synced edges.
         self.note = None;

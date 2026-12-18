@@ -1,13 +1,13 @@
-use gpui::{Context, PathPromptOptions, SharedString, Window, div, prelude::*};
+use gpui::{Context, PathPromptOptions, SharedString, Window, div, prelude::*, px};
 use gpui_component::{
-    Selectable,
-    button::Button,
+    Sizable, StyledExt,
+    button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputState},
 };
 use notes_domain::{CloudProviderKind, DesktopCli, ProviderConfig, TaskCategory};
 
-use super::{Editor, InputEntity, field, report};
+use super::{Editor, InputEntity, field, report, theme};
 
 const TASKS: [(Option<TaskCategory>, &str); 6] = [
     (None, "Default"),
@@ -289,39 +289,254 @@ impl Editor {
 
     pub(super) fn settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let form = &self.settings;
-        div().flex().flex_col().gap_3().child(div().text_lg().child("AI settings"))
-            .child(div().text_sm().child("Configured providers can receive note text when used. API keys are read from the app environment."))
-            .child(div().flex().flex_wrap().gap_2().children(TASKS.into_iter().map(|(task, label)| {
-                Button::new(SharedString::from(format!("task-{label}"))).label(label).selected(form.task == task)
-                    .on_click(cx.listener(move |this, _, window, cx| { this.settings.task = task; this.load_route(window, cx); cx.notify(); }))
-            })))
-            .child(div().flex().flex_wrap().gap_2().children(PROVIDERS.into_iter().map(|(kind, label)| {
-                Button::new(SharedString::from(format!("provider-{label}"))).label(label).selected(form.provider == kind)
-                    .on_click(cx.listener(move |this, _, window, cx| this.choose_provider(kind, window, cx)))
-            })))
-            .when(form.provider != Kind::Fallback, |panel| panel.child(Input::new(&form.model)))
-            .when(matches!(form.provider, Kind::Cloud(_) | Kind::Ollama), |panel| panel.child(Input::new(&form.endpoint)))
-            .when(matches!(form.provider, Kind::Cloud(_)), |panel| panel.child(Input::new(&form.key)))
-            .when(form.provider == Kind::Ollama, |panel| {
-                panel.child(Checkbox::new("ollama-opt-in").label("Enable Ollama").checked(form.enabled)
-                    .on_click(cx.listener(|this, enabled: &bool, _, cx| { this.settings.enabled = *enabled; cx.notify(); })))
-            })
-            .child(Button::new("save-route").label("Save routing").on_click(cx.listener(|this, _, _, cx| this.save_route(cx))))
-            .child(div().text_lg().child("Code execution"))
-            .child(Checkbox::new("bash-opt-in").label("Allow Desktop Bash Execution")
-                .checked(self.state.allow_bash().unwrap_or(false))
-                .on_click(cx.listener(|this, enabled: &bool, _, cx| {
-                    report(&mut this.status, this.state.set_allow_bash(*enabled), "Execution preference saved");
-                    cx.notify();
-                })))
-            .child(div().text_sm().child("Bash runs with your account permissions. Only run code you trust."))
-            .child(div().text_lg().child("Encrypted file sync"))
-            .child(div().text_sm().child("Use the same randomly generated key on both devices. Import can replace or remove conflicting notes; only import from trusted peers."))
-            .child(Input::new(&form.sync_key))
-            .child(div().flex().flex_wrap().gap_2()
-                .child(Button::new("export-sync").label("Export Encrypted Sync Bundle")
-                    .on_click(cx.listener(|this, _, window, cx| this.sync_bundle(false, window, cx))))
-                .child(Button::new("import-sync").label("Import & Merge Sync Bundle")
-                    .on_click(cx.listener(|this, _, window, cx| this.sync_bundle(true, window, cx)))))
+        let subtle = theme::subtle_button(cx);
+        div()
+            .w_full()
+            .max_w(px(theme::SETTINGS_MAX_WIDTH))
+            .mx_auto()
+            .px_8()
+            .py_6()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(
+                div()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(theme::rule())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_semibold()
+                            .text_color(theme::ink())
+                            .child("Settings"),
+                    )
+                    .child(
+                        Button::new("settings-back")
+                            .label("Back to note")
+                            .ghost()
+                            .small()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)),
+                            ),
+                    ),
+            )
+            // Section 1: AI Routing & Providers
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_semibold()
+                                    .text_color(theme::ink())
+                                    .child("AI routing and providers"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::muted())
+                                    .child("Configured providers receive note text only when invoked. API keys are read from environment variables."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme::muted())
+                                    .child("Task"),
+                            )
+                            .child(div().flex().flex_wrap().gap_1p5().children(
+                                TASKS.into_iter().map(|(task, label)| {
+                                    let active = form.task == task;
+                                    Button::new(SharedString::from(format!("task-{label}")))
+                                        .label(label)
+                                        .custom(theme::pill_button(active, cx))
+                                        .small()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.settings.task = task;
+                                            this.load_route(window, cx);
+                                            cx.notify();
+                                        }))
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme::muted())
+                                    .child("Provider"),
+                            )
+                            .child(div().flex().flex_wrap().gap_1p5().children(
+                                PROVIDERS.into_iter().map(|(kind, label)| {
+                                    let active = form.provider == kind;
+                                    Button::new(SharedString::from(format!("provider-{label}")))
+                                        .label(label)
+                                        .custom(theme::pill_button(active, cx))
+                                        .small()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.choose_provider(kind, window, cx)
+                                        }))
+                                }),
+                            )),
+                    )
+                    .when(form.provider != Kind::Fallback, |section| {
+                        section.child(labeled_field("Model", &form.model))
+                    })
+                    .when(
+                        matches!(form.provider, Kind::Cloud(_) | Kind::Ollama),
+                        |section| section.child(labeled_field("Endpoint URL", &form.endpoint)),
+                    )
+                    .when(matches!(form.provider, Kind::Cloud(_)), |section| {
+                        section.child(labeled_field("API key environment variable", &form.key))
+                    })
+                    .when(form.provider == Kind::Ollama, |section| {
+                        section.child(
+                            Checkbox::new("ollama-opt-in")
+                                .label("Enable Ollama")
+                                .checked(form.enabled)
+                                .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                                    this.settings.enabled = *enabled;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        div().pt_1().child(
+                            Button::new("save-route")
+                                .label("Save route")
+                                .primary()
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| this.save_route(cx))),
+                        ),
+                    ),
+            )
+            // Section 2: Code Execution
+            .child(
+                div()
+                    .pt_5()
+                    .border_t_1()
+                    .border_color(theme::rule())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .text_color(theme::ink())
+                            .child("Code execution"),
+                    )
+                    .child(
+                        Checkbox::new("bash-opt-in")
+                            .label("Allow Desktop Bash Execution")
+                            .checked(self.state.allow_bash().unwrap_or(false))
+                            .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                                report(
+                                    &mut this.status,
+                                    this.state.set_allow_bash(*enabled),
+                                    "Execution preference saved",
+                                );
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::muted())
+                            .child("JavaScript blocks run sandboxed. Bash runs directly on macOS/Unix with your account permissions; only run code you trust."),
+                    ),
+            )
+            // Section 3: Encrypted Local Sync
+            .child(
+                div()
+                    .pt_5()
+                    .border_t_1()
+                    .border_color(theme::rule())
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_semibold()
+                                    .text_color(theme::ink())
+                                    .child("Encrypted local sync"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::muted())
+                                    .child("Use the same 64-hex shared key on both devices. Importing can replace or remove conflicting notes; only import from trusted peers."),
+                            ),
+                    )
+                    .child(labeled_field("Shared sync key", &form.sync_key))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("export-sync")
+                                    .label("Export encrypted bundle")
+                                    .custom(subtle)
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.sync_bundle(false, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("import-sync")
+                                    .label("Import and merge")
+                                    .custom(subtle)
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.sync_bundle(true, window, cx)
+                                    })),
+                            ),
+                    ),
+            )
     }
+}
+
+fn labeled_field(label: &'static str, input: &InputEntity) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .font_medium()
+                .text_color(theme::ink_2())
+                .child(label),
+        )
+        .child(Input::new(input).small())
 }

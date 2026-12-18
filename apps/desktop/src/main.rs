@@ -3,7 +3,7 @@ mod ui;
 
 use std::{env, error::Error, fs::OpenOptions, io::Write, path::Path};
 
-use gpui::{AppContext, Application, TitlebarOptions, WindowOptions};
+use gpui::{AppContext, Application, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
 use notes_storage::{NoteStore, SqliteNoteStore};
 
@@ -41,7 +41,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     Application::new().run(move |cx| {
         gpui_component::init(cx);
+        ui::theme::install(cx);
         let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(
+                size(px(ui::theme::WINDOW_WIDTH), px(ui::theme::WINDOW_HEIGHT)),
+                cx,
+            )),
             titlebar: Some(TitlebarOptions {
                 title: Some("Dendrite".into()),
                 ..Default::default()
