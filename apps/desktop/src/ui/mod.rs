@@ -1,13 +1,14 @@
 mod code;
 mod derived;
+pub mod icons;
 mod settings;
 pub mod theme;
 
 use std::{collections::HashMap, ops::Range, time::Duration};
 
 use gpui::{
-    App, AppContext, Context, Entity, EntityInputHandler, MouseButton, SharedString, Subscription,
-    Task, Window, div, prelude::*, px,
+    App, AppContext, Bounds, Context, Entity, EntityInputHandler, MouseButton, Pixels,
+    SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::{
     Sizable, StyledExt,
@@ -21,6 +22,18 @@ use notes_storage::NoteCandidate;
 use crate::app_state::{Desktop, Result, annotations, compiler};
 
 type InputEntity = Entity<InputState>;
+
+const EDITOR_PAD_X: f32 = 16.0;
+const EDITOR_PAD_Y: f32 = 12.0;
+const ANNOTATION_GAP_X: f32 = 12.0;
+
+struct PositionedAnnotation {
+    left: Pixels,
+    top: Pixels,
+    height: Pixels,
+    label: String,
+    is_error: bool,
+}
 
 enum Job {
     Suggest(Option<Range<usize>>),
@@ -69,6 +82,7 @@ pub struct Editor {
     inspecting: bool,
     show_settings: bool,
     confirm_delete: bool,
+    annotations_dirty: bool,
     status: SharedString,
     code_output: HashMap<usize, (bool, SharedString)>,
     job: Option<Task<()>>,
@@ -153,6 +167,7 @@ impl Editor {
             inspecting: false,
             show_settings: false,
             confirm_delete: false,
+            annotations_dirty: true,
             status: "".into(),
             code_output: HashMap::new(),
             job: None,
@@ -170,6 +185,7 @@ impl Editor {
         self.ai_suggestions.clear();
         self.links = None;
         self.confirm_delete = false;
+        self.annotations_dirty = true;
         self.inspecting = false;
         self.controls.clear();
         let text = self
@@ -214,6 +230,7 @@ impl Editor {
         self.code_output.clear();
         self.ai_suggestions.clear();
         self.confirm_delete = false;
+        self.annotations_dirty = true;
         let result = self.state.edit(text.to_string());
         if report(&mut self.status, result, "Saved locally").is_some() {
             let cursor = self.input.read(cx).cursor();
@@ -465,14 +482,12 @@ impl Editor {
                     )
                     .child(
                         Button::new("new")
-                            .label("+")
                             .primary()
                             .small()
                             .tooltip("New note")
                             .size_6()
                             .px_0()
-                            .text_base()
-                            .font_medium()
+                            .child(icons::icon(icons::PLUS, theme::accent_ink()))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.create_note(window, cx)),
                             ),
@@ -635,7 +650,6 @@ impl Editor {
                     .flex_shrink_0()
                     .child(
                         Button::new("sidebar-toggle")
-                            .label(if self.sidebar { "Hide" } else { "Notes" })
                             .tooltip(if self.sidebar {
                                 "Hide sidebar"
                             } else {
@@ -644,8 +658,12 @@ impl Editor {
                             .ghost()
                             .small()
                             .compact()
+                            .size_6()
+                            .px_0()
+                            .child(icons::icon(icons::PANEL_LEFT, theme::ink_2()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar = !this.sidebar;
+                                this.annotations_dirty = true;
                                 cx.notify();
                             })),
                     )
@@ -689,9 +707,12 @@ impl Editor {
                         .child(div().min_w_0().flex_1().child(Input::new(&self.ask).small()))
                         .child(
                             Button::new("generate")
-                                .label("Generate")
                                 .primary()
                                 .small()
+                                .size_6()
+                                .px_0()
+                                .tooltip("Generate view")
+                                .child(icons::icon(icons::SEND, theme::accent_ink()))
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.generate(window, cx)),
                                 ),
@@ -742,10 +763,13 @@ impl Editor {
                         .when(!self.confirm_delete, |actions| {
                             actions.child(
                                 Button::new("delete")
-                                    .label("Delete")
                                     .ghost()
                                     .small()
                                     .compact()
+                                    .size_6()
+                                    .px_0()
+                                    .tooltip("Delete note")
+                                    .child(icons::icon(icons::TRASH, theme::ink_2()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_delete = this.state.note.is_some();
                                         cx.notify();
@@ -842,7 +866,51 @@ impl Editor {
         let moss_pill = theme::pill_button(true, cx);
         let neutral_pill = theme::pill_button(false, cx);
 
-        let _ = window;
+        if !inline_annotations.is_empty() && self.annotations_dirty {
+            self.annotations_dirty = false;
+            let entity = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = entity.update(cx, |_, cx| cx.notify());
+            });
+        }
+        let positioned_annotations: Vec<PositionedAnnotation> = if inline_annotations.is_empty() {
+            Vec::new()
+        } else {
+            self.input.update(cx, |input, cx| {
+                let Some(origin_bounds) =
+                    input.bounds_for_range(0..0, Bounds::default(), window, cx)
+                else {
+                    return Vec::new();
+                };
+                let visible_top = origin_bounds.origin.y;
+                inline_annotations
+                    .into_iter()
+                    .filter_map(|row| {
+                        let utf16 = utf8_to_utf16_offset(&text, row.anchor_byte);
+                        let bounds =
+                            input.bounds_for_range(utf16..utf16, Bounds::default(), window, cx)?;
+                        if bounds.origin.x <= px(0.) {
+                            return None;
+                        }
+                        let top = px(EDITOR_PAD_Y) + (bounds.origin.y - visible_top);
+                        let left = px(EDITOR_PAD_X) + bounds.origin.x + px(ANNOTATION_GAP_X);
+                        let label = if row.ends_with_equals {
+                            row.display
+                        } else {
+                            format!("= {}", row.display)
+                        };
+                        Some(PositionedAnnotation {
+                            left,
+                            top,
+                            height: bounds.size.height,
+                            label,
+                            is_error: row.is_error,
+                        })
+                    })
+                    .collect()
+            })
+        };
+
         let mut canvas = div()
             .id("writing-canvas")
             .flex_1()
@@ -853,9 +921,11 @@ impl Editor {
             .child(
                 div()
                     .id("markdown")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .overflow_hidden()
                     .on_key_up(
                         cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
                     )
@@ -863,60 +933,52 @@ impl Editor {
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
                     )
+                    .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                        this.annotations_dirty = true;
+                        cx.notify();
+                    }))
                     .child(
                         Input::new(&self.input)
                             .appearance(false)
                             .h_full()
-                            .px_4()
-                            .py_3(),
-                    ),
+                            .px(px(EDITOR_PAD_X))
+                            .py(px(EDITOR_PAD_Y)),
+                    )
+                    .when(!positioned_annotations.is_empty(), |editor_wrap| {
+                        editor_wrap.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .overflow_hidden()
+                                .children(positioned_annotations.into_iter().map(|pill| {
+                                    let (bg, fg) = if pill.is_error {
+                                        (theme::tint_clay(), theme::clay_ink())
+                                    } else {
+                                        (theme::tint_moss(), theme::ink())
+                                    };
+                                    div()
+                                        .absolute()
+                                        .left(pill.left)
+                                        .top(pill.top)
+                                        .h(pill.height)
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .bg(bg)
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .px_2()
+                                                .py_0p5()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(fg)
+                                                .whitespace_nowrap()
+                                                .child(pill.label),
+                                        )
+                                })),
+                        )
+                    }),
             );
-
-        if !inline_annotations.is_empty() {
-            canvas = canvas.child(
-                div()
-                    .id("annotations")
-                    .flex_shrink_0()
-                    .max_h(px(140.))
-                    .overflow_y_scroll()
-                    .border_t_1()
-                    .border_color(theme::rule())
-                    .px_4()
-                    .py_1p5()
-                    .flex()
-                    .flex_col()
-                    .children(inline_annotations.into_iter().enumerate().map(|(i, row)| {
-                        div()
-                            .py_1()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .when(i > 0, |item| {
-                                item.border_t_1().border_color(theme::rule())
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::muted())
-                                    .truncate()
-                                    .child(row.expression),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .bg(theme::tint_moss())
-                                    .rounded(px(theme::RADIUS_SM))
-                                    .px_2()
-                                    .py_0p5()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme::ink())
-                                    .child(row.display),
-                            )
-                    })),
-            );
-        }
 
         if let Some(code) = self.code_panel(cx) {
             canvas = canvas.child(
@@ -1218,6 +1280,11 @@ fn run_job(
     }
 }
 
+fn utf8_to_utf16_offset(text: &str, byte_offset: usize) -> usize {
+    text.get(..byte_offset)
+        .map_or(0, |prefix| prefix.encode_utf16().count())
+}
+
 fn utf16_range(text: &str, range: Range<usize>) -> Option<Range<usize>> {
     if range.is_empty() {
         return None;
@@ -1282,5 +1349,29 @@ mod tests {
     fn selection_converts_native_utf16_offsets_to_utf8() {
         assert_eq!(utf16_range("💡text", 2..6), Some(4..8));
         assert_eq!(utf16_range("💡text", 1..2), None);
+        assert_eq!(utf8_to_utf16_offset("💡text", 4), 2);
+        assert_eq!(utf8_to_utf16_offset("💡text", 8), 6);
+    }
+
+    #[test]
+    fn inline_annotations_anchor_at_end_of_each_calculation_line() {
+        let note = "2+2+3+4+43213123\ndsdsa\n3213+32123123\n2 + 2 =  ";
+        let rows = annotations(note);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(&note[..rows[0].anchor_byte], "2+2+3+4+43213123");
+        assert_eq!(rows[0].display, "43213134");
+        assert!(!rows[0].ends_with_equals);
+        assert_eq!(
+            &note[..rows[1].anchor_byte],
+            "2+2+3+4+43213123\ndsdsa\n3213+32123123"
+        );
+        assert_eq!(rows[1].display, "32126336");
+        assert!(!rows[1].ends_with_equals);
+        assert_eq!(
+            &note[..rows[2].anchor_byte],
+            "2+2+3+4+43213123\ndsdsa\n3213+32123123\n2 + 2 ="
+        );
+        assert_eq!(rows[2].display, "4");
+        assert!(rows[2].ends_with_equals);
     }
 }

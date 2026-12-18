@@ -39,7 +39,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let state = app_state::Desktop::new(SqliteNoteStore::open(path)?)?;
 
-    Application::new().run(move |cx| {
+    Application::new()
+        .with_assets(ui::icons::Assets)
+        .run(move |cx| {
         gpui_component::init(cx);
         ui::theme::install(cx);
         let options = WindowOptions {

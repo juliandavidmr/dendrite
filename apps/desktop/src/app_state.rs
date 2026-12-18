@@ -489,18 +489,29 @@ impl Desktop {
 }
 
 pub struct AnnotationRow {
-    pub expression: String,
+    pub anchor_byte: usize,
     pub display: String,
+    pub is_error: bool,
+    pub ends_with_equals: bool,
 }
 
 pub fn annotations(text: &str) -> Vec<AnnotationRow> {
     annotate(text)
         .into_iter()
         .filter_map(|annotation| {
-            let expression = text.get(annotation.source_bytes.clone())?;
+            let end = annotation.source_bytes.end;
+            let suffix = text.get(end..)?;
+            let line_end = suffix.find('\n').map_or(text.len(), |rel| end + rel);
+            let trimmed_end = text.get(..line_end)?.trim_end().len();
+            let anchor_byte = trimmed_end.max(end);
+            let ends_with_equals = text
+                .get(end..anchor_byte)
+                .is_some_and(|tail| tail.trim_end().ends_with('='));
             Some(AnnotationRow {
-                expression: expression.trim().to_owned(),
+                anchor_byte,
                 display: annotation.display,
+                is_error: annotation.error.is_some(),
+                ends_with_equals,
             })
         })
         .collect()
