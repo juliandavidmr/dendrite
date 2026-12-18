@@ -58,15 +58,22 @@ fn snapshot(db: &Connection) -> Result<SyncSnapshot, StoreError> {
 }
 
 fn apply(db: &Connection, old: &SyncSnapshot, next: &SyncSnapshot) -> Result<(), StoreError> {
-    for note in next
+    let existing_folders = crate::load_folder_parents(db)?;
+    let changed_notes: Vec<_> = next
         .notes
         .values()
         .filter(|note| old.notes.get(&note.id) != Some(*note))
-    {
+        .collect();
+    for note in &changed_notes {
+        let folder_id = note
+            .folder_id
+            .filter(|fid| existing_folders.contains_key(fid))
+            .map(|f| f.0.to_string());
         db.execute(
             &format!(
                 "{INSERT_NOTE}
              ON CONFLICT(id) DO UPDATE SET title = excluded.title, markdown = excluded.markdown,
+             folder_id = excluded.folder_id,
              revision = notes.revision + 1, modified_at_ms = excluded.modified_at_ms,
              deleted = excluded.deleted"
             ),
@@ -74,11 +81,31 @@ fn apply(db: &Connection, old: &SyncSnapshot, next: &SyncSnapshot) -> Result<(),
                 note.id.0.to_string(),
                 note.title,
                 note.markdown,
+                folder_id,
+                Option::<String>::None,
                 note.sync.revision,
                 note.sync.created_at_ms,
                 note.sync.modified_at_ms,
                 note.sync.deleted
             ],
+        )?;
+    }
+    let existing_notes = crate::load_live_note_parents(db)?;
+    for note in &changed_notes {
+        if note.sync.deleted {
+            db.execute(
+                "UPDATE notes SET parent_note_id = NULL WHERE id = ?1",
+                [note.id.0.to_string()],
+            )?;
+            continue;
+        }
+        let parent_id = note
+            .parent_note_id
+            .filter(|pid| *pid != note.id && existing_notes.contains_key(pid))
+            .map(|p| p.0.to_string());
+        db.execute(
+            "UPDATE notes SET parent_note_id = ?2 WHERE id = ?1",
+            params![note.id.0.to_string(), parent_id],
         )?;
     }
     for id in old.views.keys().filter(|id| !next.views.contains_key(id)) {

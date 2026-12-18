@@ -4,14 +4,18 @@ mod replication;
 mod search;
 
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     fmt, io,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use notes_domain::{DependencyEdge, Note, NoteId, ProactiveAnalysis, SyncMeta, ViewSpec, ViewSpecId};
-use rusqlite::{Connection, OptionalExtension, params};
+use notes_domain::{
+    DependencyEdge, Folder, FolderId, MAX_FOLDER_DEPTH, MAX_NOTE_HIERARCHY_DEPTH, Note, NoteId,
+    ProactiveAnalysis, SyncMeta, ViewSpec, ViewSpecId,
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use replication::SyncSnapshot;
 pub use search::{NoteCandidate, NoteSearchHit};
@@ -23,6 +27,10 @@ pub enum StoreError {
     Io(io::Error),
     StaleRevision,
     NoteNotFound(NoteId),
+    FolderNotFound(FolderId),
+    MaxDepthExceeded { max: usize },
+    CycleDetected,
+    InvalidFolderName,
     UnsupportedSchema(i64),
 }
 
@@ -36,6 +44,14 @@ impl fmt::Display for StoreError {
                 f.write_str("The note was updated elsewhere. Reopen it before saving.")
             }
             Self::NoteNotFound(id) => write!(f, "Note {} was not found.", id.0),
+            Self::FolderNotFound(id) => write!(f, "Folder {} was not found.", id.0),
+            Self::MaxDepthExceeded { max } => {
+                write!(f, "Maximum nesting depth of {max} levels exceeded.")
+            }
+            Self::CycleDetected => {
+                f.write_str("Cannot move an item inside itself or one of its descendants.")
+            }
+            Self::InvalidFolderName => f.write_str("Folder name cannot be empty."),
             Self::UnsupportedSchema(version) => write!(f, "Unsupported storage schema: {version}."),
         }
     }
@@ -72,6 +88,32 @@ impl From<io::Error> for StoreError {
 
 pub trait NoteStore {
     fn create_note(&mut self, title: &str, markdown: &str) -> Result<Note, StoreError>;
+    fn create_note_in(
+        &mut self,
+        title: &str,
+        markdown: &str,
+        folder_id: Option<FolderId>,
+        parent_note_id: Option<NoteId>,
+    ) -> Result<Note, StoreError>;
+    fn move_note(
+        &mut self,
+        id: NoteId,
+        folder_id: Option<FolderId>,
+        parent_note_id: Option<NoteId>,
+    ) -> Result<Note, StoreError>;
+    fn create_folder(
+        &mut self,
+        name: &str,
+        parent_id: Option<FolderId>,
+    ) -> Result<Folder, StoreError>;
+    fn rename_folder(&mut self, id: FolderId, name: &str) -> Result<Folder, StoreError>;
+    fn move_folder(
+        &mut self,
+        id: FolderId,
+        new_parent: Option<FolderId>,
+    ) -> Result<Folder, StoreError>;
+    fn delete_folder(&mut self, id: FolderId) -> Result<(), StoreError>;
+    fn list_folders(&self) -> Result<Vec<Folder>, StoreError>;
     /// Includes tombstones so callers can read sync metadata.
     fn get_note(&self, id: NoteId) -> Result<Option<Note>, StoreError>;
     /// Updates a live note only if the input revision matches; returns the freshly stored note.
@@ -181,12 +223,18 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-fn new_id(connection: &Connection) -> rusqlite::Result<NoteId> {
+fn new_u128(connection: &Connection) -> rusqlite::Result<u128> {
     let bytes: [u8; 16] = connection.query_row("SELECT randomblob(16)", [], |row| row.get(0))?;
     const VERSION_VARIANT: u128 = 0x00000000_0000_f000_c000_000000000000;
-    Ok(NoteId::from_u128(
-        (u128::from_be_bytes(bytes) & !VERSION_VARIANT) | 0x00000000_0000_4000_8000_000000000000,
-    ))
+    Ok((u128::from_be_bytes(bytes) & !VERSION_VARIANT) | 0x00000000_0000_4000_8000_000000000000)
+}
+
+fn new_id(connection: &Connection) -> rusqlite::Result<NoteId> {
+    Ok(NoteId::from_u128(new_u128(connection)?))
+}
+
+fn new_folder_id(connection: &Connection) -> rusqlite::Result<FolderId> {
+    Ok(FolderId::from_u128(new_u128(connection)?))
 }
 
 fn note_id(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<NoteId> {
@@ -202,24 +250,177 @@ fn note_id(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<NoteId> {
         })
 }
 
+fn opt_note_id(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<NoteId>> {
+    match row.get::<_, Option<String>>(index)? {
+        Some(raw) => raw.parse().map(NoteId).map(Some).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
+fn folder_id(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<FolderId> {
+    row.get::<_, String>(index)?
+        .parse()
+        .map(FolderId)
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+}
+
+fn opt_folder_id(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<FolderId>> {
+    match row.get::<_, Option<String>>(index)? {
+        Some(raw) => raw.parse().map(FolderId).map(Some).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
+fn read_folder(row: &rusqlite::Row<'_>) -> rusqlite::Result<Folder> {
+    Ok(Folder {
+        id: folder_id(row, 0)?,
+        name: row.get(1)?,
+        parent_id: opt_folder_id(row, 2)?,
+        sort_order: row.get(3)?,
+        created_at_ms: row.get(4)?,
+        modified_at_ms: row.get(5)?,
+    })
+}
+
 fn read_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
     Ok(Note {
         id: note_id(row, 0)?,
         title: row.get(1)?,
         markdown: row.get(2)?,
+        folder_id: opt_folder_id(row, 3)?,
+        parent_note_id: opt_note_id(row, 4)?,
         sync: SyncMeta {
-            revision: row.get(3)?,
-            created_at_ms: row.get(4)?,
-            modified_at_ms: row.get(5)?,
-            deleted: row.get(6)?,
+            revision: row.get(5)?,
+            created_at_ms: row.get(6)?,
+            modified_at_ms: row.get(7)?,
+            deleted: row.get(8)?,
         },
     })
 }
 
-const NOTE_FIELDS: &str = "id, title, markdown, revision, created_at_ms, modified_at_ms, deleted";
+const FOLDER_FIELDS: &str = "id, name, parent_id, sort_order, created_at_ms, modified_at_ms";
+const NOTE_FIELDS: &str =
+    "id, title, markdown, folder_id, parent_note_id, revision, created_at_ms, modified_at_ms, deleted";
 const INSERT_NOTE: &str =
-    "INSERT INTO notes (id,title,markdown,revision,created_at_ms,modified_at_ms,deleted,fts_id)
-     VALUES (?1,?2,?3,?4,?5,?6,?7,(SELECT coalesce(max(fts_id),0)+1 FROM notes))";
+    "INSERT INTO notes (id,title,markdown,folder_id,parent_note_id,revision,created_at_ms,modified_at_ms,deleted,fts_id)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,(SELECT coalesce(max(fts_id),0)+1 FROM notes))";
+
+fn normalize_folder_name(name: &str) -> Result<&str, StoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::InvalidFolderName);
+    }
+    Ok(trimmed)
+}
+
+fn ancestor_depth_and_cycle<K: Copy + Eq + std::hash::Hash>(
+    parents: &HashMap<K, Option<K>>,
+    target_parent: K,
+    moving: Option<K>,
+) -> Result<usize, StoreError> {
+    let mut depth = 0usize;
+    let mut current = Some(target_parent);
+    let mut seen = HashSet::new();
+    while let Some(node) = current {
+        if moving == Some(node) || !seen.insert(node) {
+            return Err(StoreError::CycleDetected);
+        }
+        depth += 1;
+        current = parents.get(&node).copied().flatten();
+    }
+    Ok(depth)
+}
+
+fn subtree_height<K: Copy + Eq + std::hash::Hash>(
+    parents: &HashMap<K, Option<K>>,
+    root: K,
+) -> usize {
+    let mut children: HashMap<K, Vec<K>> = HashMap::new();
+    for (&node, &parent) in parents {
+        if let Some(p) = parent {
+            children.entry(p).or_default().push(node);
+        }
+    }
+    let mut max_height = 1usize;
+    let mut stack = vec![(root, 1usize)];
+    let mut visited = HashSet::new();
+    visited.insert(root);
+    while let Some((node, height)) = stack.pop() {
+        if height > max_height {
+            max_height = height;
+        }
+        if let Some(kids) = children.get(&node) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    stack.push((kid, height + 1));
+                }
+            }
+        }
+    }
+    max_height
+}
+
+fn load_folder_parents(db: &Connection) -> Result<HashMap<FolderId, Option<FolderId>>, StoreError> {
+    let mut stmt = db.prepare("SELECT id, parent_id FROM folders")?;
+    let rows = stmt.query_map([], |row| Ok((folder_id(row, 0)?, opt_folder_id(row, 1)?)))?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (id, parent) = row?;
+        map.insert(id, parent);
+    }
+    Ok(map)
+}
+
+fn load_live_note_parents(db: &Connection) -> Result<HashMap<NoteId, Option<NoteId>>, StoreError> {
+    let mut stmt = db.prepare("SELECT id, parent_note_id FROM notes WHERE deleted = 0")?;
+    let rows = stmt.query_map([], |row| Ok((note_id(row, 0)?, opt_note_id(row, 1)?)))?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (id, parent) = row?;
+        map.insert(id, parent);
+    }
+    Ok(map)
+}
+
+fn ensure_folder_exists(db: &Connection, id: FolderId) -> Result<(), StoreError> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1)",
+        [id.0.to_string()],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(StoreError::FolderNotFound(id));
+    }
+    Ok(())
+}
+
+fn live_note_folder(db: &Connection, id: NoteId) -> Result<Option<FolderId>, StoreError> {
+    db.query_row(
+        "SELECT folder_id FROM notes WHERE id = ?1 AND deleted = 0",
+        [id.0.to_string()],
+        |row| opt_folder_id(row, 0),
+    )
+    .optional()?
+    .ok_or(StoreError::NoteNotFound(id))
+}
 
 fn persist_view(connection: &Connection, view: &ViewSpec, now: i64) -> Result<(), StoreError> {
     connection.execute(
@@ -241,13 +442,257 @@ fn persist_view(connection: &Connection, view: &ViewSpec, now: i64) -> Result<()
 
 impl NoteStore for SqliteNoteStore {
     fn create_note(&mut self, title: &str, markdown: &str) -> Result<Note, StoreError> {
-        let id = new_id(&self.0)?;
+        self.create_note_in(title, markdown, None, None)
+    }
+
+    fn create_note_in(
+        &mut self,
+        title: &str,
+        markdown: &str,
+        folder_id: Option<FolderId>,
+        parent_note_id: Option<NoteId>,
+    ) -> Result<Note, StoreError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let effective_folder = if let Some(pid) = parent_note_id {
+            let parent_folder = live_note_folder(&tx, pid)?;
+            let parents = load_live_note_parents(&tx)?;
+            let parent_depth = ancestor_depth_and_cycle(&parents, pid, None)?;
+            if parent_depth + 1 > MAX_NOTE_HIERARCHY_DEPTH {
+                return Err(StoreError::MaxDepthExceeded {
+                    max: MAX_NOTE_HIERARCHY_DEPTH,
+                });
+            }
+            parent_folder
+        } else {
+            if let Some(fid) = folder_id {
+                ensure_folder_exists(&tx, fid)?;
+            }
+            folder_id
+        };
+        let id = new_id(&tx)?;
         let now = now_ms();
-        Ok(self.0.query_row(
+        let note = tx.query_row(
             &format!("{INSERT_NOTE} RETURNING {NOTE_FIELDS}"),
-            params![id.0.to_string(), title, markdown, 1, now, now, false],
+            params![
+                id.0.to_string(),
+                title,
+                markdown,
+                effective_folder.map(|f| f.0.to_string()),
+                parent_note_id.map(|p| p.0.to_string()),
+                1,
+                now,
+                now,
+                false
+            ],
             read_note,
-        )?)
+        )?;
+        tx.commit()?;
+        Ok(note)
+    }
+
+    fn move_note(
+        &mut self,
+        id: NoteId,
+        folder_id: Option<FolderId>,
+        parent_note_id: Option<NoteId>,
+    ) -> Result<Note, StoreError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = live_note_folder(&tx, id)?;
+        let parents = load_live_note_parents(&tx)?;
+        let effective_folder = if let Some(pid) = parent_note_id {
+            if pid == id {
+                return Err(StoreError::CycleDetected);
+            }
+            let parent_folder = live_note_folder(&tx, pid)?;
+            let parent_depth = ancestor_depth_and_cycle(&parents, pid, Some(id))?;
+            let height = subtree_height(&parents, id);
+            if parent_depth + height > MAX_NOTE_HIERARCHY_DEPTH {
+                return Err(StoreError::MaxDepthExceeded {
+                    max: MAX_NOTE_HIERARCHY_DEPTH,
+                });
+            }
+            parent_folder
+        } else {
+            if let Some(fid) = folder_id {
+                ensure_folder_exists(&tx, fid)?;
+            }
+            folder_id
+        };
+        let now = now_ms();
+        let folder_param = effective_folder.map(|f| f.0.to_string());
+        let parent_param = parent_note_id.map(|p| p.0.to_string());
+        let updated = tx.query_row(
+            &format!(
+                "UPDATE notes SET folder_id = ?2, parent_note_id = ?3,
+                     revision = revision + 1, modified_at_ms = max(modified_at_ms + 1, ?4)
+                 WHERE id = ?1 AND deleted = 0
+                 RETURNING {NOTE_FIELDS}"
+            ),
+            params![id.0.to_string(), folder_param, parent_param, now],
+            read_note,
+        )?;
+        let mut children: HashMap<NoteId, Vec<NoteId>> = HashMap::new();
+        for (&note_id, &parent) in &parents {
+            if let Some(p) = parent {
+                children.entry(p).or_default().push(note_id);
+            }
+        }
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        visited.insert(id);
+        if let Some(kids) = children.get(&id) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+        if !queue.is_empty() {
+            let mut update_desc = tx.prepare(
+                "UPDATE notes SET folder_id = ?2 WHERE id = ?1 AND deleted = 0",
+            )?;
+            while let Some(desc_id) = queue.pop_front() {
+                update_desc.execute(params![desc_id.0.to_string(), folder_param])?;
+                if let Some(kids) = children.get(&desc_id) {
+                    for &kid in kids {
+                        if visited.insert(kid) {
+                            queue.push_back(kid);
+                        }
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    fn create_folder(
+        &mut self,
+        name: &str,
+        parent_id: Option<FolderId>,
+    ) -> Result<Folder, StoreError> {
+        let name = normalize_folder_name(name)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(pid) = parent_id {
+            ensure_folder_exists(&tx, pid)?;
+            let parents = load_folder_parents(&tx)?;
+            let parent_depth = ancestor_depth_and_cycle(&parents, pid, None)?;
+            if parent_depth + 1 > MAX_FOLDER_DEPTH {
+                return Err(StoreError::MaxDepthExceeded {
+                    max: MAX_FOLDER_DEPTH,
+                });
+            }
+        }
+        let id = new_folder_id(&tx)?;
+        let now = now_ms();
+        let folder = tx.query_row(
+            &format!(
+                "INSERT INTO folders (id, name, parent_id, sort_order, created_at_ms, modified_at_ms)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?4)
+                 RETURNING {FOLDER_FIELDS}"
+            ),
+            params![id.0.to_string(), name, parent_id.map(|p| p.0.to_string()), now],
+            read_folder,
+        )?;
+        tx.commit()?;
+        Ok(folder)
+    }
+
+    fn rename_folder(&mut self, id: FolderId, name: &str) -> Result<Folder, StoreError> {
+        let name = normalize_folder_name(name)?;
+        let now = now_ms();
+        self.0
+            .query_row(
+                &format!(
+                    "UPDATE folders SET name = ?2, modified_at_ms = max(modified_at_ms + 1, ?3)
+                     WHERE id = ?1
+                     RETURNING {FOLDER_FIELDS}"
+                ),
+                params![id.0.to_string(), name, now],
+                read_folder,
+            )
+            .optional()?
+            .ok_or(StoreError::FolderNotFound(id))
+    }
+
+    fn move_folder(
+        &mut self,
+        id: FolderId,
+        new_parent: Option<FolderId>,
+    ) -> Result<Folder, StoreError> {
+        if new_parent == Some(id) {
+            return Err(StoreError::CycleDetected);
+        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_folder_exists(&tx, id)?;
+        let parents = load_folder_parents(&tx)?;
+        if let Some(pid) = new_parent {
+            ensure_folder_exists(&tx, pid)?;
+            let target_depth = ancestor_depth_and_cycle(&parents, pid, Some(id))?;
+            let height = subtree_height(&parents, id);
+            if target_depth + height > MAX_FOLDER_DEPTH {
+                return Err(StoreError::MaxDepthExceeded {
+                    max: MAX_FOLDER_DEPTH,
+                });
+            }
+        }
+        let now = now_ms();
+        let updated = tx.query_row(
+            &format!(
+                "UPDATE folders SET parent_id = ?2, modified_at_ms = max(modified_at_ms + 1, ?3)
+                 WHERE id = ?1
+                 RETURNING {FOLDER_FIELDS}"
+            ),
+            params![id.0.to_string(), new_parent.map(|p| p.0.to_string()), now],
+            read_folder,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    fn delete_folder(&mut self, id: FolderId) -> Result<(), StoreError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parent_id: Option<FolderId> = tx
+            .query_row(
+                "SELECT parent_id FROM folders WHERE id = ?1",
+                [id.0.to_string()],
+                |row| opt_folder_id(row, 0),
+            )
+            .optional()?
+            .ok_or(StoreError::FolderNotFound(id))?;
+        let parent_param = parent_id.map(|p| p.0.to_string());
+        let id_param = id.0.to_string();
+        tx.execute(
+            "UPDATE folders SET parent_id = ?1 WHERE parent_id = ?2",
+            params![parent_param, id_param],
+        )?;
+        tx.execute(
+            "UPDATE notes SET folder_id = ?1 WHERE folder_id = ?2",
+            params![parent_param, id_param],
+        )?;
+        tx.execute("DELETE FROM folders WHERE id = ?1", [&id_param])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn list_folders(&self) -> Result<Vec<Folder>, StoreError> {
+        let mut statement = self.0.prepare(&format!(
+            "SELECT {FOLDER_FIELDS} FROM folders
+             ORDER BY sort_order ASC, lower(name) ASC, created_at_ms ASC, id ASC"
+        ))?;
+        Ok(statement
+            .query_map([], read_folder)?
+            .collect::<Result<_, _>>()?)
     }
 
     fn get_note(&self, id: NoteId) -> Result<Option<Note>, StoreError> {
@@ -268,14 +713,16 @@ impl NoteStore for SqliteNoteStore {
                 &format!(
                     "{INSERT_NOTE}
               ON CONFLICT(id) DO UPDATE SET title = excluded.title, markdown = excluded.markdown,
-                  revision = notes.revision + 1, modified_at_ms = max(notes.modified_at_ms + 1, ?6)
-              WHERE notes.revision = ?8 AND notes.deleted = 0
+                  revision = notes.revision + 1, modified_at_ms = max(notes.modified_at_ms + 1, ?8)
+              WHERE notes.revision = ?10 AND notes.deleted = 0
               RETURNING {NOTE_FIELDS}"
                 ),
                 params![
                     note.id.0.to_string(),
                     note.title,
                     note.markdown,
+                    note.folder_id.map(|f| f.0.to_string()),
+                    note.parent_note_id.map(|p| p.0.to_string()),
                     1,
                     now,
                     now,
@@ -289,13 +736,31 @@ impl NoteStore for SqliteNoteStore {
     }
 
     fn soft_delete_note(&mut self, id: NoteId) -> Result<(), StoreError> {
-        self.0.execute(
-            "UPDATE notes SET deleted = 1, revision = revision + 1,
-                 modified_at_ms = max(modified_at_ms + 1, ?2)
-             WHERE id = ?1 AND deleted = 0",
-            params![id.0.to_string(), now_ms()],
-        )?;
-        self.clear_ai_cache(id)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parent_id: Option<Option<NoteId>> = tx
+            .query_row(
+                "SELECT parent_note_id FROM notes WHERE id = ?1 AND deleted = 0",
+                [id.0.to_string()],
+                |row| opt_note_id(row, 0),
+            )
+            .optional()?;
+        if let Some(parent) = parent_id {
+            let id_param = id.0.to_string();
+            tx.execute(
+                "UPDATE notes SET parent_note_id = ?1 WHERE parent_note_id = ?2 AND deleted = 0",
+                params![parent.map(|p| p.0.to_string()), id_param],
+            )?;
+            tx.execute(
+                "UPDATE notes SET deleted = 1, folder_id = NULL, parent_note_id = NULL,
+                     revision = revision + 1, modified_at_ms = max(modified_at_ms + 1, ?2)
+                 WHERE id = ?1 AND deleted = 0",
+                params![id_param, now_ms()],
+            )?;
+            tx.execute("DELETE FROM note_ai_cache WHERE note_id = ?1", [&id_param])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -313,10 +778,20 @@ impl NoteStore for SqliteNoteStore {
         let changed = self.0.execute(
             &format!("{INSERT_NOTE}
              ON CONFLICT(id) DO UPDATE SET title = excluded.title, markdown = excluded.markdown,
+                 folder_id = excluded.folder_id, parent_note_id = excluded.parent_note_id,
                  revision = excluded.revision, modified_at_ms = excluded.modified_at_ms, deleted = excluded.deleted
              WHERE excluded.revision > notes.revision AND notes.deleted = 0"),
-            params![note.id.0.to_string(), note.title, note.markdown, note.sync.revision,
-                    note.sync.created_at_ms, note.sync.modified_at_ms, note.sync.deleted],
+            params![
+                note.id.0.to_string(),
+                note.title,
+                note.markdown,
+                note.folder_id.map(|f| f.0.to_string()),
+                note.parent_note_id.map(|p| p.0.to_string()),
+                note.sync.revision,
+                note.sync.created_at_ms,
+                note.sync.modified_at_ms,
+                note.sync.deleted
+            ],
         )?;
         if changed == 0 {
             return Err(StoreError::StaleRevision);

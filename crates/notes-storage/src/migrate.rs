@@ -12,11 +12,57 @@ CREATE TABLE IF NOT EXISTS note_ai_cache (
 );
 ";
 
+const FOLDERS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS folders (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    parent_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL CHECK (typeof(created_at_ms) = 'integer'),
+    modified_at_ms INTEGER NOT NULL CHECK (typeof(modified_at_ms) = 'integer')
+);
+CREATE INDEX IF NOT EXISTS folders_parent ON folders(parent_id, sort_order, name, id);
+";
+
+fn column_exists(tx: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_v1_to_v2(tx: &Connection) -> Result<(), StoreError> {
+    tx.execute_batch(NOTE_AI_CACHE_SCHEMA)?;
+    tx.execute_batch(FOLDERS_SCHEMA)?;
+    if !column_exists(tx, "notes", "folder_id")? {
+        tx.execute_batch(
+            "ALTER TABLE notes ADD COLUMN folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL;",
+        )?;
+    }
+    if !column_exists(tx, "notes", "parent_note_id")? {
+        tx.execute_batch(
+            "ALTER TABLE notes ADD COLUMN parent_note_id TEXT REFERENCES notes(id) ON DELETE SET NULL;",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS notes_hierarchy ON notes(folder_id, parent_note_id) WHERE deleted = 0;",
+    )?;
+    tx.pragma_update(None, "user_version", 2)?;
+    Ok(())
+}
+
 pub(crate) fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
-        1 => {
+        2 => {
             tx.execute_batch(NOTE_AI_CACHE_SCHEMA)?;
+        }
+        1 => {
+            migrate_v1_to_v2(&tx)?;
         }
         0 => {
             let legacy: bool = tx.query_row(
@@ -38,10 +84,10 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), StoreError> 
             if legacy {
                 tx.execute_batch(
                     "WITH legacy AS (SELECT rowid, *, lower(hex(id)) AS h FROM phase0_notes)
-                     INSERT INTO notes (id, title, markdown, revision, created_at_ms, modified_at_ms, deleted, fts_id)
+                     INSERT INTO notes (id, title, markdown, folder_id, parent_note_id, revision, created_at_ms, modified_at_ms, deleted, fts_id)
                      SELECT substr(h, 1, 8) || '-' || substr(h, 9, 4) || '-' || substr(h, 13, 4) ||
                             '-' || substr(h, 17, 4) || '-' || substr(h, 21),
-                            '', markdown, revision, modified_at_ms, modified_at_ms, 0, rowid
+                            '', markdown, NULL, NULL, revision, modified_at_ms, modified_at_ms, 0, rowid
                      FROM legacy;",
                 )?;
                 {
@@ -60,7 +106,7 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), StoreError> 
                 }
                 tx.execute_batch("DROP TABLE phase0_views; DROP TABLE phase0_notes;")?;
             }
-            tx.pragma_update(None, "user_version", 1)?;
+            tx.pragma_update(None, "user_version", 2)?;
         }
         version => return Err(StoreError::UnsupportedSchema(version)),
     }

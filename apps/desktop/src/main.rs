@@ -3,7 +3,10 @@ mod ui;
 
 use std::{env, error::Error, fs::OpenOptions, io::Write, path::Path};
 
-use gpui::{AppContext, Application, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    AppContext, Application, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions, point, px, size,
+};
 use gpui_component::Root;
 use notes_storage::{NoteStore, SqliteNoteStore};
 
@@ -49,10 +52,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 size(px(ui::theme::WINDOW_WIDTH), px(ui::theme::WINDOW_HEIGHT)),
                 cx,
             )),
+            window_min_size: Some(size(px(820.0), px(560.0))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Dendrite".into()),
-                ..Default::default()
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.0), px(16.0))),
             }),
+            window_background: WindowBackgroundAppearance::Blurred,
             ..Default::default()
         };
         if let Err(error) = cx.open_window(options, |window, cx| {

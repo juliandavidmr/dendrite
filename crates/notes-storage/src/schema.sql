@@ -1,7 +1,20 @@
+CREATE TABLE folders (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    parent_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL CHECK (typeof(created_at_ms) = 'integer'),
+    modified_at_ms INTEGER NOT NULL CHECK (typeof(modified_at_ms) = 'integer')
+);
+
+CREATE INDEX folders_parent ON folders(parent_id, sort_order, name, id);
+
 CREATE TABLE notes (
     id TEXT PRIMARY KEY NOT NULL,
     title TEXT NOT NULL,
     markdown TEXT NOT NULL,
+    folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+    parent_note_id TEXT REFERENCES notes(id) ON DELETE SET NULL,
     revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision >= 0),
     created_at_ms INTEGER NOT NULL CHECK (typeof(created_at_ms) = 'integer'),
     modified_at_ms INTEGER NOT NULL CHECK (typeof(modified_at_ms) = 'integer'),
@@ -11,6 +24,7 @@ CREATE TABLE notes (
 );
 
 CREATE INDEX notes_recent ON notes(modified_at_ms DESC, revision DESC, fts_id DESC) WHERE deleted = 0;
+CREATE INDEX notes_hierarchy ON notes(folder_id, parent_note_id) WHERE deleted = 0;
 
 CREATE TABLE pinned_views (
     id TEXT PRIMARY KEY NOT NULL,

@@ -3,6 +3,29 @@ use std::{collections::BTreeMap, fmt, ops::Range};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const MAX_FOLDER_DEPTH: usize = 200;
+pub const MAX_NOTE_HIERARCHY_DEPTH: usize = 200;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FolderId(pub Uuid);
+
+impl FolderId {
+    pub const fn from_u128(value: u128) -> Self {
+        Self(Uuid::from_u128(value))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Folder {
+    pub id: FolderId,
+    pub name: String,
+    pub parent_id: Option<FolderId>,
+    pub sort_order: i64,
+    pub created_at_ms: i64,
+    pub modified_at_ms: i64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct NoteId(pub Uuid);
@@ -28,6 +51,10 @@ pub struct Note {
     pub id: NoteId,
     pub title: String,
     pub markdown: String,
+    #[serde(default)]
+    pub folder_id: Option<FolderId>,
+    #[serde(default)]
+    pub parent_note_id: Option<NoteId>,
     pub sync: SyncMeta,
 }
 

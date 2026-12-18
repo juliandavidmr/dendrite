@@ -9,6 +9,8 @@ fn saves_searches_and_exports_source_separately_from_pinned_views() {
         id,
         title: String::new(),
         markdown: "# Notebook\n\n2 + 3 =\n".into(),
+        folder_id: None,
+        parent_note_id: None,
         sync: SyncMeta {
             revision: 1,
             modified_at_ms: 1,
@@ -494,4 +496,211 @@ fn migrates_existing_v1_database_without_note_ai_cache_table() {
         migrated.load_ai_cache(note.id, "Hello world").unwrap(),
         Some(empty)
     );
+}
+
+#[test]
+fn folders_enforce_200_depth_limit_cycles_and_safe_reparenting() {
+    use notes_domain::MAX_FOLDER_DEPTH;
+
+    let mut store = SqliteNoteStore::open(":memory:").unwrap();
+    assert!(matches!(
+        store.create_folder("   ", None),
+        Err(StoreError::InvalidFolderName)
+    ));
+
+    // Create exactly MAX_FOLDER_DEPTH (200) nested folders.
+    let mut parent = None;
+    let mut chain = Vec::with_capacity(MAX_FOLDER_DEPTH);
+    for level in 1..=MAX_FOLDER_DEPTH {
+        let folder = store
+            .create_folder(&format!("Level {level}"), parent)
+            .unwrap();
+        assert_eq!(folder.parent_id, parent);
+        parent = Some(folder.id);
+        chain.push(folder);
+    }
+    // Level 201 must fail.
+    assert!(matches!(
+        store.create_folder("Too deep", parent),
+        Err(StoreError::MaxDepthExceeded { max }) if max == MAX_FOLDER_DEPTH
+    ));
+
+    // Self-move and ancestor->descendant move must fail with CycleDetected.
+    assert!(matches!(
+        store.move_folder(chain[0].id, Some(chain[0].id)),
+        Err(StoreError::CycleDetected)
+    ));
+    assert!(matches!(
+        store.move_folder(chain[0].id, Some(chain[5].id)),
+        Err(StoreError::CycleDetected)
+    ));
+
+    // Moving a 2-level subtree onto level 199 would reach depth 201 -> rejected.
+    let extra_parent = store.create_folder("Extra Root", None).unwrap();
+    let extra_child = store
+        .create_folder("Extra Child", Some(extra_parent.id))
+        .unwrap();
+    assert!(matches!(
+        store.move_folder(extra_parent.id, Some(chain[MAX_FOLDER_DEPTH - 2].id)),
+        Err(StoreError::MaxDepthExceeded { max }) if max == MAX_FOLDER_DEPTH
+    ));
+
+    // Moving extra_parent under level 198 produces exact depth 200 -> allowed.
+    let moved = store
+        .move_folder(extra_parent.id, Some(chain[MAX_FOLDER_DEPTH - 3].id))
+        .unwrap();
+    assert_eq!(moved.parent_id, Some(chain[MAX_FOLDER_DEPTH - 3].id));
+
+    // Rename & delete reparents child folder and contained notes to deleted folder's parent.
+    let renamed = store.rename_folder(extra_child.id, "Renamed Child").unwrap();
+    assert_eq!(renamed.name, "Renamed Child");
+    let note = store
+        .create_note_in("Inside", "body", Some(extra_parent.id), None)
+        .unwrap();
+    assert_eq!(note.folder_id, Some(extra_parent.id));
+    store.delete_folder(extra_parent.id).unwrap();
+    let updated_child = store
+        .list_folders()
+        .unwrap()
+        .into_iter()
+        .find(|f| f.id == extra_child.id)
+        .unwrap();
+    assert_eq!(updated_child.parent_id, Some(chain[MAX_FOLDER_DEPTH - 3].id));
+    let updated_note = store.get(note.id).unwrap().unwrap();
+    assert_eq!(updated_note.folder_id, Some(chain[MAX_FOLDER_DEPTH - 3].id));
+}
+
+#[test]
+fn note_hierarchy_supports_200_levels_folder_propagation_and_delete_promotion() {
+    use notes_domain::MAX_NOTE_HIERARCHY_DEPTH;
+
+    let mut store = SqliteNoteStore::open(":memory:").unwrap();
+    let folder_a = store.create_folder("Alpha", None).unwrap();
+    let folder_b = store.create_folder("Beta", None).unwrap();
+
+    let root = store
+        .create_note_in("Root", "root", Some(folder_a.id), None)
+        .unwrap();
+    let child = store
+        .create_note_in("Child", "child", None, Some(root.id))
+        .unwrap();
+    let grandchild = store
+        .create_note_in("Grandchild", "grandchild", None, Some(child.id))
+        .unwrap();
+    assert_eq!(child.folder_id, Some(folder_a.id));
+    assert_eq!(grandchild.folder_id, Some(folder_a.id));
+
+    // Moving root to folder_b propagates folder_id to all descendants.
+    let moved_root = store.move_note(root.id, Some(folder_b.id), None).unwrap();
+    assert_eq!(moved_root.folder_id, Some(folder_b.id));
+    assert_eq!(store.get(child.id).unwrap().unwrap().folder_id, Some(folder_b.id));
+    assert_eq!(
+        store.get(grandchild.id).unwrap().unwrap().folder_id,
+        Some(folder_b.id)
+    );
+
+    // Editing text via upsert_note preserves folder_id and parent_note_id.
+    let mut edited = store.get(child.id).unwrap().unwrap();
+    edited.markdown = "updated child".into();
+    let saved = store.upsert_note(&edited).unwrap();
+    assert_eq!(saved.folder_id, Some(folder_b.id));
+    assert_eq!(saved.parent_note_id, Some(root.id));
+
+    // Cycle rejection.
+    assert!(matches!(
+        store.move_note(root.id, None, Some(root.id)),
+        Err(StoreError::CycleDetected)
+    ));
+    assert!(matches!(
+        store.move_note(root.id, None, Some(grandchild.id)),
+        Err(StoreError::CycleDetected)
+    ));
+
+    // Deleting middle note promotes grandchild to root.
+    store.soft_delete_note(child.id).unwrap();
+    let promoted = store.get(grandchild.id).unwrap().unwrap();
+    assert_eq!(promoted.parent_note_id, Some(root.id));
+
+    // Exact 200-level note chain succeeds; 201 fails.
+    let mut parent = None;
+    for level in 1..=MAX_NOTE_HIERARCHY_DEPTH {
+        let n = store
+            .create_note_in(&format!("N{level}"), "", None, parent)
+            .unwrap();
+        parent = Some(n.id);
+    }
+    assert!(matches!(
+        store.create_note_in("Overflow", "", None, parent),
+        Err(StoreError::MaxDepthExceeded { max }) if max == MAX_NOTE_HIERARCHY_DEPTH
+    ));
+}
+
+#[test]
+fn migrates_v1_database_to_v2_preserving_notes_and_adding_hierarchy_columns() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("v1-to-v2.sqlite");
+    let id = NoteId::from_u128(0x11111111_2222_4333_8444_555555555555);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE notes (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                markdown TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                modified_at_ms INTEGER NOT NULL,
+                deleted INTEGER NOT NULL,
+                fts_id INTEGER NOT NULL UNIQUE
+            );
+            CREATE TABLE pinned_views (
+                id TEXT PRIMARY KEY NOT NULL,
+                source_note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+                label TEXT NOT NULL,
+                spec_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                modified_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE note_edges (
+                dependent_id TEXT NOT NULL REFERENCES notes(id),
+                dependency_id TEXT NOT NULL REFERENCES notes(id),
+                PRIMARY KEY (dependent_id, dependency_id)
+            );
+            CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY NOT NULL,
+                value_json TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE notes_fts USING fts5(title, markdown);
+            CREATE TRIGGER notes_insert AFTER INSERT ON notes WHEN new.deleted = 0 BEGIN
+                INSERT INTO notes_fts(rowid, title, markdown) VALUES (new.fts_id, new.title, new.markdown);
+            END;
+            CREATE TRIGGER notes_delete AFTER DELETE ON notes WHEN old.deleted = 0 BEGIN
+                DELETE FROM notes_fts WHERE rowid = old.fts_id;
+            END;
+            CREATE TRIGGER notes_update AFTER UPDATE OF title, markdown, deleted ON notes
+            WHEN old.title <> new.title OR old.markdown <> new.markdown OR old.deleted <> new.deleted BEGIN
+                DELETE FROM notes_fts WHERE rowid = old.fts_id AND old.deleted = 0;
+                INSERT INTO notes_fts(rowid, title, markdown)
+                    SELECT new.fts_id, new.title, new.markdown WHERE new.deleted = 0;
+            END;
+            PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO notes (id, title, markdown, revision, created_at_ms, modified_at_ms, deleted, fts_id)
+             VALUES (?1, 'Legacy V1', '# Legacy V1\n\nBody', 3, 100, 200, 0, 1)",
+            [id.0.to_string()],
+        )
+        .unwrap();
+    }
+
+    let mut store = SqliteNoteStore::open(&path).unwrap();
+    let note = store.get(id).unwrap().unwrap();
+    assert_eq!(note.title, "Legacy V1");
+    assert_eq!(note.folder_id, None);
+    assert_eq!(note.parent_note_id, None);
+    let folder = store.create_folder("Migrated", None).unwrap();
+    let moved = store.move_note(id, Some(folder.id), None).unwrap();
+    assert_eq!(moved.folder_id, Some(folder.id));
+    assert_eq!(store.list_folders().unwrap(), vec![folder]);
 }

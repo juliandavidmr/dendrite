@@ -1,75 +1,133 @@
-// Hallmark · redesign: full · scope: app · genre: editorial · theme: garden (dealt 1/3) · v2.0.0
+// Hallmark · redesign: full · scope: app · genre: modern-minimal · theme: claude-reference (by request) · v2.0.0
+// Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 · cut: removed garden chrome, navbar link button, navbar trash button, and two-line note cards in favor of single-line translucent sidebar, inline @ autocomplete, contextual menus, and elevated Claude composer
 
-use gpui::{App, Hsla, Rgba, px, rgb};
-use gpui_component::{
-    ThemeMode,
-    button::ButtonCustomVariant,
-    theme::Theme,
-};
+use gpui::{App, BoxShadow, Hsla, Rgba, point, px, rgb};
+use gpui_component::{ThemeMode, button::ButtonCustomVariant, theme::Theme};
 
-// Garden palette tokens (warm oat paper + deep botanical ink + restrained leaf-green accent)
-pub const PAPER_HEX: u32 = 0xF4F0E6;
-pub const PAPER_2_HEX: u32 = 0xECE7DA;
-pub const PAPER_3_HEX: u32 = 0xE2DBC9;
-pub const INK_HEX: u32 = 0x1D2B22;
-pub const INK_2_HEX: u32 = 0x344439;
-pub const MUTED_HEX: u32 = 0x5E6B61;
-pub const RULE_HEX: u32 = 0xD8D2C2;
-pub const RULE_2_HEX: u32 = 0xB5B4A4;
-pub const ACCENT_HEX: u32 = 0x2E6F40;
-pub const ACCENT_HOVER_HEX: u32 = 0x255B34;
-pub const ACCENT_INK_HEX: u32 = 0xF7F5EE;
-pub const CLAY_INK_HEX: u32 = 0x8C4520;
+// Claude Code / Claude Desktop reference palette tokens
+pub const CANVAS_HEX: u32 = 0xFFFFFF;
+pub const SIDEBAR_BG_SOLID_HEX: u32 = 0xF5F4F2;
+pub const SURFACE_SUBTLE_HEX: u32 = 0xF8F8F7;
+pub const SURFACE_ELEVATED_HEX: u32 = 0xFFFFFF;
+pub const SEGMENTED_TRACK_HEX: u32 = 0xEDEDEB;
+pub const SEGMENTED_THUMB_HEX: u32 = 0xFFFFFF;
+pub const BORDER_SUBTLE_HEX: u32 = 0xEAEAE8;
+pub const BORDER_CARD_HEX: u32 = 0xDFDFDC;
+pub const BORDER_STRONG_HEX: u32 = 0xC8C8C4;
+pub const INK_HEX: u32 = 0x1A1A18;
+pub const INK_SECONDARY_HEX: u32 = 0x3F3F3C;
+pub const INK_MUTED_HEX: u32 = 0x70706B;
+pub const INK_SUBTLE_HEX: u32 = 0x8E8E89;
+pub const ACCENT_HEX: u32 = 0x1A1A18;
+pub const ACCENT_HOVER_HEX: u32 = 0x333330;
+pub const ACCENT_INK_HEX: u32 = 0xFFFFFF;
+pub const CLAUDE_WARM_HEX: u32 = 0xC6613F;
+pub const DANGER_HEX: u32 = 0xB9382C;
+pub const LINK_BLUE_HEX: u32 = 0x2C59B5;
 
 const CHART_PALETTE: [u32; 5] = [
-    ACCENT_HEX,
-    CLAY_INK_HEX,
-    0x5E7A65,
-    0xA88542,
-    0x2B4C3F,
+    INK_HEX,
+    CLAUDE_WARM_HEX,
+    0x5B6B7C,
+    0x8A7A63,
+    0x3D6B59,
 ];
 
-// Layout & geometry tokens
-pub const WINDOW_WIDTH: f32 = 1240.0;
+// Layout, geometry & typography tokens
+pub const WINDOW_WIDTH: f32 = 1280.0;
 pub const WINDOW_HEIGHT: f32 = 820.0;
-pub const SIDEBAR_WIDTH: f32 = 264.0;
+pub const SIDEBAR_WIDTH: f32 = 256.0;
 pub const DRAWER_WIDTH: f32 = 380.0;
-pub const TOP_BAR_HEIGHT: f32 = 44.0;
+pub const TOP_BAR_HEIGHT: f32 = 48.0;
+pub const EDITOR_MAX_WIDTH: f32 = 760.0;
+pub const COMPOSER_MAX_WIDTH: f32 = 680.0;
 pub const SETTINGS_MAX_WIDTH: f32 = 680.0;
-pub const RADIUS_SM: f32 = 4.0;
-pub const RADIUS_MD: f32 = 6.0;
+pub const MACOS_TRAFFIC_LIGHT_PAD: f32 = 76.0;
+pub const RADIUS_SM: f32 = 6.0;
+pub const RADIUS_MD: f32 = 8.0;
+pub const RADIUS_LG: f32 = 12.0;
+pub const RADIUS_XL: f32 = 16.0;
 pub const RADIUS_PILL: f32 = 999.0;
 
-pub fn paper() -> Hsla {
-    rgb(PAPER_HEX).into()
+pub const FONT_SANS: &str = "SF Pro Text";
+pub const FONT_SERIF: &str = "Charter";
+pub const FONT_MONO: &str = "Menlo";
+
+const fn rgba_hsla_parts(r: u8, g: u8, b: u8, a: f32) -> Rgba {
+    Rgba {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a,
+    }
 }
 
-pub fn paper_2() -> Hsla {
-    rgb(PAPER_2_HEX).into()
+pub fn canvas() -> Hsla {
+    rgb(CANVAS_HEX).into()
 }
 
-pub fn paper_3() -> Hsla {
-    rgb(PAPER_3_HEX).into()
+pub fn sidebar_bg() -> Hsla {
+    rgba_hsla_parts(243, 242, 240, 0.80).into()
+}
+
+pub fn sidebar_bg_solid() -> Hsla {
+    rgb(SIDEBAR_BG_SOLID_HEX).into()
+}
+
+pub fn sidebar_hover() -> Hsla {
+    rgba_hsla_parts(26, 26, 24, 0.055).into()
+}
+
+pub fn sidebar_active() -> Hsla {
+    rgba_hsla_parts(26, 26, 24, 0.095).into()
+}
+
+pub fn surface_subtle() -> Hsla {
+    rgb(SURFACE_SUBTLE_HEX).into()
+}
+
+pub fn surface_elevated() -> Hsla {
+    rgb(SURFACE_ELEVATED_HEX).into()
+}
+
+pub fn segmented_track() -> Hsla {
+    rgb(SEGMENTED_TRACK_HEX).into()
+}
+
+pub fn segmented_thumb() -> Hsla {
+    rgb(SEGMENTED_THUMB_HEX).into()
+}
+
+pub fn border_sidebar() -> Hsla {
+    rgba_hsla_parts(26, 26, 24, 0.10).into()
+}
+
+pub fn border_subtle() -> Hsla {
+    rgb(BORDER_SUBTLE_HEX).into()
+}
+
+pub fn border_card() -> Hsla {
+    rgb(BORDER_CARD_HEX).into()
+}
+
+pub fn border_strong() -> Hsla {
+    rgb(BORDER_STRONG_HEX).into()
 }
 
 pub fn ink() -> Hsla {
     rgb(INK_HEX).into()
 }
 
-pub fn ink_2() -> Hsla {
-    rgb(INK_2_HEX).into()
+pub fn ink_secondary() -> Hsla {
+    rgb(INK_SECONDARY_HEX).into()
 }
 
-pub fn muted() -> Hsla {
-    rgb(MUTED_HEX).into()
+pub fn ink_muted() -> Hsla {
+    rgb(INK_MUTED_HEX).into()
 }
 
-pub fn rule() -> Hsla {
-    rgb(RULE_HEX).into()
-}
-
-pub fn rule_2() -> Hsla {
-    rgb(RULE_2_HEX).into()
+pub fn ink_subtle() -> Hsla {
+    rgb(INK_SUBTLE_HEX).into()
 }
 
 pub fn accent() -> Hsla {
@@ -84,141 +142,197 @@ pub fn accent_ink() -> Hsla {
     rgb(ACCENT_INK_HEX).into()
 }
 
-pub fn tint_moss() -> Hsla {
-    Rgba {
-        r: 46.0 / 255.0,
-        g: 111.0 / 255.0,
-        b: 64.0 / 255.0,
-        a: 0.10,
-    }
-    .into()
+pub fn claude_warm() -> Hsla {
+    rgb(CLAUDE_WARM_HEX).into()
 }
 
-pub fn tint_clay() -> Hsla {
-    Rgba {
-        r: 162.0 / 255.0,
-        g: 86.0 / 255.0,
-        b: 44.0 / 255.0,
-        a: 0.11,
-    }
-    .into()
+pub fn tint_warm() -> Hsla {
+    rgba_hsla_parts(198, 97, 63, 0.10).into()
 }
 
-pub fn clay_ink() -> Hsla {
-    rgb(CLAY_INK_HEX).into()
+pub fn tint_warm_border() -> Hsla {
+    rgba_hsla_parts(198, 97, 63, 0.28).into()
+}
+
+pub fn drop_target_bg() -> Hsla {
+    rgba_hsla_parts(198, 97, 63, 0.10).into()
+}
+
+pub fn drop_target_border() -> Hsla {
+    claude_warm()
+}
+
+pub fn danger() -> Hsla {
+    rgb(DANGER_HEX).into()
+}
+
+pub fn tint_danger() -> Hsla {
+    rgba_hsla_parts(185, 56, 44, 0.09).into()
+}
+
+pub fn link_blue() -> Hsla {
+    rgb(LINK_BLUE_HEX).into()
 }
 
 pub fn chart_color(index: usize) -> Hsla {
     rgb(CHART_PALETTE[index % CHART_PALETTE.len()]).into()
 }
 
-pub fn pill_button(selected: bool, cx: &App) -> ButtonCustomVariant {
+pub fn shadow_card() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: rgba_hsla_parts(0, 0, 0, 0.05).into(),
+            offset: point(px(0.), px(2.)),
+            blur_radius: px(8.),
+            spread_radius: px(0.),
+        },
+        BoxShadow {
+            color: rgba_hsla_parts(0, 0, 0, 0.04).into(),
+            offset: point(px(0.), px(6.)),
+            blur_radius: px(20.),
+            spread_radius: px(-2.),
+        },
+    ]
+}
+
+pub fn shadow_popover() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: rgba_hsla_parts(0, 0, 0, 0.08).into(),
+            offset: point(px(0.), px(4.)),
+            blur_radius: px(16.),
+            spread_radius: px(0.),
+        },
+        BoxShadow {
+            color: rgba_hsla_parts(0, 0, 0, 0.06).into(),
+            offset: point(px(0.), px(10.)),
+            blur_radius: px(32.),
+            spread_radius: px(-4.),
+        },
+    ]
+}
+
+pub fn shadow_chip() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: rgba_hsla_parts(0, 0, 0, 0.05).into(),
+        offset: point(px(0.), px(1.)),
+        blur_radius: px(2.),
+        spread_radius: px(0.),
+    }]
+}
+
+pub fn chip_button(selected: bool, cx: &App) -> ButtonCustomVariant {
     if selected {
         ButtonCustomVariant::new(cx)
-            .color(tint_moss())
-            .foreground(accent())
-            .border(accent())
-            .hover(tint_moss())
-            .active(tint_moss())
+            .color(sidebar_active())
+            .foreground(ink())
+            .border(border_strong())
+            .hover(sidebar_active())
+            .active(sidebar_active())
     } else {
         ButtonCustomVariant::new(cx)
-            .color(paper_2())
-            .foreground(ink_2())
-            .border(rule_2())
-            .hover(paper_3())
-            .active(paper_3())
+            .color(surface_subtle())
+            .foreground(ink_secondary())
+            .border(border_subtle())
+            .hover(sidebar_hover())
+            .active(sidebar_active())
     }
 }
 
 pub fn subtle_button(cx: &App) -> ButtonCustomVariant {
     ButtonCustomVariant::new(cx)
-        .color(paper())
+        .color(surface_elevated())
         .foreground(ink())
-        .border(rule_2())
-        .hover(paper_3())
-        .active(paper_3())
+        .border(border_card())
+        .hover(surface_subtle())
+        .active(segmented_track())
 }
 
-pub fn clay_button(cx: &App) -> ButtonCustomVariant {
+pub fn primary_icon_button(cx: &App) -> ButtonCustomVariant {
     ButtonCustomVariant::new(cx)
-        .color(tint_clay())
-        .foreground(clay_ink())
-        .border(clay_ink())
-        .hover(tint_clay())
-        .active(tint_clay())
+        .color(accent())
+        .foreground(accent_ink())
+        .border(accent())
+        .hover(accent_hover())
+        .active(accent_hover())
 }
 
-/// Apply the Garden palette to `gpui_component`'s global theme at app startup.
+/// Apply the Claude Code reference palette to `gpui_component`'s global theme at app startup.
 pub fn install(cx: &mut App) {
     let theme = Theme::global_mut(cx);
     theme.mode = ThemeMode::Light;
+    theme.font_family = FONT_SANS.into();
+    theme.mono_font_family = FONT_MONO.into();
+    theme.font_size = px(14.5);
     theme.radius = px(RADIUS_MD);
-    theme.radius_lg = px(8.0);
-    theme.shadow = false;
-    theme.font_size = px(15.0);
+    theme.radius_lg = px(RADIUS_LG);
+    theme.shadow = true;
 
     let colors = &mut theme.colors;
-    colors.background = paper();
+    colors.background = canvas();
     colors.foreground = ink();
-    colors.border = rule();
-    colors.input = rule_2();
-    colors.ring = accent();
-    colors.caret = accent();
-    colors.selection = tint_moss();
+    colors.border = border_subtle();
+    colors.input = border_card();
+    colors.ring = border_strong();
+    colors.caret = ink();
+    colors.selection = tint_warm();
 
     colors.primary = accent();
     colors.primary_hover = accent_hover();
     colors.primary_active = accent_hover();
     colors.primary_foreground = accent_ink();
 
-    colors.secondary = paper_2();
-    colors.secondary_hover = paper_3();
-    colors.secondary_active = paper_3();
+    colors.secondary = surface_subtle();
+    colors.secondary_hover = segmented_track();
+    colors.secondary_active = border_subtle();
     colors.secondary_foreground = ink();
 
-    colors.accent = paper_3();
+    colors.accent = sidebar_hover();
     colors.accent_foreground = ink();
 
-    colors.muted = paper_2();
-    colors.muted_foreground = muted();
+    colors.muted = surface_subtle();
+    colors.muted_foreground = ink_muted();
 
-    colors.popover = paper();
+    colors.popover = surface_elevated();
     colors.popover_foreground = ink();
 
-    colors.sidebar = paper_2();
+    colors.sidebar = sidebar_bg();
     colors.sidebar_foreground = ink();
-    colors.sidebar_border = rule();
-    colors.sidebar_accent = paper_3();
+    colors.sidebar_border = border_sidebar();
+    colors.sidebar_accent = sidebar_hover();
     colors.sidebar_accent_foreground = ink();
     colors.sidebar_primary = accent();
     colors.sidebar_primary_foreground = accent_ink();
 
-    colors.list = paper();
-    colors.list_hover = paper_3();
-    colors.list_active = paper_3();
-    colors.list_active_border = accent();
-    colors.list_even = paper_2();
-    colors.list_head = paper_2();
+    colors.list = canvas();
+    colors.list_hover = sidebar_hover();
+    colors.list_active = sidebar_active();
+    colors.list_active_border = border_strong();
+    colors.list_even = surface_subtle();
+    colors.list_head = surface_subtle();
 
-    colors.table = paper();
-    colors.table_head = paper_2();
-    colors.table_head_foreground = muted();
-    colors.table_row_border = rule();
-    colors.table_hover = paper_3();
-    colors.table_active = paper_3();
-    colors.table_active_border = accent();
+    colors.table = canvas();
+    colors.table_head = surface_subtle();
+    colors.table_head_foreground = ink_muted();
+    colors.table_row_border = border_subtle();
+    colors.table_hover = sidebar_hover();
+    colors.table_active = sidebar_active();
+    colors.table_active_border = border_strong();
+
+    colors.drag_border = claude_warm();
+    colors.drop_target = drop_target_bg();
 
     colors.slider_bar = accent();
-    colors.slider_thumb = paper();
+    colors.slider_thumb = surface_elevated();
 
-    colors.danger = clay_ink();
-    colors.danger_hover = clay_ink();
-    colors.danger_active = clay_ink();
+    colors.danger = danger();
+    colors.danger_hover = danger();
+    colors.danger_active = danger();
     colors.danger_foreground = accent_ink();
 
-    colors.warning = clay_ink();
-    colors.warning_hover = clay_ink();
-    colors.warning_active = clay_ink();
+    colors.warning = claude_warm();
+    colors.warning_hover = claude_warm();
+    colors.warning_active = claude_warm();
     colors.warning_foreground = accent_ink();
 
     colors.success = accent();
@@ -226,9 +340,9 @@ pub fn install(cx: &mut App) {
     colors.success_active = accent_hover();
     colors.success_foreground = accent_ink();
 
-    colors.link = accent();
-    colors.link_hover = accent_hover();
-    colors.link_active = accent_hover();
+    colors.link = link_blue();
+    colors.link_hover = link_blue();
+    colors.link_active = link_blue();
 
     colors.chart_1 = chart_color(0);
     colors.chart_2 = chart_color(1);
@@ -236,7 +350,7 @@ pub fn install(cx: &mut App) {
     colors.chart_4 = chart_color(3);
     colors.chart_5 = chart_color(4);
 
-    colors.scrollbar = paper_2();
-    colors.scrollbar_thumb = rule_2();
-    colors.scrollbar_thumb_hover = muted();
+    colors.scrollbar = rgba_hsla_parts(0, 0, 0, 0.0).into();
+    colors.scrollbar_thumb = border_strong();
+    colors.scrollbar_thumb_hover = ink_muted();
 }

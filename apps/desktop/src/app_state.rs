@@ -9,8 +9,8 @@ use std::{
 
 use notes_ai::{AiRouter, CurlTransport, MockProvider, ViewSpecCompiler};
 use notes_domain::{
-    AiRoutingConfig, CompiledInlineCalc, ControlValue, InlineCalcKind, Note, NoteId,
-    ProactiveAnalysis, ProviderConfig, Suggestion, ViewSpec, ViewSpecId,
+    AiRoutingConfig, CompiledInlineCalc, ControlValue, Folder, FolderId, InlineCalcKind, Note,
+    NoteId, ProactiveAnalysis, ProviderConfig, Suggestion, ViewSpec, ViewSpecId,
 };
 use notes_eval::{
     EvalContext, EvalValue, EvaluatedView, annotate, detect_drift, detect_suggestion_opportunities,
@@ -26,18 +26,28 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const BASH_SETTING: &str = "allow_desktop_bash";
 const AI_SETTINGS: &str = "ai_routing";
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NoteHeader {
+    pub id: NoteId,
+    pub title: String,
+    pub folder_id: Option<FolderId>,
+    pub parent_note_id: Option<NoteId>,
+    pub modified_at_ms: i64,
+}
+
 pub struct Desktop {
     store: SqliteNoteStore,
     pub note: Option<Note>,
     pub view: Option<ViewSpec>,
     pub pinned: Vec<ViewSpec>,
+    pub folders: Vec<Folder>,
     pub graph: DependencyGraph,
     pub cycles: Vec<CycleDiagnostic>,
     pub settings: AiRoutingConfig,
     pub filters: HashMap<String, String>,
     edges: HashMap<NoteId, HashSet<NoteId>>,
     live_edges: HashMap<NoteId, HashSet<NoteId>>,
-    headers: Vec<(NoteId, String, i64)>,
+    headers: Vec<NoteHeader>,
     previews: HashMap<NoteId, String>,
     dirty: bool,
 }
@@ -53,13 +63,20 @@ impl Desktop {
             .map(|json| serde_json::from_str(&json))
             .transpose()?
             .unwrap_or_default();
+        let folders = store.list_folders()?;
         let stored_notes = store.list_notes()?;
         let mut previews = HashMap::with_capacity(stored_notes.len());
         let headers = stored_notes
             .into_iter()
             .map(|note| {
                 previews.insert(note.id, preview_from_markdown(&note.markdown));
-                (note.id, note.title, note.sync.modified_at_ms)
+                NoteHeader {
+                    id: note.id,
+                    title: note.title,
+                    folder_id: note.folder_id,
+                    parent_note_id: note.parent_note_id,
+                    modified_at_ms: note.sync.modified_at_ms,
+                }
             })
             .collect();
         let mut app = Self {
@@ -68,6 +85,7 @@ impl Desktop {
             note: None,
             view: None,
             pinned: vec![],
+            folders,
             graph: DependencyGraph::default(),
             cycles: vec![],
             filters: HashMap::new(),
@@ -128,13 +146,13 @@ impl Desktop {
         self.live_edges = self
             .edges
             .iter()
-            .filter(|(note, _)| self.headers.iter().any(|row| row.0 == **note))
+            .filter(|(note, _)| self.headers.iter().any(|row| row.id == **note))
             .map(|(&note, dependencies)| {
                 (
                     note,
                     dependencies
                         .iter()
-                        .filter(|id| self.headers.iter().any(|row| row.0 == **id))
+                        .filter(|id| self.headers.iter().any(|row| row.id == **id))
                         .copied()
                         .collect(),
                 )
@@ -156,23 +174,143 @@ impl Desktop {
         Ok(self
             .headers
             .iter()
-            .filter(|(id, _, _)| matched.as_ref().is_none_or(|matched| matched.contains(id)))
-            .map(|(id, title, _)| (*id, title.clone()))
+            .filter(|row| matched.as_ref().is_none_or(|matched| matched.contains(&row.id)))
+            .map(|row| (row.id, row.title.clone()))
             .collect())
+    }
+
+    pub fn note_headers(&self) -> &[NoteHeader] {
+        &self.headers
+    }
+
+    pub fn folders(&self) -> &[Folder] {
+        &self.folders
+    }
+
+    pub fn folder_depth(&self, id: FolderId) -> usize {
+        let map: HashMap<FolderId, Option<FolderId>> =
+            self.folders.iter().map(|f| (f.id, f.parent_id)).collect();
+        let mut depth = 0usize;
+        let mut current = Some(id);
+        let mut seen = HashSet::new();
+        while let Some(fid) = current {
+            if !seen.insert(fid) || !map.contains_key(&fid) {
+                break;
+            }
+            depth += 1;
+            current = map.get(&fid).copied().flatten();
+        }
+        depth
+    }
+
+    pub fn folder_path(&self, id: FolderId) -> String {
+        let map: HashMap<FolderId, &Folder> = self.folders.iter().map(|f| (f.id, f)).collect();
+        let mut parts = Vec::new();
+        let mut current = Some(id);
+        let mut seen = HashSet::new();
+        while let Some(fid) = current {
+            if !seen.insert(fid) {
+                break;
+            }
+            let Some(folder) = map.get(&fid) else {
+                break;
+            };
+            parts.push(folder.name.as_str());
+            current = folder.parent_id;
+        }
+        parts.reverse();
+        parts.join(" / ")
+    }
+
+    pub fn note_folder_name(&self, id: NoteId) -> Option<String> {
+        let folder_id = self.headers.iter().find(|h| h.id == id)?.folder_id?;
+        self.folders
+            .iter()
+            .find(|f| f.id == folder_id)
+            .map(|f| f.name.clone())
+    }
+
+    pub fn note_path(&self, id: NoteId) -> String {
+        let note_map: HashMap<NoteId, &NoteHeader> =
+            self.headers.iter().map(|h| (h.id, h)).collect();
+        let Some(target) = note_map.get(&id) else {
+            return String::new();
+        };
+        let mut ancestor_titles = Vec::new();
+        let mut current = target.parent_note_id;
+        let mut seen = HashSet::new();
+        seen.insert(id);
+        while let Some(pid) = current {
+            if !seen.insert(pid) {
+                break;
+            }
+            let Some(parent) = note_map.get(&pid) else {
+                break;
+            };
+            ancestor_titles.push(parent.title.as_str());
+            current = parent.parent_note_id;
+        }
+        ancestor_titles.reverse();
+        let mut parts = Vec::new();
+        if let Some(fid) = target.folder_id {
+            let folder_path = self.folder_path(fid);
+            if !folder_path.is_empty() {
+                parts.push(folder_path);
+            }
+        }
+        for title in ancestor_titles {
+            parts.push(title.to_owned());
+        }
+        parts.join(" / ")
     }
 
     pub fn note_preview(&self, id: NoteId) -> &str {
         self.previews.get(&id).map_or("", String::as_str)
     }
 
+    fn reload_hierarchy(&mut self) -> Result<()> {
+        self.folders = self.store.list_folders()?;
+        let stored_notes = self.store.list_notes()?;
+        self.previews.clear();
+        self.headers = stored_notes
+            .into_iter()
+            .map(|note| {
+                self.previews
+                    .insert(note.id, preview_from_markdown(&note.markdown));
+                NoteHeader {
+                    id: note.id,
+                    title: note.title,
+                    folder_id: note.folder_id,
+                    parent_note_id: note.parent_note_id,
+                    modified_at_ms: note.sync.modified_at_ms,
+                }
+            })
+            .collect();
+        if let Some(active) = self.note.as_mut()
+            && let Some(fresh) = self.headers.iter().find(|h| h.id == active.id)
+        {
+            active.folder_id = fresh.folder_id;
+            active.parent_note_id = fresh.parent_note_id;
+        }
+        Ok(())
+    }
+
     fn update_header(&mut self, note: &Note) {
-        self.headers.retain(|(id, _, _)| *id != note.id);
+        self.headers.retain(|row| row.id != note.id);
         let time = note.sync.modified_at_ms;
         let index = self
             .headers
-            .partition_point(|(_, _, modified)| *modified > time);
-        self.headers
-            .insert(index, (note.id, note.title.clone(), time));
+            .partition_point(|row| row.modified_at_ms > time);
+        self.headers.insert(
+            index,
+            NoteHeader {
+                id: note.id,
+                title: note.title.clone(),
+                folder_id: note.folder_id,
+                parent_note_id: note.parent_note_id,
+                modified_at_ms: time,
+            },
+        );
         self.previews
             .insert(note.id, preview_from_markdown(&note.markdown));
     }
@@ -197,25 +335,88 @@ impl Desktop {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn create(&mut self) -> Result<()> {
-        let note = self.store.create_note("Untitled", "")?;
-        self.update_header(&note);
-        self.open(note.id)
+        let _ = self.create_in(None, None)?;
+        Ok(())
     }
 
+    pub fn create_in(
+        &mut self,
+        folder_id: Option<FolderId>,
+        parent_note_id: Option<NoteId>,
+    ) -> Result<NoteId> {
+        let note = self
+            .store
+            .create_note_in("Untitled", "", folder_id, parent_note_id)?;
+        let id = note.id;
+        self.update_header(&note);
+        self.open(id)?;
+        Ok(id)
+    }
+
+    pub fn create_folder(&mut self, name: &str, parent_id: Option<FolderId>) -> Result<Folder> {
+        let folder = self.store.create_folder(name, parent_id)?;
+        self.folders = self.store.list_folders()?;
+        Ok(folder)
+    }
+
+    pub fn rename_folder(&mut self, id: FolderId, name: &str) -> Result<Folder> {
+        let folder = self.store.rename_folder(id, name)?;
+        self.folders = self.store.list_folders()?;
+        Ok(folder)
+    }
+
+    pub fn move_folder(&mut self, id: FolderId, new_parent: Option<FolderId>) -> Result<Folder> {
+        let folder = self.store.move_folder(id, new_parent)?;
+        self.folders = self.store.list_folders()?;
+        Ok(folder)
+    }
+
+    pub fn delete_folder(&mut self, id: FolderId) -> Result<()> {
+        self.store.delete_folder(id)?;
+        self.reload_hierarchy()?;
+        Ok(())
+    }
+
+    pub fn move_note(
+        &mut self,
+        id: NoteId,
+        folder_id: Option<FolderId>,
+        parent_note_id: Option<NoteId>,
+    ) -> Result<()> {
+        let updated = self.store.move_note(id, folder_id, parent_note_id)?;
+        self.reload_hierarchy()?;
+        if let Some(active) = self.note.as_mut()
+            && active.id == id
+        {
+            active.sync = updated.sync;
+            active.folder_id = updated.folder_id;
+            active.parent_note_id = updated.parent_note_id;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn delete(&mut self) -> Result<()> {
         let id = self.note.as_ref().ok_or("No note selected")?.id;
+        self.delete_note_by_id(id)
+    }
+
+    pub fn delete_note_by_id(&mut self, id: NoteId) -> Result<()> {
+        let was_active = self.note.as_ref().is_some_and(|note| note.id == id);
         self.store.soft_delete_note(id)?;
-        self.headers.retain(|row| row.0 != id);
-        self.previews.remove(&id);
-        self.note = None;
-        self.dirty = false;
-        self.filters.clear();
-        self.view = None;
-        self.pinned.clear();
+        self.reload_hierarchy()?;
+        if was_active {
+            self.note = None;
+            self.dirty = false;
+            self.filters.clear();
+            self.view = None;
+            self.pinned.clear();
+        }
         self.load_edges()?;
-        if let Some((id, _)) = self.notes("")?.first() {
-            self.open(*id)?;
+        if was_active && let Some((next_id, _)) = self.notes("")?.first() {
+            self.open(*next_id)?;
         }
         Ok(())
     }
@@ -229,8 +430,8 @@ impl Desktop {
         if note.markdown != markdown {
             note.title = title_from_markdown(&markdown);
             note.markdown = markdown;
-            if let Some((_, title, _)) = self.headers.iter_mut().find(|(id, _, _)| *id == note.id) {
-                *title = note.title.clone();
+            if let Some(header) = self.headers.iter_mut().find(|row| row.id == note.id) {
+                header.title = note.title.clone();
             }
             self.previews
                 .insert(note.id, preview_from_markdown(&note.markdown));
@@ -296,7 +497,7 @@ impl Desktop {
                 .iter()
                 .flat_map(|view| view.referenced_notes.iter().copied()),
         );
-        let exists = |id: &NoteId| self.headers.iter().any(|row| &row.0 == id);
+        let exists = |id: &NoteId| self.headers.iter().any(|row| &row.id == id);
         persisted.retain(exists);
         live.retain(exists);
         let previous = self.edges.entry(note.id).or_default();

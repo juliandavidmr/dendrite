@@ -1,6 +1,5 @@
 use gpui::{
     Context, Entity, PathPromptOptions, SharedString, Subscription, Window, div, prelude::*, px,
-    transparent_black,
 };
 use gpui_component::{
     IndexPath, Sizable, StyledExt,
@@ -676,28 +675,27 @@ impl Editor {
             .py_6()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap_5()
             .child(
                 div()
                     .w_full()
                     .pb_3()
-                    .border_b_1()
-                    .border_color(theme::rule())
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(22.))
-                            .font_semibold()
+                            .font_family(SharedString::from(theme::FONT_SERIF))
+                            .text_size(px(26.))
                             .text_color(theme::ink())
                             .child("Settings"),
                     )
                     .child(
                         Button::new("settings-back")
                             .label("Back to note")
-                            .ghost()
+                            .custom(subtle)
+                            .rounded(px(theme::RADIUS_MD))
                             .small()
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)),
@@ -709,6 +707,12 @@ impl Editor {
                 div()
                     .w_full()
                     .min_w_0()
+                    .bg(theme::canvas())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .rounded(px(theme::RADIUS_LG))
+                    .shadow(theme::shadow_chip())
+                    .p_5()
                     .flex()
                     .flex_col()
                     .gap_4()
@@ -731,7 +735,7 @@ impl Editor {
                                     .w_full()
                                     .min_w_0()
                                     .text_sm()
-                                    .text_color(theme::muted())
+                                    .text_color(theme::ink_muted())
                                     .child("Configured providers receive note text only when invoked. API keys are read from environment variables."),
                             ),
                     )
@@ -746,38 +750,37 @@ impl Editor {
                                 div()
                                     .text_xs()
                                     .font_medium()
-                                    .text_color(theme::muted())
+                                    .text_color(theme::ink_muted())
                                     .child("Task"),
                             )
                             .child(
                                 div()
                                     .w_full()
+                                    .bg(theme::segmented_track())
+                                    .rounded(px(theme::RADIUS_MD))
+                                    .p(px(3.))
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap_4()
-                                    .border_b_1()
-                                    .border_color(theme::rule())
+                                    .gap_0p5()
                                     .children(TASKS.into_iter().map(|(task, label)| {
                                         let active = form.task == task;
                                         div()
                                             .id(SharedString::from(format!("task-{label}")))
-                                            .pb_2()
-                                            .mb(px(-1.))
-                                            .text_sm()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .text_size(px(12.5))
                                             .cursor_pointer()
-                                            .border_b_2()
-                                            .border_color(if active {
-                                                theme::accent()
-                                            } else {
-                                                transparent_black()
-                                            })
                                             .when(active, |tab| {
-                                                tab.font_semibold().text_color(theme::ink())
+                                                tab.bg(theme::segmented_thumb())
+                                                    .shadow(theme::shadow_chip())
+                                                    .font_medium()
+                                                    .text_color(theme::ink())
                                             })
                                             .when(!active, |tab| {
-                                                tab.text_color(theme::muted())
-                                                    .hover(|s| s.text_color(theme::ink_2()))
+                                                tab.text_color(theme::ink_muted())
+                                                    .hover(|s| s.text_color(theme::ink()))
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.settings.task = task;
@@ -801,7 +804,7 @@ impl Editor {
                                     div()
                                         .text_xs()
                                         .font_medium()
-                                        .text_color(theme::ink_2())
+                                        .text_color(theme::ink_secondary())
                                         .child("Model"),
                                 )
                                 .child(Select::new(&form.model_select).small())
@@ -838,10 +841,11 @@ impl Editor {
                         )
                     })
                     .child(
-                        div().flex().items_center().pt_2().child(
+                        div().flex().items_center().pt_1().child(
                             Button::new("save-route")
                                 .label("Save route")
                                 .primary()
+                                .rounded(px(theme::RADIUS_MD))
                                 .small()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.save_route(window, cx)
@@ -854,9 +858,12 @@ impl Editor {
                 div()
                     .w_full()
                     .min_w_0()
-                    .pt_6()
-                    .border_t_1()
-                    .border_color(theme::rule())
+                    .bg(theme::canvas())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .rounded(px(theme::RADIUS_LG))
+                    .shadow(theme::shadow_chip())
+                    .p_5()
                     .flex()
                     .flex_col()
                     .gap_2p5()
@@ -885,7 +892,7 @@ impl Editor {
                             .w_full()
                             .min_w_0()
                             .text_sm()
-                            .text_color(theme::muted())
+                            .text_color(theme::ink_muted())
                             .child("JavaScript blocks run sandboxed. Bash runs directly on macOS/Unix with your account permissions. Only run code you trust."),
                     ),
             )
@@ -894,9 +901,12 @@ impl Editor {
                 div()
                     .w_full()
                     .min_w_0()
-                    .pt_6()
-                    .border_t_1()
-                    .border_color(theme::rule())
+                    .bg(theme::canvas())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .rounded(px(theme::RADIUS_LG))
+                    .shadow(theme::shadow_chip())
+                    .p_5()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -919,7 +929,7 @@ impl Editor {
                                     .w_full()
                                     .min_w_0()
                                     .text_sm()
-                                    .text_color(theme::muted())
+                                    .text_color(theme::ink_muted())
                                     .child("Use the same 64-hex shared key on both devices. Importing can replace or remove conflicting notes. Only import from trusted peers."),
                             ),
                     )
@@ -933,6 +943,7 @@ impl Editor {
                                 Button::new("export-sync")
                                     .label("Export encrypted bundle")
                                     .custom(subtle)
+                                    .rounded(px(theme::RADIUS_MD))
                                     .small()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.sync_bundle(false, window, cx)
@@ -942,6 +953,7 @@ impl Editor {
                                 Button::new("import-sync")
                                     .label("Import and merge")
                                     .custom(subtle)
+                                    .rounded(px(theme::RADIUS_MD))
                                     .small()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.sync_bundle(true, window, cx)
@@ -963,7 +975,7 @@ fn labeled_field(label: &'static str, input: &InputEntity) -> gpui::Div {
             div()
                 .text_xs()
                 .font_medium()
-                .text_color(theme::ink_2())
+                .text_color(theme::ink_secondary())
                 .child(label),
         )
         .child(Input::new(input).small())
@@ -980,7 +992,7 @@ fn labeled_select(label: &'static str, select: &Entity<Dropdown>) -> gpui::Div {
             div()
                 .text_xs()
                 .font_medium()
-                .text_color(theme::ink_2())
+                .text_color(theme::ink_secondary())
                 .child(label),
         )
         .child(Select::new(select).small())

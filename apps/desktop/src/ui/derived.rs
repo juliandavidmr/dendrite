@@ -47,12 +47,12 @@ impl Editor {
         let evaluated_body = match self.state.evaluated() {
             Ok(view) => self.primitive(view, "root", window, cx),
             Err(error) => div()
-                .bg(theme::tint_clay())
-                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::tint_danger())
+                .rounded(px(theme::RADIUS_LG))
                 .px_3()
-                .py_2()
+                .py_2p5()
                 .text_sm()
-                .text_color(theme::clay_ink())
+                .text_color(theme::danger())
                 .child(format!("Cannot evaluate view: {error}"))
                 .into_any_element(),
         };
@@ -62,9 +62,9 @@ impl Editor {
             .w(px(theme::DRAWER_WIDTH))
             .h_full()
             .flex_shrink_0()
-            .bg(theme::paper_2())
+            .bg(theme::sidebar_bg_solid())
             .border_l_1()
-            .border_color(theme::rule())
+            .border_color(theme::border_sidebar())
             .p_4()
             .flex()
             .flex_col()
@@ -74,7 +74,7 @@ impl Editor {
                 div()
                     .pb_3()
                     .border_b_1()
-                    .border_color(theme::rule())
+                    .border_color(theme::border_subtle())
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -89,16 +89,16 @@ impl Editor {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(17.))
-                                    .font_semibold()
+                                    .font_family(SharedString::from(theme::FONT_SERIF))
+                                    .text_size(px(19.))
                                     .text_color(theme::ink())
                                     .child(label),
                             )
                             .when(busy, |header| {
                                 header.child(
                                     div()
-                                        .bg(theme::tint_moss())
-                                        .text_color(theme::accent())
+                                        .bg(theme::tint_warm())
+                                        .text_color(theme::claude_warm())
                                         .rounded(px(theme::RADIUS_PILL))
                                         .px_2()
                                         .py_0p5()
@@ -110,8 +110,8 @@ impl Editor {
                             .when(!busy && drifted, |header| {
                                 header.child(
                                     div()
-                                        .bg(theme::tint_clay())
-                                        .text_color(theme::clay_ink())
+                                        .bg(theme::tint_danger())
+                                        .text_color(theme::danger())
                                         .rounded(px(theme::RADIUS_PILL))
                                         .px_2()
                                         .py_0p5()
@@ -130,7 +130,8 @@ impl Editor {
                             .child(
                                 Button::new("pin")
                                     .label(if pinned { "Unpin" } else { "Pin" })
-                                    .custom(theme::pill_button(pinned, cx))
+                                    .custom(theme::chip_button(pinned, cx))
+                                    .rounded(px(theme::RADIUS_MD))
                                     .xsmall()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.cancel_job();
@@ -190,21 +191,35 @@ impl Editor {
                 div()
                     .pt_3()
                     .border_t_1()
-                    .border_color(theme::rule())
+                    .border_color(theme::border_subtle())
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(
                         div()
+                            .bg(theme::surface_elevated())
+                            .border_1()
+                            .border_color(theme::border_card())
+                            .rounded(px(theme::RADIUS_LG))
+                            .shadow(theme::shadow_chip())
+                            .pl_2p5()
+                            .pr_1p5()
+                            .py_1()
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(div().min_w_0().flex_1().child(Input::new(&self.refine).small()))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(Input::new(&self.refine).appearance(false).small()),
+                            )
                             .child(
                                 Button::new("refine")
                                     .label("Refine")
                                     .primary()
                                     .small()
+                                    .rounded(px(theme::RADIUS_MD))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.refine(window, cx)
                                     })),
@@ -239,11 +254,12 @@ impl Editor {
                     .when(self.inspecting, |footer| {
                         footer.child(
                             div()
-                                .bg(theme::paper())
+                                .bg(theme::canvas())
                                 .border_1()
-                                .border_color(theme::rule())
-                                .rounded(px(theme::RADIUS_MD))
-                                .p_2()
+                                .border_color(theme::border_subtle())
+                                .rounded(px(theme::RADIUS_LG))
+                                .shadow(theme::shadow_chip())
+                                .p_2p5()
                                 .flex()
                                 .flex_col()
                                 .gap_2()
@@ -296,13 +312,16 @@ impl Editor {
                 }))
                 .into_any_element(),
             EvaluatedView::Metric { label, value, unit } => div()
-                .pb_3()
-                .border_b_1()
-                .border_color(theme::rule())
+                .bg(theme::canvas())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .rounded(px(theme::RADIUS_LG))
+                .shadow(theme::shadow_chip())
+                .p_3p5()
                 .flex()
                 .flex_col()
                 .gap_0p5()
-                .child(div().text_xs().text_color(theme::muted()).child(label))
+                .child(div().text_xs().text_color(theme::ink_muted()).child(label))
                 .child(
                     div()
                         .flex()
@@ -316,7 +335,7 @@ impl Editor {
                                 .child(scalar(&value)),
                         )
                         .when_some(unit.filter(|u| !u.is_empty()), |row, unit| {
-                            row.child(div().text_sm().text_color(theme::muted()).child(unit))
+                            row.child(div().text_sm().text_color(theme::ink_muted()).child(unit))
                         }),
                 )
                 .into_any_element(),
@@ -338,10 +357,11 @@ impl Editor {
                         )
                         .child(
                             div()
-                                .bg(theme::paper())
+                                .bg(theme::canvas())
                                 .border_1()
-                                .border_color(theme::rule())
-                                .rounded(px(theme::RADIUS_MD))
+                                .border_color(theme::border_subtle())
+                                .rounded(px(theme::RADIUS_LG))
+                                .shadow(theme::shadow_chip())
                                 .overflow_hidden()
                                 .flex()
                                 .flex_col()
@@ -350,9 +370,9 @@ impl Editor {
                                         .px_3()
                                         .py_2()
                                         .text_sm()
-                                        .text_color(theme::ink_2())
+                                        .text_color(theme::ink_secondary())
                                         .when(index > 0, |row| {
-                                            row.border_t_1().border_color(theme::rule())
+                                            row.border_t_1().border_color(theme::border_subtle())
                                         })
                                         .child(scalar(item))
                                 })),
@@ -360,10 +380,11 @@ impl Editor {
                 }))
                 .into_any_element(),
             EvaluatedView::Table { columns, rows } => div()
-                .bg(theme::paper())
+                .bg(theme::canvas())
                 .border_1()
-                .border_color(theme::rule())
-                .rounded(px(theme::RADIUS_MD))
+                .border_color(theme::border_subtle())
+                .rounded(px(theme::RADIUS_LG))
+                .shadow(theme::shadow_chip())
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -371,11 +392,12 @@ impl Editor {
                     table_row(columns.into_iter().map(|column| column.label))
                         .px_3()
                         .py_2()
+                        .bg(theme::surface_subtle())
                         .border_b_1()
-                        .border_color(theme::rule_2())
+                        .border_color(theme::border_subtle())
                         .text_xs()
                         .font_medium()
-                        .text_color(theme::muted()),
+                        .text_color(theme::ink_muted()),
                 )
                 .children(rows.into_iter().enumerate().map(|(index, row)| {
                     table_row(row.iter().map(scalar))
@@ -384,15 +406,16 @@ impl Editor {
                         .text_sm()
                         .text_color(theme::ink())
                         .when(index > 0, |row| {
-                            row.border_t_1().border_color(theme::rule())
+                            row.border_t_1().border_color(theme::border_subtle())
                         })
                 }))
                 .into_any_element(),
             EvaluatedView::Checklist { items } => div()
-                .bg(theme::paper())
+                .bg(theme::canvas())
                 .border_1()
-                .border_color(theme::rule())
-                .rounded(px(theme::RADIUS_MD))
+                .border_color(theme::border_subtle())
+                .rounded(px(theme::RADIUS_LG))
+                .shadow(theme::shadow_chip())
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -405,30 +428,30 @@ impl Editor {
                         .items_center()
                         .gap_2()
                         .when(index > 0, |row| {
-                            row.border_t_1().border_color(theme::rule())
+                            row.border_t_1().border_color(theme::border_subtle())
                         })
                         .child(
                             div()
                                 .w(px(14.))
                                 .h(px(14.))
                                 .flex_shrink_0()
-                                .rounded(px(3.))
+                                .rounded(px(4.))
                                 .border_1()
                                 .border_color(if checked {
                                     theme::accent()
                                 } else {
-                                    theme::rule_2()
+                                    theme::border_strong()
                                 })
                                 .bg(if checked {
-                                    theme::tint_moss()
+                                    theme::accent()
                                 } else {
-                                    theme::paper()
+                                    theme::canvas()
                                 })
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_xs()
-                                .text_color(theme::accent())
+                                .text_color(theme::accent_ink())
                                 .child(if checked { "✓" } else { "" }),
                         )
                         .child(
@@ -437,7 +460,7 @@ impl Editor {
                                 .min_w_0()
                                 .text_sm()
                                 .text_color(if checked {
-                                    theme::muted()
+                                    theme::ink_muted()
                                 } else {
                                     theme::ink()
                                 })
@@ -475,10 +498,11 @@ impl Editor {
                     .into_any_element(),
                 };
                 div()
-                    .bg(theme::paper())
+                    .bg(theme::canvas())
                     .border_1()
-                    .border_color(theme::rule())
-                    .rounded(px(theme::RADIUS_MD))
+                    .border_color(theme::border_subtle())
+                    .rounded(px(theme::RADIUS_LG))
+                    .shadow(theme::shadow_chip())
                     .p_3()
                     .flex()
                     .flex_col()
@@ -503,7 +527,7 @@ impl Editor {
                                 .items_center()
                                 .justify_between()
                                 .text_xs()
-                                .child(div().text_color(theme::muted()).child(label))
+                                .child(div().text_color(theme::ink_muted()).child(label))
                                 .child(
                                     div()
                                         .font_medium()
@@ -689,21 +713,21 @@ impl Editor {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(theme::muted())
+                                        .text_color(theme::ink_muted())
                                         .child(value.to_string()),
                                 )
                                 .into_any_element()
                         } else {
                             div()
                                 .text_xs()
-                                .text_color(theme::clay_ink())
+                                .text_color(theme::danger())
                                 .child("Invalid slider range")
                                 .into_any_element()
                         }
                     }
                     _ => div()
                         .text_xs()
-                        .text_color(theme::clay_ink())
+                        .text_color(theme::danger())
                         .child("Invalid control value")
                         .into_any_element(),
                 };
@@ -711,7 +735,7 @@ impl Editor {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_sm().text_color(theme::ink_2()).child(label))
+                    .child(div().text_sm().text_color(theme::ink_secondary()).child(label))
                     .child(control)
                     .into_any_element()
             }
