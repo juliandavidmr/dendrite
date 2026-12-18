@@ -6,5 +6,5 @@ publish.workspace = true
 
 [dependencies]
 notes-domain.workspace = true
-rusqlite = { version = "=0.38.0", features = ["bundled"] }
+rusqlite = { version = "=0.38.0", features = ["bundled", "backup"] }
 serde_json.workspace = true

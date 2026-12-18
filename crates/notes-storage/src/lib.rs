@@ -1,13 +1,27 @@
-use std::{error::Error, fmt, path::Path};
+mod migrate;
+mod portability;
+mod search;
 
-use notes_domain::{Note, NoteId, SyncMeta, ViewSpec};
+use std::{
+    error::Error,
+    fmt, io,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use notes_domain::{DependencyEdge, Note, NoteId, SyncMeta, ViewSpec, ViewSpecId};
 use rusqlite::{Connection, OptionalExtension, params};
+
+pub use search::{NoteCandidate, NoteSearchHit};
 
 #[derive(Debug)]
 pub enum StoreError {
     Sql(rusqlite::Error),
     Json(serde_json::Error),
+    Io(io::Error),
     StaleRevision,
+    NoteNotFound(NoteId),
+    UnsupportedSchema(i64),
 }
 
 impl fmt::Display for StoreError {
@@ -15,14 +29,26 @@ impl fmt::Display for StoreError {
         match self {
             Self::Sql(error) => error.fmt(f),
             Self::Json(error) => error.fmt(f),
+            Self::Io(error) => error.fmt(f),
             Self::StaleRevision => {
                 f.write_str("The note was updated elsewhere. Reopen it before saving.")
             }
+            Self::NoteNotFound(id) => write!(f, "Note {} was not found.", id.0),
+            Self::UnsupportedSchema(version) => write!(f, "Unsupported storage schema: {version}."),
         }
     }
 }
 
-impl Error for StoreError {}
+impl Error for StoreError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Sql(error) => Some(error),
+            Self::Json(error) => Some(error),
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
@@ -36,15 +62,80 @@ impl From<serde_json::Error> for StoreError {
     }
 }
 
+impl From<io::Error> for StoreError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 pub trait NoteStore {
-    fn get(&self, id: NoteId) -> Result<Option<Note>, StoreError>;
+    fn create_note(&mut self, title: &str, markdown: &str) -> Result<Note, StoreError>;
+    /// Includes tombstones so callers can read sync metadata.
+    fn get_note(&self, id: NoteId) -> Result<Option<Note>, StoreError>;
+    /// Updates a live note only if the input revision matches; returns the freshly stored note.
+    fn upsert_note(&mut self, note: &Note) -> Result<Note, StoreError>;
+    fn soft_delete_note(&mut self, id: NoteId) -> Result<(), StoreError>;
+    fn list_notes(&self) -> Result<Vec<Note>, StoreError>;
+    fn search_notes(&self, query: &str, limit: usize) -> Result<Vec<NoteSearchHit>, StoreError>;
+    fn find_note_candidates(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<NoteCandidate>, StoreError>;
+    fn save_pinned_view(&mut self, view: &ViewSpec) -> Result<(), StoreError>;
+    fn list_pinned_views(&self, id: NoteId) -> Result<Vec<ViewSpec>, StoreError>;
+    fn delete_pinned_view(&mut self, id: ViewSpecId) -> Result<(), StoreError>;
+    fn replace_note_edges(
+        &mut self,
+        dependent: NoteId,
+        dependencies: &[NoteId],
+    ) -> Result<(), StoreError>;
+    fn load_all_edges(&self) -> Result<Vec<DependencyEdge>, StoreError>;
+    fn save_setting(&mut self, key: &str, value_json: &str) -> Result<(), StoreError>;
+    fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError>;
+    fn export_note_markdown(
+        &self,
+        id: NoteId,
+        path: &Path,
+        overwrite: bool,
+    ) -> Result<(), StoreError> {
+        let note = self
+            .get_note(id)?
+            .filter(|note| !note.sync.deleted)
+            .ok_or(StoreError::NoteNotFound(id))?;
+        portability::write_markdown(path, &note.markdown, overwrite)
+    }
+    fn export_all_markdown(&self, dir: &Path) -> Result<Vec<std::path::PathBuf>, StoreError> {
+        portability::export_all(dir, self.list_notes()?)
+    }
+    fn import_markdown_file(&mut self, path: &Path) -> Result<Note, StoreError> {
+        let markdown = std::fs::read_to_string(path)?;
+        let title = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("Untitled");
+        self.create_note(title, &markdown)
+    }
+    fn backup_database(&self, dest_path: &Path) -> Result<(), StoreError>;
+
+    // Phase 0 editor compatibility.
+    fn get(&self, id: NoteId) -> Result<Option<Note>, StoreError> {
+        Ok(self.get_note(id)?.filter(|note| !note.sync.deleted))
+    }
     fn save(&mut self, note: &Note) -> Result<(), StoreError>;
-    fn search(&self, fts_query: &str) -> Result<Vec<NoteId>, StoreError>;
+    fn search(&self, query: &str) -> Result<Vec<NoteId>, StoreError> {
+        Ok(self
+            .search_notes(query, usize::MAX)?
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect())
+    }
     fn markdown(&self, id: NoteId) -> Result<Option<String>, StoreError> {
         Ok(self.get(id)?.map(|note| note.markdown))
     }
-    fn save_pinned_view(&mut self, id: NoteId, view: &ViewSpec) -> Result<(), StoreError>;
-    fn pinned_views(&self, id: NoteId) -> Result<Vec<ViewSpec>, StoreError>;
+    fn pinned_views(&self, id: NoteId) -> Result<Vec<ViewSpec>, StoreError> {
+        self.list_pinned_views(id)
+    }
 }
 
 pub struct SqliteNoteStore(Connection);
@@ -53,62 +144,164 @@ impl SqliteNoteStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let mut connection = Connection::open(path)?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        let schema = connection.transaction()?;
-        schema.execute_batch(include_str!("schema.sql"))?;
-        schema.commit()?;
+        migrate::initialize(&mut connection)?;
         Ok(Self(connection))
     }
 
     pub fn first_note_id(&self) -> Result<Option<NoteId>, StoreError> {
         Ok(self
             .0
-            .query_row("SELECT id FROM notes ORDER BY rowid LIMIT 1", [], note_id)
+            .query_row(
+                "SELECT id FROM notes WHERE deleted = 0 ORDER BY fts_id LIMIT 1",
+                [],
+                |row| note_id(row, 0),
+            )
             .optional()?)
     }
 }
 
-fn note_id(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoteId> {
-    let bytes: [u8; 16] = row.get(0)?;
-    Ok(NoteId::from_u128(u128::from_be_bytes(bytes)))
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn new_id(connection: &Connection) -> rusqlite::Result<NoteId> {
+    let bytes: [u8; 16] = connection.query_row("SELECT randomblob(16)", [], |row| row.get(0))?;
+    const VERSION_VARIANT: u128 = 0x00000000_0000_f000_c000_000000000000;
+    Ok(NoteId::from_u128(
+        (u128::from_be_bytes(bytes) & !VERSION_VARIANT) | 0x00000000_0000_4000_8000_000000000000,
+    ))
+}
+
+fn note_id(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<NoteId> {
+    row.get::<_, String>(index)?
+        .parse()
+        .map(NoteId)
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+}
+
+fn read_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
+    Ok(Note {
+        id: note_id(row, 0)?,
+        title: row.get(1)?,
+        markdown: row.get(2)?,
+        sync: SyncMeta {
+            revision: row.get(3)?,
+            created_at_ms: row.get(4)?,
+            modified_at_ms: row.get(5)?,
+            deleted: row.get(6)?,
+        },
+    })
+}
+
+const NOTE_FIELDS: &str = "id, title, markdown, revision, created_at_ms, modified_at_ms, deleted";
+const INSERT_NOTE: &str =
+    "INSERT INTO notes (id,title,markdown,revision,created_at_ms,modified_at_ms,deleted,fts_id)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,(SELECT coalesce(max(fts_id),0)+1 FROM notes))";
+
+fn persist_view(connection: &Connection, view: &ViewSpec, now: i64) -> Result<(), StoreError> {
+    connection.execute(
+        "INSERT INTO pinned_views (id,source_note_id,label,spec_json,created_at_ms,modified_at_ms)
+         VALUES (?1,?2,?3,?4,?5,?5)
+         ON CONFLICT(id) DO UPDATE SET source_note_id = excluded.source_note_id,
+             label = excluded.label, spec_json = excluded.spec_json,
+             modified_at_ms = max(pinned_views.modified_at_ms + 1, excluded.modified_at_ms)",
+        params![
+            view.id.0.to_string(),
+            view.source_note.0.to_string(),
+            view.label,
+            serde_json::to_string(view)?,
+            now
+        ],
+    )?;
+    Ok(())
 }
 
 impl NoteStore for SqliteNoteStore {
-    fn get(&self, id: NoteId) -> Result<Option<Note>, StoreError> {
+    fn create_note(&mut self, title: &str, markdown: &str) -> Result<Note, StoreError> {
+        let id = new_id(&self.0)?;
+        let now = now_ms();
+        Ok(self.0.query_row(
+            &format!("{INSERT_NOTE} RETURNING {NOTE_FIELDS}"),
+            params![id.0.to_string(), title, markdown, 1, now, now, false],
+            read_note,
+        )?)
+    }
+
+    fn get_note(&self, id: NoteId) -> Result<Option<Note>, StoreError> {
         Ok(self
             .0
             .query_row(
-                "SELECT markdown, revision, modified_at_ms FROM notes WHERE id = ?1",
-                [id.0.as_bytes()],
-                |row| {
-                    Ok(Note {
-                        id,
-                        // shortcut: Phase 0 rows lack MVP metadata, populate it when the schema is upgraded.
-                        title: String::new(),
-                        markdown: row.get(0)?,
-                        sync: SyncMeta {
-                            revision: row.get(1)?,
-                            modified_at_ms: row.get(2)?,
-                            created_at_ms: 0,
-                            deleted: false,
-                        },
-                    })
-                },
+                &format!("SELECT {NOTE_FIELDS} FROM notes WHERE id = ?1"),
+                [id.0.to_string()],
+                read_note,
             )
             .optional()?)
     }
 
+    fn upsert_note(&mut self, note: &Note) -> Result<Note, StoreError> {
+        let now = now_ms();
+        self.0
+            .query_row(
+                &format!(
+                    "{INSERT_NOTE}
+              ON CONFLICT(id) DO UPDATE SET title = excluded.title, markdown = excluded.markdown,
+                  revision = notes.revision + 1, modified_at_ms = max(notes.modified_at_ms + 1, ?6)
+              WHERE notes.revision = ?8 AND notes.deleted = 0
+              RETURNING {NOTE_FIELDS}"
+                ),
+                params![
+                    note.id.0.to_string(),
+                    note.title,
+                    note.markdown,
+                    1,
+                    now,
+                    now,
+                    false,
+                    note.sync.revision
+                ],
+                read_note,
+            )
+            .optional()?
+            .ok_or(StoreError::StaleRevision)
+    }
+
+    fn soft_delete_note(&mut self, id: NoteId) -> Result<(), StoreError> {
+        self.0.execute(
+            "UPDATE notes SET deleted = 1, revision = revision + 1,
+                 modified_at_ms = max(modified_at_ms + 1, ?2)
+             WHERE id = ?1 AND deleted = 0",
+            params![id.0.to_string(), now_ms()],
+        )?;
+        Ok(())
+    }
+
+    fn list_notes(&self) -> Result<Vec<Note>, StoreError> {
+        let mut statement = self.0.prepare(&format!(
+            "SELECT {NOTE_FIELDS} FROM notes WHERE deleted = 0
+                     ORDER BY modified_at_ms DESC, revision DESC, fts_id DESC"
+        ))?;
+        Ok(statement
+            .query_map([], read_note)?
+            .collect::<Result<_, _>>()?)
+    }
+
     fn save(&mut self, note: &Note) -> Result<(), StoreError> {
         let changed = self.0.execute(
-            "INSERT INTO notes (id, markdown, revision, modified_at_ms) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET markdown = excluded.markdown,
-                 revision = excluded.revision, modified_at_ms = excluded.modified_at_ms
-             WHERE excluded.revision > notes.revision",
-            params![
-                note.id.0.as_bytes(),
-                note.markdown,
-                note.sync.revision,
-                note.sync.modified_at_ms
-            ],
+            &format!("{INSERT_NOTE}
+             ON CONFLICT(id) DO UPDATE SET title = excluded.title, markdown = excluded.markdown,
+                 revision = excluded.revision, modified_at_ms = excluded.modified_at_ms, deleted = excluded.deleted
+             WHERE excluded.revision > notes.revision AND notes.deleted = 0"),
+            params![note.id.0.to_string(), note.title, note.markdown, note.sync.revision,
+                    note.sync.created_at_ms, note.sync.modified_at_ms, note.sync.deleted],
         )?;
         if changed == 0 {
             return Err(StoreError::StaleRevision);
@@ -116,31 +309,97 @@ impl NoteStore for SqliteNoteStore {
         Ok(())
     }
 
-    fn search(&self, fts_query: &str) -> Result<Vec<NoteId>, StoreError> {
-        let mut stmt = self.0.prepare(
-            "SELECT notes.id FROM notes_fts JOIN notes ON notes_fts.rowid = notes.rowid
-             WHERE notes_fts MATCH ?1 ORDER BY rank, notes.rowid",
+    fn search_notes(&self, query: &str, limit: usize) -> Result<Vec<NoteSearchHit>, StoreError> {
+        search::search(&self.0, query, limit)
+    }
+
+    fn find_note_candidates(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<NoteCandidate>, StoreError> {
+        search::candidates(&self.0, query, limit)
+    }
+
+    fn save_pinned_view(&mut self, view: &ViewSpec) -> Result<(), StoreError> {
+        persist_view(&self.0, view, now_ms())
+    }
+
+    fn list_pinned_views(&self, id: NoteId) -> Result<Vec<ViewSpec>, StoreError> {
+        let mut statement = self.0.prepare(
+            "SELECT spec_json FROM pinned_views WHERE source_note_id = ?1 ORDER BY created_at_ms, id",
         )?;
-        Ok(stmt
-            .query_map([fts_query], note_id)?
+        statement
+            .query_map([id.0.to_string()], |row| row.get::<_, String>(0))?
+            .map(|result| Ok(serde_json::from_str(&result?)?))
+            .collect()
+    }
+
+    fn delete_pinned_view(&mut self, id: ViewSpecId) -> Result<(), StoreError> {
+        self.0
+            .execute("DELETE FROM pinned_views WHERE id = ?1", [id.0.to_string()])?;
+        Ok(())
+    }
+
+    fn replace_note_edges(
+        &mut self,
+        dependent: NoteId,
+        dependencies: &[NoteId],
+    ) -> Result<(), StoreError> {
+        let tx = self.0.transaction()?;
+        let dependent = dependent.0.to_string();
+        tx.execute(
+            "DELETE FROM note_edges WHERE dependent_id = ?1",
+            [&dependent],
+        )?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO note_edges (dependent_id, dependency_id) VALUES (?1, ?2)
+                 ON CONFLICT(dependent_id, dependency_id) DO NOTHING",
+            )?;
+            for dependency in dependencies {
+                insert.execute(params![dependent, dependency.0.to_string()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn load_all_edges(&self) -> Result<Vec<DependencyEdge>, StoreError> {
+        let mut statement = self.0.prepare(
+            "SELECT dependent_id, dependency_id FROM note_edges ORDER BY dependent_id, dependency_id",
+        )?;
+        Ok(statement
+            .query_map([], |row| {
+                Ok(DependencyEdge {
+                    dependent: note_id(row, 0)?,
+                    dependency: note_id(row, 1)?,
+                })
+            })?
             .collect::<Result<_, _>>()?)
     }
 
-    fn save_pinned_view(&mut self, id: NoteId, view: &ViewSpec) -> Result<(), StoreError> {
-        let spec = serde_json::to_string(view)?;
+    fn save_setting(&mut self, key: &str, value_json: &str) -> Result<(), StoreError> {
         self.0.execute(
-            "INSERT INTO pinned_views (note_id, spec) VALUES (?1, ?2)",
-            params![id.0.as_bytes(), spec],
+            "INSERT INTO app_settings (key, value_json) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![key, value_json],
         )?;
         Ok(())
     }
 
-    fn pinned_views(&self, id: NoteId) -> Result<Vec<ViewSpec>, StoreError> {
-        let mut stmt = self
+    fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
             .0
-            .prepare("SELECT spec FROM pinned_views WHERE note_id = ?1 ORDER BY id")?;
-        stmt.query_map([id.0.as_bytes()], |row| row.get::<_, String>(0))?
-            .map(|result| Ok(serde_json::from_str(&result?)?))
-            .collect()
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    fn backup_database(&self, dest_path: &Path) -> Result<(), StoreError> {
+        portability::backup(&self.0, dest_path)
     }
 }
