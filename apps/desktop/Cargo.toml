@@ -7,6 +7,9 @@ publish.workspace = true
 [dependencies]
 notes-domain.workspace = true
 notes-eval.workspace = true
+notes-ai.workspace = true
+notes-graph.workspace = true
+serde_json.workspace = true
 notes-storage.workspace = true
 gpui = "=0.2.2"
 gpui-component = "=0.5.1"

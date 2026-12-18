@@ -1,0 +1,843 @@
+mod derived;
+mod settings;
+
+use std::{ops::Range, time::Duration};
+
+use gpui::{
+    App, AppContext, Context, Entity, EntityInputHandler, MouseButton, SharedString, Subscription,
+    Task, Window, div, prelude::*, px,
+};
+use gpui_component::{
+    ActiveTheme, Selectable,
+    button::Button,
+    input::{Input, InputEvent, InputState},
+};
+use notes_ai::{AiError, CompileOutcome};
+use notes_domain::{NoteId, Suggestion, ViewSpec};
+use notes_storage::NoteCandidate;
+
+use crate::app_state::{Desktop, Result, annotations, compiler};
+
+type InputEntity = Entity<InputState>;
+
+enum Job {
+    Suggest(Option<Range<usize>>),
+    Compile {
+        intent: String,
+        selection: Option<Range<usize>>,
+        candidates: Vec<(NoteId, String)>,
+    },
+    Revise {
+        view: Box<ViewSpec>,
+        instruction: Option<String>,
+        debounce: bool,
+    },
+}
+
+enum JobResult {
+    View(Box<ViewSpec>),
+    Choice(Box<Choice>),
+    Suggestions(Vec<Suggestion>),
+}
+
+struct Choice {
+    intent: String,
+    selection: Option<Range<usize>>,
+    candidates: Vec<(NoteId, String)>,
+    mention: String,
+    options: Vec<(NoteId, String)>,
+}
+
+pub struct Editor {
+    state: Desktop,
+    input: InputEntity,
+    search: InputEntity,
+    ask: InputEntity,
+    refine: InputEntity,
+    inspector: InputEntity,
+    link_search: InputEntity,
+    settings: settings::Settings,
+    controls: derived::Controls,
+    selection: Option<Range<usize>>,
+    links: Option<Vec<NoteCandidate>>,
+    link_range: Option<Range<usize>>,
+    choice: Option<Choice>,
+    ai_suggestions: Vec<Suggestion>,
+    sidebar: bool,
+    inspecting: bool,
+    show_settings: bool,
+    confirm_delete: bool,
+    status: SharedString,
+    job: Option<Task<()>>,
+    busy: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn field(placeholder: &str, window: &mut Window, cx: &mut Context<Editor>) -> InputEntity {
+    cx.new(|cx| InputState::new(window, cx).placeholder(placeholder.to_owned()))
+}
+
+fn report<T>(status: &mut SharedString, result: Result<T>, success: &'static str) -> Option<T> {
+    match result {
+        Ok(value) => {
+            *status = success.into();
+            Some(value)
+        }
+        Err(error) => {
+            *status = error.to_string().into();
+            None
+        }
+    }
+}
+
+impl Editor {
+    pub fn new(state: Desktop, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .rows(17)
+                .placeholder("Start writing…")
+        });
+        let search = field("Search notes", window, cx);
+        let ask = field("Ask / Generate View…", window, cx);
+        let refine = field("Refine this view…", window, cx);
+        let link_search = field("Find a note to link", window, cx);
+        let inspector = cx.new(|cx| InputState::new(window, cx).multi_line(true).rows(12));
+        let settings = settings::Settings::new(window, cx);
+        let subscriptions = vec![
+            cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.edit(window, cx);
+                }
+            }),
+            cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe(&link_search, |this, input, event, cx| {
+                if matches!(event, InputEvent::Change) && this.links.is_some() {
+                    this.links = report(
+                        &mut this.status,
+                        this.state.candidates(&input.read(cx).value()),
+                        "",
+                    );
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&ask, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.generate(window, cx);
+                }
+            }),
+            cx.subscribe_in(&refine, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.refine(window, cx);
+                }
+            }),
+        ];
+        let mut editor = Self {
+            state,
+            input,
+            search,
+            ask,
+            refine,
+            inspector,
+            link_search,
+            settings,
+            controls: Default::default(),
+            selection: None,
+            links: None,
+            link_range: None,
+            choice: None,
+            ai_suggestions: vec![],
+            sidebar: true,
+            inspecting: false,
+            show_settings: false,
+            confirm_delete: false,
+            status: "".into(),
+            job: None,
+            busy: false,
+            _subscriptions: subscriptions,
+        };
+        editor.load_editor(window, cx);
+        editor
+    }
+
+    fn load_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_job();
+        self.selection = None;
+        self.ai_suggestions.clear();
+        self.links = None;
+        self.confirm_delete = false;
+        self.inspecting = false;
+        self.controls.clear();
+        let text = self
+            .state
+            .note
+            .as_ref()
+            .map(|note| note.markdown.clone())
+            .unwrap_or_default();
+        self.input.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+            input.focus(window, cx);
+        });
+        self.schedule_drift(window, cx);
+        cx.notify();
+    }
+
+    fn cancel_job(&mut self) {
+        self.job = None;
+        self.busy = false;
+        self.choice = None;
+    }
+
+    fn capture_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let range = self.input.update(cx, |input, cx| {
+            let selected = input.selected_text_range(false, window, cx)?.range;
+            let text = input.value();
+            utf16_range(&text, selected)
+        });
+        if self.selection != range {
+            self.selection = range;
+            cx.notify();
+        }
+    }
+
+    fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value();
+        let Some(note) = &self.state.note else { return };
+        if note.markdown == text.as_ref() {
+            return;
+        }
+        self.cancel_job();
+        self.ai_suggestions.clear();
+        self.confirm_delete = false;
+        let result = self.state.edit(text.to_string());
+        if report(&mut self.status, result, "Saved locally").is_some() {
+            let cursor = self.input.read(cx).cursor();
+            self.link_range = mention_at(&text, cursor);
+            self.links = self.link_range.clone().and_then(|range| {
+                report(
+                    &mut self.status,
+                    self.state.candidates(&text[range.start + 1..range.end]),
+                    "Saved locally",
+                )
+            });
+            self.schedule_drift(window, cx);
+        }
+        self.capture_selection(window, cx);
+        cx.notify();
+    }
+
+    fn flush_editor(&mut self, cx: &App) -> bool {
+        let text = self.input.read(cx).value();
+        if self
+            .state
+            .note
+            .as_ref()
+            .is_some_and(|note| note.markdown != text.as_ref())
+        {
+            return report(
+                &mut self.status,
+                self.state.edit(text.to_string()),
+                "Saved locally",
+            )
+            .is_some();
+        }
+        true
+    }
+
+    fn choose_link(
+        &mut self,
+        candidate: NoteCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let link = format!(
+            "[{}](dendrite:{})",
+            candidate.title.replace(['[', ']'], ""),
+            candidate.id.0
+        );
+        if let Some(range) = self.link_range.take() {
+            let mut text = self.input.read(cx).value().to_string();
+            if text
+                .get(range.clone())
+                .is_some_and(|token| token.starts_with('@'))
+            {
+                text.replace_range(range, &link);
+                self.input
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
+            }
+        } else {
+            self.input
+                .update(cx, |input, cx| input.insert(link, window, cx));
+        }
+        self.edit(window, cx);
+        self.links = None;
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let intent = self.ask.read(cx).value().trim().to_owned();
+        if intent.is_empty() || !self.flush_editor(cx) {
+            return;
+        }
+        if let Some(candidates) =
+            report(&mut self.status, self.state.intent_candidates(&intent), "")
+        {
+            self.run(
+                Job::Compile {
+                    intent,
+                    selection: self.selection.clone(),
+                    candidates,
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn refine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let instruction = self.refine.read(cx).value().trim().to_owned();
+        if !instruction.is_empty() {
+            self.revise(Some(instruction), false, window, cx);
+        }
+    }
+
+    fn schedule_drift(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.drift() {
+            self.revise(None, true, window, cx);
+        }
+    }
+
+    fn revise(
+        &mut self,
+        instruction: Option<String>,
+        debounce: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.state.view.clone() {
+            self.run(
+                Job::Revise {
+                    view: Box::new(view),
+                    instruction,
+                    debounce,
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn run(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.state.note.clone() else {
+            return;
+        };
+        self.cancel_job();
+        self.busy = true;
+        let settings = self.state.settings.clone();
+        let executor = cx.background_executor().clone();
+        self.job = Some(cx.spawn_in(window, async move |this, cx| {
+            if matches!(job, Job::Revise { debounce: true, .. }) {
+                executor.timer(Duration::from_millis(600)).await;
+            }
+            let result = executor
+                .spawn(async move { run_job(settings, &note, job) })
+                .await;
+            let _ = this.update_in(cx, |editor, _, cx| {
+                editor.busy = false;
+                match result {
+                    Ok(JobResult::View(view)) => {
+                        if report(&mut editor.status, editor.state.install(*view), "").is_some() {
+                            editor.inspecting = false;
+                            editor.controls.clear();
+                        }
+                    }
+                    Ok(JobResult::Choice(choice)) => editor.choice = Some(*choice),
+                    Ok(JobResult::Suggestions(suggestions)) => {
+                        if suggestions.is_empty() {
+                            editor.status = "No additional suggestions".into();
+                        }
+                        editor.ai_suggestions = suggestions;
+                    }
+                    Err(error) => {
+                        editor.status = format!("Could not generate the view: {error}").into()
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn apply_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.flush_editor(cx) {
+            return;
+        }
+        if report(&mut self.status, self.state.apply(), "Applied to note").is_some() {
+            self.load_editor(window, cx);
+        }
+    }
+
+    fn export(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(id) = self.state.note.as_ref().map(|note| note.id) else {
+            return;
+        };
+        if !self.flush_editor(cx) {
+            return;
+        }
+        let dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
+        let path = cx.prompt_for_new_path(&dir, Some("Note.md"));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = path.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                match result {
+                    Ok(Ok(Some(path))) => {
+                        report(
+                            &mut this.status,
+                            this.state.export(id, &path),
+                            "Exported Markdown",
+                        );
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(error)) => this.status = error.to_string().into(),
+                    Err(_) => this.status = "Export picker closed".into(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.search.read(cx).value();
+        let notes = self.state.notes(&query).unwrap_or_else(|error| {
+            self.status = error.to_string().into();
+            Vec::new()
+        });
+        div()
+            .w_56()
+            .flex_shrink_0()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(Input::new(&self.search))
+            .child(Button::new("new").label("New Note").on_click(cx.listener(
+                |this, _, window, cx| {
+                    if this.flush_editor(cx)
+                        && report(&mut this.status, this.state.create(), "").is_some()
+                    {
+                        this.load_editor(window, cx);
+                    }
+                    cx.notify();
+                },
+            )))
+            .child(
+                div()
+                    .id("notes")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(notes.into_iter().map(|(id, title)| {
+                        let active = self.state.note.as_ref().is_some_and(|note| note.id == id);
+                        Button::new(SharedString::from(id.0.to_string()))
+                            .label(title)
+                            .selected(active)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.flush_editor(cx)
+                                    && report(&mut this.status, this.state.open(id), "").is_some()
+                                {
+                                    this.load_editor(window, cx);
+                                }
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(
+                Button::new("export")
+                    .label("Export .md")
+                    .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
+            )
+            .child(
+                Button::new("delete")
+                    .label(if self.confirm_delete {
+                        "Confirm Delete"
+                    } else {
+                        "Delete"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.state.note.is_some() && this.confirm_delete {
+                            if report(&mut this.status, this.state.delete(), "Note deleted")
+                                .is_some()
+                            {
+                                this.load_editor(window, cx);
+                            }
+                        } else {
+                            this.confirm_delete = this.state.note.is_some();
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("settings")
+                    .label("Settings")
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx))),
+            )
+    }
+
+    fn center(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let note_present = self.state.note.is_some();
+        let mut suggestions = self.state.suggestions(self.selection.clone());
+        for suggestion in &self.ai_suggestions {
+            if !suggestions.iter().any(|item| item.id == suggestion.id) {
+                suggestions.push(suggestion.clone());
+            }
+        }
+        let text = self.input.read(cx).value();
+        let cycle = self.state.cycles.first().map(|cycle| {
+            let labels = cycle
+                .path
+                .iter()
+                .map(|id| id.0.to_string().chars().take(8).collect::<String>())
+                .collect::<Vec<_>>()
+                .join(" → ");
+            format!("Dependency cycle: {labels}")
+        });
+        let mut panel = div()
+            .id("editor-pane")
+            .min_w_0()
+            .flex_1()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .overflow_y_scroll()
+            .child(div().text_xl().child("Dendrite"))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("sidebar-toggle")
+                            .label(if self.sidebar {
+                                "Hide sidebar"
+                            } else {
+                                "Show sidebar"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar = !this.sidebar;
+                                cx.notify();
+                            })),
+                    )
+                    .when(!self.sidebar, |panel| {
+                        panel.child(Button::new("settings-toggle").label("Settings").on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)),
+                        ))
+                    }),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.status.clone()),
+            )
+            .children(cycle.map(|message| div().text_sm().child(message)));
+        if self.show_settings {
+            return panel.child(self.settings_panel(cx));
+        }
+        if !note_present {
+            return panel.child("Create a note to start writing.");
+        }
+        panel = panel
+            .child(
+                div()
+                    .id("markdown")
+                    .on_key_up(
+                        cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
+                    )
+                    .child(Input::new(&self.input)),
+            )
+            .child(
+                div()
+                    .id("annotations")
+                    .max_h(px(92.))
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .children(annotations(&text).into_iter().map(|text| div().child(text))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .when(!suggestions.is_empty(), |bar| {
+                        bar.child(div().text_sm().child("Suggestions"))
+                    })
+                    .children(suggestions.into_iter().map(|suggestion| {
+                        Button::new(SharedString::from(suggestion.id))
+                            .label(suggestion.label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_job();
+                                this.controls.clear();
+                                this.inspecting = false;
+                                report(
+                                    &mut this.status,
+                                    this.state.install(suggestion.view.clone()),
+                                    "",
+                                );
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(
+                Button::new("link-note")
+                    .label("Link Note")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.links.take().is_none() {
+                            this.link_range = None;
+                            this.links = report(&mut this.status, this.state.candidates(""), "");
+                            this.link_search.update(cx, |input, cx| {
+                                input.set_value("", window, cx);
+                                input.focus(window, cx);
+                            });
+                        }
+                        cx.notify();
+                    })),
+            );
+        if let Some(links) = self.links.clone() {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when(self.link_range.is_none(), |panel| {
+                        panel.child(Input::new(&self.link_search))
+                    })
+                    .when(links.is_empty(), |panel| panel.child("No matching notes"))
+                    .children(links.into_iter().map(|candidate| {
+                        Button::new(SharedString::from(format!("link-{}", candidate.id.0)))
+                            .label(candidate.title.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose_link(candidate.clone(), window, cx)
+                            }))
+                    })),
+            );
+        }
+        panel =
+            panel.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.ask)))
+                    .child(
+                        Button::new("generate")
+                            .label("Generate")
+                            .on_click(cx.listener(|this, _, window, cx| this.generate(window, cx))),
+                    )
+                    .child(Button::new("suggest-ai").label("Suggest with AI").on_click(
+                        cx.listener(|this, _, window, cx| {
+                            if this.flush_editor(cx) {
+                                this.run(Job::Suggest(this.selection.clone()), window, cx);
+                            }
+                        }),
+                    )),
+            );
+        if let Some(choice) = &self.choice {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(format!("Which note is “{}”?", choice.mention))
+                    .children(choice.options.iter().map(|(id, title)| {
+                        let id = *id;
+                        let label = format!("{title} · {}", &id.0.to_string()[..8]);
+                        Button::new(SharedString::from(format!("choose-{}", id.0)))
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(choice) = this.choice.take() {
+                                    let candidates = choice
+                                        .candidates
+                                        .into_iter()
+                                        .filter(|(candidate, _)| {
+                                            *candidate == id
+                                                || !choice
+                                                    .options
+                                                    .iter()
+                                                    .any(|(other, _)| other == candidate)
+                                        })
+                                        .collect();
+                                    this.run(
+                                        Job::Compile {
+                                            intent: choice.intent,
+                                            selection: choice.selection,
+                                            candidates,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }))
+                    })),
+            );
+        }
+        let _ = window;
+        panel.child(
+            div()
+                .flex()
+                .gap_2()
+                .flex_wrap()
+                .children(self.state.pinned.iter().map(|spec| {
+                    let id = spec.id;
+                    Button::new(SharedString::from(format!("pinned-{}", id.0)))
+                        .label(spec.label.clone())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.cancel_job();
+                            this.controls.clear();
+                            this.inspecting = false;
+                            report(&mut this.status, this.state.show_pinned(id), "");
+                            this.schedule_drift(window, cx);
+                            cx.notify();
+                        }))
+                })),
+        )
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .when(self.sidebar, |root| root.child(self.sidebar(cx)))
+            .child(self.center(window, cx))
+            .when(!self.show_settings && self.state.view.is_some(), |root| {
+                root.child(self.derived(window, cx))
+            })
+    }
+}
+
+fn run_job(
+    config: notes_domain::AiRoutingConfig,
+    note: &notes_domain::Note,
+    job: Job,
+) -> std::result::Result<JobResult, AiError> {
+    let compiler = compiler(config);
+    match job {
+        Job::Suggest(selection) => {
+            let mut suggestions = compiler.suggest_views(note, selection)?;
+            for suggestion in &mut suggestions {
+                suggestion.view.drift_signature =
+                    notes_eval::compute_drift_signature(&note.markdown);
+            }
+            Ok(JobResult::Suggestions(suggestions))
+        }
+        Job::Compile {
+            intent,
+            selection,
+            candidates,
+        } => match compiler.compile_view_spec(note, &intent, selection.clone(), &candidates)? {
+            CompileOutcome::Compiled(mut view) => {
+                view.drift_signature = notes_eval::compute_drift_signature(&note.markdown);
+                Ok(JobResult::View(Box::new(view)))
+            }
+            CompileOutcome::NeedsDisambiguation {
+                mention,
+                candidates: options,
+            } => Ok(JobResult::Choice(Box::new(Choice {
+                intent,
+                selection,
+                candidates,
+                mention,
+                options,
+            }))),
+        },
+        Job::Revise {
+            view, instruction, ..
+        } => {
+            let mut next = match instruction {
+                Some(instruction) => compiler.refine_view_spec(&view, note, &instruction)?,
+                None => compiler.recompile_on_drift(&view, note)?,
+            };
+            next.drift_signature = notes_eval::compute_drift_signature(&note.markdown);
+            Ok(JobResult::View(Box::new(next)))
+        }
+    }
+}
+
+fn utf16_range(text: &str, range: Range<usize>) -> Option<Range<usize>> {
+    if range.is_empty() {
+        return None;
+    }
+    let offset = |target| {
+        let mut count = 0;
+        for (byte, ch) in text.char_indices() {
+            if count == target {
+                return Some(byte);
+            }
+            count += ch.len_utf16();
+        }
+        (count == target).then_some(text.len())
+    };
+    Some(offset(range.start)?..offset(range.end)?)
+}
+
+fn mention_at(text: &str, cursor: usize) -> Option<Range<usize>> {
+    let prefix = text.get(..cursor)?;
+    let start = prefix.rfind(char::is_whitespace).map_or(0, |offset| {
+        offset + prefix[offset..].chars().next().unwrap().len_utf8()
+    });
+    prefix[start..].starts_with('@').then_some(start..cursor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_only_accepts_at_token_at_cursor() {
+        assert_eq!(mention_at("é @Fin next", 7), Some(3..7));
+        assert_eq!(mention_at("user@host", 9), None);
+    }
+
+    #[test]
+    fn offline_ambiguity_can_be_resolved_to_one_id() {
+        use notes_storage::{NoteStore, SqliteNoteStore};
+        let mut store = SqliteNoteStore::open(":memory:").unwrap();
+        let note = store.create_note("Plan", "Review Budget").unwrap();
+        let first = store.create_note("Budget", "First").unwrap().id;
+        let second = store.create_note("Budget", "Second").unwrap().id;
+        let job = |ids: &[NoteId]| Job::Compile {
+            intent: "Show Budget as a table".into(),
+            selection: None,
+            candidates: ids.iter().map(|&id| (id, "Budget".into())).collect(),
+        };
+        let JobResult::Choice(choice) =
+            run_job(Default::default(), &note, job(&[first, second])).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(choice.options.len(), 2);
+        let JobResult::View(view) = run_job(Default::default(), &note, job(&[second])).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(view.referenced_notes, vec![second]);
+    }
+
+    #[test]
+    fn selection_converts_native_utf16_offsets_to_utf8() {
+        assert_eq!(utf16_range("💡text", 2..6), Some(4..8));
+        assert_eq!(utf16_range("💡text", 1..2), None);
+    }
+}

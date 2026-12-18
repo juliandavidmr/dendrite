@@ -1,0 +1,235 @@
+use gpui::{Context, SharedString, Window, div, prelude::*};
+use gpui_component::{Selectable, button::Button, checkbox::Checkbox, input::Input};
+use notes_domain::{CloudProviderKind, DesktopCli, ProviderConfig, TaskCategory};
+
+use super::{Editor, InputEntity, field, report};
+
+const TASKS: [(Option<TaskCategory>, &str); 6] = [
+    (None, "Default"),
+    (Some(TaskCategory::Suggestion), "Suggestions"),
+    (Some(TaskCategory::ViewCompilation), "Compilation"),
+    (Some(TaskCategory::DriftRecompilation), "Drift"),
+    (Some(TaskCategory::ViewRefinement), "Refinement"),
+    (Some(TaskCategory::NoteDisambiguation), "Disambiguation"),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Fallback,
+    Cloud(CloudProviderKind),
+    Ollama,
+    Cli(DesktopCli),
+}
+
+const PROVIDERS: [(Kind, &str); 10] = [
+    (Kind::Fallback, "Fallback"),
+    (Kind::Cloud(CloudProviderKind::OpenAi), "OpenAI"),
+    (Kind::Cloud(CloudProviderKind::Anthropic), "Anthropic"),
+    (Kind::Cloud(CloudProviderKind::Gemini), "Gemini"),
+    (
+        Kind::Cloud(CloudProviderKind::OpenAiCompatible),
+        "Compatible",
+    ),
+    (Kind::Ollama, "Ollama"),
+    (Kind::Cli(DesktopCli::Claude), "Claude"),
+    (Kind::Cli(DesktopCli::Codex), "Codex"),
+    (Kind::Cli(DesktopCli::Grok), "Grok"),
+    (Kind::Cli(DesktopCli::OpenCode), "OpenCode"),
+];
+
+pub(super) struct Settings {
+    task: Option<TaskCategory>,
+    provider: Kind,
+    enabled: bool,
+    endpoint: InputEntity,
+    model: InputEntity,
+    key: InputEntity,
+}
+
+impl Settings {
+    pub fn new(window: &mut Window, cx: &mut Context<Editor>) -> Self {
+        Self {
+            task: None,
+            provider: Kind::Fallback,
+            enabled: false,
+            endpoint: field("Provider endpoint URL", window, cx),
+            model: field("Model name", window, cx),
+            key: field("API key environment variable", window, cx),
+        }
+    }
+}
+
+impl Editor {
+    pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings = !self.show_settings;
+        if self.show_settings {
+            self.load_route(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let config = &self.state.settings;
+        let route = match self.settings.task {
+            Some(task) => config.routes.get(&task),
+            None => config.default_provider.as_ref(),
+        };
+        let (kind, endpoint, model, key, enabled) = match route {
+            Some(ProviderConfig::CloudByok {
+                kind,
+                endpoint,
+                model,
+                api_key_env,
+                ..
+            }) => (
+                Kind::Cloud(*kind),
+                endpoint.as_str(),
+                model.as_str(),
+                api_key_env.as_str(),
+                false,
+            ),
+            Some(ProviderConfig::Ollama {
+                endpoint,
+                model,
+                enabled,
+            }) => (
+                Kind::Ollama,
+                endpoint.as_str(),
+                model.as_str(),
+                "",
+                *enabled,
+            ),
+            Some(ProviderConfig::DesktopCli { cli, model, .. }) => (
+                Kind::Cli(*cli),
+                "",
+                model.as_deref().unwrap_or_default(),
+                "",
+                false,
+            ),
+            None => (Kind::Fallback, "", "", "", false),
+        };
+        self.settings.provider = kind;
+        self.settings.enabled = enabled;
+        for (input, value) in [
+            (&self.settings.endpoint, endpoint),
+            (&self.settings.model, model),
+            (&self.settings.key, key),
+        ] {
+            input.update(cx, |input, cx| {
+                input.set_value(value.to_owned(), window, cx)
+            });
+        }
+    }
+
+    fn choose_provider(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.provider = kind;
+        self.settings.enabled = false;
+        let (endpoint, key) = match kind {
+            Kind::Cloud(CloudProviderKind::OpenAi) => (
+                "https://api.openai.com/v1/chat/completions",
+                "OPENAI_API_KEY",
+            ),
+            Kind::Cloud(CloudProviderKind::Anthropic) => {
+                ("https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY")
+            }
+            Kind::Cloud(CloudProviderKind::Gemini) => (
+                "https://generativelanguage.googleapis.com/v1beta",
+                "GEMINI_API_KEY",
+            ),
+            Kind::Ollama => ("http://localhost:11434", ""),
+            _ => ("", ""),
+        };
+        self.settings
+            .endpoint
+            .update(cx, |input, cx| input.set_value(endpoint, window, cx));
+        self.settings
+            .key
+            .update(cx, |input, cx| input.set_value(key, window, cx));
+        self.settings
+            .model
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn save_route(&mut self, cx: &mut Context<Self>) {
+        let form = &self.settings;
+        let endpoint = form.endpoint.read(cx).value().trim().to_string();
+        let model = form.model.read(cx).value().trim().to_string();
+        let key = form.key.read(cx).value().trim().to_string();
+        let route = match form.provider {
+            Kind::Fallback => None,
+            Kind::Cloud(kind)
+                if endpoint.starts_with("https://")
+                    && !model.is_empty()
+                    && !key.is_empty()
+                    && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') =>
+            {
+                Some(ProviderConfig::CloudByok {
+                    kind,
+                    endpoint,
+                    model,
+                    api_key_env: key,
+                    inline_api_key: None,
+                })
+            }
+            Kind::Ollama
+                if (endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+                    && !model.is_empty() =>
+            {
+                Some(ProviderConfig::Ollama {
+                    endpoint,
+                    model,
+                    enabled: form.enabled,
+                })
+            }
+            Kind::Cli(cli) => Some(ProviderConfig::DesktopCli {
+                cli,
+                model: (!model.is_empty()).then_some(model),
+                extra_args: vec![],
+            }),
+            _ => {
+                self.status = "Enter a valid endpoint, model, and API key environment variable where required.".into();
+                cx.notify();
+                return;
+            }
+        };
+        let mut config = self.state.settings.clone();
+        match (form.task, route) {
+            (None, route) => config.default_provider = route,
+            (Some(task), Some(route)) => {
+                config.routes.insert(task, route);
+            }
+            (Some(task), None) => {
+                config.routes.remove(&task);
+            }
+        }
+        report(
+            &mut self.status,
+            self.state.save_settings(config),
+            "Routing saved locally",
+        );
+        cx.notify();
+    }
+
+    pub(super) fn settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let form = &self.settings;
+        div().flex().flex_col().gap_3().child(div().text_lg().child("AI settings"))
+            .child(div().text_sm().child("Configured providers can receive note text when used. API keys are read from the app environment."))
+            .child(div().flex().flex_wrap().gap_2().children(TASKS.into_iter().map(|(task, label)| {
+                Button::new(SharedString::from(format!("task-{label}"))).label(label).selected(form.task == task)
+                    .on_click(cx.listener(move |this, _, window, cx| { this.settings.task = task; this.load_route(window, cx); cx.notify(); }))
+            })))
+            .child(div().flex().flex_wrap().gap_2().children(PROVIDERS.into_iter().map(|(kind, label)| {
+                Button::new(SharedString::from(format!("provider-{label}"))).label(label).selected(form.provider == kind)
+                    .on_click(cx.listener(move |this, _, window, cx| this.choose_provider(kind, window, cx)))
+            })))
+            .when(form.provider != Kind::Fallback, |panel| panel.child(Input::new(&form.model)))
+            .when(matches!(form.provider, Kind::Cloud(_) | Kind::Ollama), |panel| panel.child(Input::new(&form.endpoint)))
+            .when(matches!(form.provider, Kind::Cloud(_)), |panel| panel.child(Input::new(&form.key)))
+            .when(form.provider == Kind::Ollama, |panel| {
+                panel.child(Checkbox::new("ollama-opt-in").label("Enable Ollama").checked(form.enabled)
+                    .on_click(cx.listener(|this, enabled: &bool, _, cx| { this.settings.enabled = *enabled; cx.notify(); })))
+            })
+            .child(Button::new("save-route").label("Save routing").on_click(cx.listener(|this, _, _, cx| this.save_route(cx))))
+    }
+}
