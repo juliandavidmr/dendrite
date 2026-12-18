@@ -9,8 +9,8 @@ use std::{
 
 use notes_ai::{AiRouter, CurlTransport, MockProvider, ViewSpecCompiler};
 use notes_domain::{
-    AiRoutingConfig, CompiledInlineCalc, ControlValue, Note, NoteId, ProviderConfig, Suggestion,
-    ViewSpec, ViewSpecId,
+    AiRoutingConfig, CompiledInlineCalc, ControlValue, InlineCalcKind, Note, NoteId,
+    ProviderConfig, Suggestion, ViewSpec, ViewSpecId,
 };
 use notes_eval::{
     EvalContext, EvalValue, EvaluatedView, annotate, detect_drift, detect_suggestion_opportunities,
@@ -521,6 +521,7 @@ impl Desktop {
 pub struct AnnotationRow {
     pub line: usize,
     pub anchor_byte: usize,
+    pub kind: InlineCalcKind,
     pub expression: String,
     pub display: String,
     pub is_error: bool,
@@ -555,6 +556,7 @@ pub fn annotations(text: &str) -> Vec<AnnotationRow> {
             Some(AnnotationRow {
                 line: annotation.line,
                 anchor_byte,
+                kind: InlineCalcKind::Equality,
                 expression: annotation.expression,
                 display: annotation.display,
                 is_error: annotation.error.is_some(),
@@ -637,6 +639,7 @@ pub fn merged_annotations(
         rows.push(AnnotationRow {
             line: calc.line,
             anchor_byte,
+            kind: calc.kind,
             expression: calc.formula.clone(),
             display,
             is_error: false,

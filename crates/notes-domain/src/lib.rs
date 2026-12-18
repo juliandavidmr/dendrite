@@ -61,10 +61,20 @@ pub struct Suggestion {
     pub view: ViewSpec,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum InlineCalcKind {
+    #[default]
+    Equality,
+    Projection,
+    Notice,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompiledInlineCalc {
     /// Zero-based line index in the source note.
     pub line: usize,
+    #[serde(default)]
+    pub kind: InlineCalcKind,
     pub formula: String,
     pub display: String,
     pub value: Option<f64>,

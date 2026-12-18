@@ -17,8 +17,8 @@ use gpui_component::{
 };
 use notes_ai::{AiError, CompileOutcome};
 use notes_domain::{
-    AiRoutingConfig, CompiledInlineCalc, Note, NoteId, ProactiveAnalysis, ProviderConfig,
-    Suggestion, TaskCategory, ViewSpec,
+    AiRoutingConfig, CompiledInlineCalc, InlineCalcKind, Note, NoteId, ProactiveAnalysis,
+    ProviderConfig, Suggestion, TaskCategory, ViewSpec,
 };
 use notes_storage::NoteCandidate;
 
@@ -35,6 +35,7 @@ struct PositionedAnnotation {
     left: Pixels,
     top: Pixels,
     height: Pixels,
+    kind: InlineCalcKind,
     label: String,
     expression: String,
     display: String,
@@ -1072,16 +1073,18 @@ impl Editor {
                         }
                         let top = px(EDITOR_PAD_Y) + (bounds.origin.y - visible_top);
                         let left = px(EDITOR_PAD_X) + bounds.origin.x + px(ANNOTATION_GAP_X);
-                        let label = if row.is_loading || row.ends_with_equals {
-                            row.display.clone()
-                        } else {
-                            format!("= {}", row.display)
-                        };
+                        let label = format_annotation_label(
+                            row.kind,
+                            &row.display,
+                            row.ends_with_equals,
+                            row.is_loading,
+                        );
                         Some(PositionedAnnotation {
                             line: row.line,
                             left,
                             top,
                             height: bounds.size.height,
+                            kind: row.kind,
                             label,
                             expression: row.expression,
                             display: row.display,
@@ -1125,6 +1128,7 @@ impl Editor {
                     (
                         left,
                         top,
+                        pill.kind,
                         pill.expression.clone(),
                         pill.display.clone(),
                         pill.is_error,
@@ -1189,7 +1193,9 @@ impl Editor {
                                         let line = pill.line;
                                         let (bg, fg) = if is_loading {
                                             (theme::paper_2(), theme::muted())
-                                        } else if pill.is_error {
+                                        } else if pill.is_error
+                                            || pill.kind == InlineCalcKind::Notice
+                                        {
                                             (theme::tint_clay(), theme::clay_ink())
                                         } else {
                                             (theme::tint_moss(), theme::ink())
@@ -1204,6 +1210,9 @@ impl Editor {
                                             .child(
                                                 div()
                                                     .id(("ann-pill", idx))
+                                                    .h(px(17.))
+                                                    .flex()
+                                                    .items_center()
                                                     .bg(bg)
                                                     .when(is_loading, |s| {
                                                         s.border_1()
@@ -1220,9 +1229,9 @@ impl Editor {
                                                             })
                                                     })
                                                     .rounded(px(theme::RADIUS_SM))
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .text_xs()
+                                                    .px(px(6.))
+                                                    .text_size(px(11.))
+                                                    .line_height(px(11.))
                                                     .text_color(fg)
                                                     .whitespace_nowrap()
                                                     .on_mouse_down(
@@ -1249,7 +1258,8 @@ impl Editor {
                                 ))
                                 .when_some(
                                     inspected_popover,
-                                    |overlay, (left, top, expression, display, is_error, is_ai)| {
+                                    |overlay,
+                                     (left, top, kind, expression, display, is_error, is_ai)| {
                                         overlay.child(
                                             div()
                                                 .id("formula-inspector")
@@ -1279,11 +1289,9 @@ impl Editor {
                                                             div()
                                                                 .text_xs()
                                                                 .text_color(theme::muted())
-                                                                .child(if is_ai {
-                                                                    "AI inferred formula"
-                                                                } else {
-                                                                    "Inferred formula"
-                                                                }),
+                                                                .child(annotation_inspector_title(
+                                                                    kind, is_ai,
+                                                                )),
                                                         )
                                                         .child(
                                                             Button::new("close-formula-inspector")
@@ -1311,11 +1319,15 @@ impl Editor {
                                                     div()
                                                         .text_sm()
                                                         .font_semibold()
-                                                        .text_color(if is_error {
-                                                            theme::clay_ink()
-                                                        } else {
-                                                            theme::accent()
-                                                        })
+                                                        .text_color(
+                                                            if is_error
+                                                                || kind == InlineCalcKind::Notice
+                                                            {
+                                                                theme::clay_ink()
+                                                            } else {
+                                                                theme::accent()
+                                                            },
+                                                        )
                                                         .child(display),
                                                 ),
                                         )
@@ -1601,6 +1613,43 @@ impl Render for Editor {
     }
 }
 
+fn format_annotation_label(
+    kind: InlineCalcKind,
+    display: &str,
+    ends_with_equals: bool,
+    is_loading: bool,
+) -> String {
+    if is_loading {
+        return "Updating…".to_owned();
+    }
+    match kind {
+        InlineCalcKind::Equality => {
+            if ends_with_equals {
+                display.to_owned()
+            } else {
+                format!("= {display}")
+            }
+        }
+        InlineCalcKind::Projection => {
+            let clean = display
+                .trim_start()
+                .trim_start_matches(['=', '→'])
+                .trim_start();
+            format!("→ {clean}")
+        }
+        InlineCalcKind::Notice => display.to_owned(),
+    }
+}
+
+fn annotation_inspector_title(kind: InlineCalcKind, is_ai: bool) -> &'static str {
+    match (is_ai, kind) {
+        (true, InlineCalcKind::Projection) => "AI projection",
+        (true, InlineCalcKind::Notice) => "AI notice",
+        (true, InlineCalcKind::Equality) => "AI inferred formula",
+        (false, _) => "Inferred formula",
+    }
+}
+
 fn has_real_suggestion_provider(config: &AiRoutingConfig) -> bool {
     match config.route(TaskCategory::Suggestion) {
         Some(ProviderConfig::Ollama { enabled, .. }) => *enabled,
@@ -1882,6 +1931,7 @@ mod tests {
         let ai_calcs = vec![
             CompiledInlineCalc {
                 line: 0,
+                kind: InlineCalcKind::Equality,
                 formula: "AI guess for line 0".into(),
                 display: "5".into(),
                 value: Some(5.0),
@@ -1890,6 +1940,7 @@ mod tests {
             },
             CompiledInlineCalc {
                 line: 1,
+                kind: InlineCalcKind::Equality,
                 formula: "30 USD × 4000 COP/USD".into(),
                 display: "$120.000 COP".into(),
                 value: Some(120000.0),
@@ -1898,6 +1949,7 @@ mod tests {
             },
             CompiledInlineCalc {
                 line: 2,
+                kind: InlineCalcKind::Equality,
                 formula: "180 / 3".into(),
                 display: "60".into(),
                 value: Some(60.0),
@@ -1935,6 +1987,7 @@ mod tests {
 
         let ai_calcs = vec![CompiledInlineCalc {
             line: 2,
+            kind: InlineCalcKind::Equality,
             formula: "Sum of all items".into(),
             display: "$70 USD".into(),
             value: Some(70.0),
@@ -1967,6 +2020,7 @@ mod tests {
     fn stale_ai_inline_calc_without_extraction_rules_shows_loading_or_hides() {
         let ai_calcs = vec![CompiledInlineCalc {
             line: 0,
+            kind: InlineCalcKind::Equality,
             formula: "4 × 3000".into(),
             display: "12.000".into(),
             value: Some(12000.0),
@@ -1996,5 +2050,59 @@ mod tests {
         // Edited line when AI is not pending hides the stale result.
         let rows_hidden = merged_annotations(edited, &ai_calcs, &snapshots, false);
         assert!(rows_hidden.is_empty());
+    }
+
+    #[test]
+    fn inline_pill_label_formats_equality_projection_and_notice_kinds() {
+        assert_eq!(
+            format_annotation_label(InlineCalcKind::Equality, "12.000", false, false),
+            "= 12.000"
+        );
+        assert_eq!(
+            format_annotation_label(InlineCalcKind::Equality, "12.000", true, false),
+            "12.000"
+        );
+        assert_eq!(
+            format_annotation_label(InlineCalcKind::Projection, "500 g", false, false),
+            "→ 500 g"
+        );
+        assert_eq!(
+            format_annotation_label(InlineCalcKind::Projection, "→ 500 g", false, false),
+            "→ 500 g"
+        );
+        assert_eq!(
+            format_annotation_label(InlineCalcKind::Projection, "= 500 g", true, false),
+            "→ 500 g"
+        );
+        assert_eq!(
+            format_annotation_label(
+                InlineCalcKind::Notice,
+                "×2.5 para 10 personas",
+                false,
+                false
+            ),
+            "×2.5 para 10 personas"
+        );
+        assert_eq!(
+            format_annotation_label(InlineCalcKind::Projection, "500 g", false, true),
+            "Updating…"
+        );
+
+        assert_eq!(
+            annotation_inspector_title(InlineCalcKind::Projection, true),
+            "AI projection"
+        );
+        assert_eq!(
+            annotation_inspector_title(InlineCalcKind::Notice, true),
+            "AI notice"
+        );
+        assert_eq!(
+            annotation_inspector_title(InlineCalcKind::Equality, true),
+            "AI inferred formula"
+        );
+        assert_eq!(
+            annotation_inspector_title(InlineCalcKind::Equality, false),
+            "Inferred formula"
+        );
     }
 }

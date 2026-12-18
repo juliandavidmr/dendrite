@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use notes_ai::*;
-use notes_domain::{Note, NoteId, SyncMeta, ViewPrimitive, ViewSpec};
+use notes_domain::{InlineCalcKind, Note, NoteId, SyncMeta, ViewPrimitive, ViewSpec};
 use serde_json::{Value, json};
 
 fn note() -> Note {
@@ -227,6 +227,7 @@ fn prompts_include_exact_serde_contract_and_example() {
         "CompareOp",
         "Suggestion",
         "CompiledInlineCalc",
+        "InlineCalcKind",
         "ProactiveAnalysis",
         "Slider",
         "source_note",
@@ -363,4 +364,72 @@ fn analyze_note_falls_back_from_bare_suggestion_array() {
     assert_eq!(analysis.suggestions.len(), 1);
     assert_eq!(analysis.suggestions[0].id, "expense-total");
     assert_eq!(analysis.suggestions[0].label, "Expense total");
+}
+
+#[test]
+fn analyze_note_decodes_equality_projection_and_notice_kinds() {
+    let recipe_note = Note {
+        id: NoteId::from_u128(10),
+        title: "Pancakes".into(),
+        markdown: "Pancakes para 4 personas:\n- 200 g harina\n- 2 huevos\nQuiero hacer para 10 personas.\nTotal costo: 5000 + 3000".into(),
+        sync: SyncMeta {
+            revision: 1,
+            created_at_ms: 0,
+            modified_at_ms: 0,
+            deleted: false,
+        },
+    };
+    let payload = json!({
+        "inline_calcs": [
+            {
+                "line": 0,
+                "kind": "Notice",
+                "formula": "10 / 4 = 2.5",
+                "display": "×2.5 para 10 personas",
+                "value": 2.5
+            },
+            {
+                "line": 1,
+                "kind": "Projection",
+                "formula": "200 g × 2.5",
+                "display": "500 g",
+                "value": 500.0
+            },
+            {
+                "line": 2,
+                "kind": "Projection",
+                "formula": "2 huevos × 2.5",
+                "display": "5 huevos",
+                "value": 5.0
+            },
+            {
+                "line": 4,
+                "formula": "5000 + 3000",
+                "display": "$8.000",
+                "value": 8000.0
+            }
+        ],
+        "suggestions": []
+    });
+
+    let compiler = ViewSpecCompiler::new(MockProvider(payload.to_string()));
+    let analysis = compiler.analyze_note(&recipe_note, None).unwrap();
+    assert_eq!(analysis.inline_calcs.len(), 4);
+
+    assert_eq!(analysis.inline_calcs[0].line, 0);
+    assert_eq!(analysis.inline_calcs[0].kind, InlineCalcKind::Notice);
+    assert_eq!(analysis.inline_calcs[0].display, "×2.5 para 10 personas");
+
+    assert_eq!(analysis.inline_calcs[1].line, 1);
+    assert_eq!(analysis.inline_calcs[1].kind, InlineCalcKind::Projection);
+    assert_eq!(analysis.inline_calcs[1].display, "500 g");
+
+    assert_eq!(analysis.inline_calcs[2].line, 2);
+    assert_eq!(analysis.inline_calcs[2].kind, InlineCalcKind::Projection);
+    assert_eq!(analysis.inline_calcs[2].display, "5 huevos");
+
+    // Omitted `kind` defaults to `InlineCalcKind::Equality`.
+    assert_eq!(analysis.inline_calcs[3].line, 4);
+    assert_eq!(analysis.inline_calcs[3].kind, InlineCalcKind::Equality);
+    assert_eq!(analysis.inline_calcs[3].display, "$8.000");
 }

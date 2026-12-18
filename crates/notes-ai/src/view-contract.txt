@@ -27,13 +27,18 @@ Suggestion shape (for suggestion tasks, return a JSON array of these objects, or
 CompiledInlineCalc shape (an inline calculation anchored to a 0-based line from numbered_lines):
 {
   "line": 2,
+  "kind": "Equality",
   "formula": "human-readable inferred formula (e.g. 3 × $45.000 × (1 - 15%) + $8.000)",
   "display": "formatted result string (e.g. \"$122.750\", \"$12.000 COP\", \"42.5 km\")",
   "value": 122750.0,
   "extraction_rules": [],
   "expr": null
 }
-Emit a CompiledInlineCalc for any freeform natural-language line that implies a calculation, unit/currency conversion, split, projection, or answer (especially lines ending with ":", "?", "[ ]", or prose math). Use the exact 0-based line index from numbered_lines, a clear formula, a formatted display, numeric value when applicable, and optional deterministic extraction_rules + expr when expressible so the calculation updates locally on edits.
+InlineCalcKind: "Equality" | "Projection" | "Notice" (optional, defaults to "Equality"):
+- "Equality": direct calculation or total for that line (e.g. "= 12.000").
+- "Projection": scaled, converted, or adjusted quantity derived from a base line (e.g. scaling a 4-person recipe to 10 people → concise "display": "500 g", "5 huevos", "750 ml" without repeating redundant ingredient words; rendered with a "→ " prefix).
+- "Notice": short contextual cue explaining a scaling ratio or shortfall on the header/context line (e.g. "display": "×2.5 para 10 personas" on "Pancakes para 4 personas:", with "formula": "10 / 4 = 2.5"; rendered without "=" or "→").
+Emit a CompiledInlineCalc for any freeform natural-language line that implies a calculation, unit/currency conversion, split, projection, or answer (especially lines ending with ":", "?", "[ ]", or prose math). Use the exact 0-based line index from numbered_lines, the appropriate kind, a clear formula, a formatted display, numeric value when applicable, and optional deterministic extraction_rules + expr when expressible so the calculation updates locally on edits.
 
 ProactiveAnalysis shape (for proactive note analysis, return this single JSON object):
 {
