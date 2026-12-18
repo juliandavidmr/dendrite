@@ -39,6 +39,12 @@ fn allowed(
             &["rusqlite", "serde_json"],
         ),
         "notes-ai" => ("crates/notes-ai", &["notes-domain"], &["serde", "serde_json"]),
+        "notes-runner" => ("crates/notes-runner", &["notes-domain"], &["serde_json"]),
+        "notes-sync" => (
+            "crates/notes-sync",
+            &["notes-domain"],
+            &["serde", "serde_json", "uuid"],
+        ),
         "notes-desktop" => (
             "apps/desktop",
             &[
@@ -47,6 +53,8 @@ fn allowed(
                 "notes-graph",
                 "notes-storage",
                 "notes-ai",
+                "notes-runner",
+                "notes-sync",
             ],
             &["gpui", "gpui-component", "serde_json", "uuid"],
         ),
@@ -100,8 +108,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    if metadata.packages.len() != 8 {
-        return Err("Expected eight workspace packages".into());
+    if metadata.packages.len() != 10 {
+        return Err("Expected ten workspace packages".into());
     }
     println!(
         "Layer boundaries valid ({} packages)",

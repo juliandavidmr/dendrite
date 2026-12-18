@@ -19,5 +19,5 @@ jobs:
       - run: cargo check --locked --workspace
       - run: cargo test --locked --workspace
       - run: cargo xtask layers
-      - run: cargo check --locked --target wasm32-unknown-unknown -p notes-domain -p notes-eval -p notes-graph -p notes-ai -p notes-web
+      - run: cargo check --locked --target wasm32-unknown-unknown -p notes-domain -p notes-eval -p notes-graph -p notes-ai -p notes-runner -p notes-sync -p notes-web
       - run: cargo run --locked --release -p notes-graph --example dirty_invalidation

@@ -3703,12 +3703,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "notes-runner"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "notes-storage"
 version = "0.1.0"
 dependencies = [
  "notes-domain",
  "rusqlite",
  "serde_json",
+]
+
+[[package]]
+name = "notes-sync"
+version = "0.1.0"
+dependencies = [
+ "notes-domain",
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]
