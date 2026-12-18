@@ -48,7 +48,7 @@ fn allowed(
                 "notes-storage",
                 "notes-ai",
             ],
-            &["gpui", "gpui-component", "uuid"],
+            &["gpui", "gpui-component", "serde_json", "uuid"],
         ),
         "notes-web" => (
             "apps/web",

@@ -3671,9 +3671,12 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui-component",
+ "notes-ai",
  "notes-domain",
  "notes-eval",
+ "notes-graph",
  "notes-storage",
+ "serde_json",
  "uuid",
 ]
 
