@@ -227,6 +227,8 @@ impl Editor {
         self.show_settings = !self.show_settings;
         if self.show_settings {
             self.load_route(window, cx);
+        } else {
+            self.schedule_proactive_suggest(window, cx);
         }
         cx.notify();
     }
@@ -408,7 +410,7 @@ impl Editor {
         cx.notify();
     }
 
-    fn save_route(&mut self, cx: &mut Context<Self>) {
+    fn save_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.selected_model(cx);
         let form = &self.settings;
         let endpoint = form.endpoint.read(cx).value().trim().to_string();
@@ -460,11 +462,16 @@ impl Editor {
                 config.routes.remove(&task);
             }
         }
-        report(
+        if report(
             &mut self.status,
             self.state.save_settings(config),
             "Routing saved locally",
-        );
+        )
+        .is_some()
+        {
+            self.last_suggested = None;
+            self.schedule_proactive_suggest(window, cx);
+        }
         cx.notify();
     }
 
@@ -702,7 +709,9 @@ impl Editor {
                                 .label("Save route")
                                 .primary()
                                 .small()
-                                .on_click(cx.listener(|this, _, _, cx| this.save_route(cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_route(window, cx)
+                                })),
                         ),
                     ),
             )

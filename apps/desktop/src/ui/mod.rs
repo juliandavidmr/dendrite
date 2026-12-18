@@ -16,7 +16,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
 };
 use notes_ai::{AiError, CompileOutcome};
-use notes_domain::{NoteId, Suggestion, ViewSpec};
+use notes_domain::{AiRoutingConfig, Note, NoteId, ProviderConfig, Suggestion, TaskCategory, ViewSpec};
 use notes_storage::NoteCandidate;
 
 use crate::app_state::{Desktop, Result, annotations, compiler};
@@ -91,6 +91,9 @@ pub struct Editor {
     code_output: HashMap<usize, (bool, SharedString)>,
     job: Option<Task<()>>,
     busy: bool,
+    suggest_job: Option<Task<()>>,
+    suggest_busy: bool,
+    last_suggested: Option<(NoteId, String)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -177,6 +180,9 @@ impl Editor {
             code_output: HashMap::new(),
             job: None,
             busy: false,
+            suggest_job: None,
+            suggest_busy: false,
+            last_suggested: None,
             _subscriptions: subscriptions,
         };
         editor.load_editor(window, cx);
@@ -185,9 +191,11 @@ impl Editor {
 
     fn load_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_job();
+        self.cancel_suggest_job();
         self.code_output.clear();
         self.selection = None;
         self.ai_suggestions.clear();
+        self.last_suggested = None;
         self.links = None;
         self.confirm_delete = false;
         self.annotations_dirty = true;
@@ -205,6 +213,7 @@ impl Editor {
             input.focus(window, cx);
         });
         self.schedule_drift(window, cx);
+        self.schedule_proactive_suggest(window, cx);
         cx.notify();
     }
 
@@ -212,6 +221,77 @@ impl Editor {
         self.job = None;
         self.busy = false;
         self.choice = None;
+    }
+
+    fn cancel_suggest_job(&mut self) {
+        self.suggest_job = None;
+        self.suggest_busy = false;
+    }
+
+    pub(super) fn schedule_proactive_suggest(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !proactive_suggest_eligible(
+            &self.state.settings,
+            self.state.note.as_ref(),
+            self.last_suggested.as_ref(),
+        ) {
+            let already_suggested = self.state.note.as_ref().is_some_and(|note| {
+                self.last_suggested
+                    .as_ref()
+                    .is_some_and(|(id, md)| *id == note.id && md == &note.markdown)
+            });
+            if !already_suggested {
+                self.cancel_suggest_job();
+            }
+            return;
+        }
+        let Some(note) = self.state.note.clone() else {
+            return;
+        };
+        self.cancel_suggest_job();
+        let note_id = note.id;
+        let note_markdown = note.markdown.clone();
+        let settings = self.state.settings.clone();
+        let executor = cx.background_executor().clone();
+        self.suggest_job = Some(cx.spawn_in(window, async move |this, cx| {
+            executor.timer(Duration::from_millis(1100)).await;
+            let still_current = this
+                .update_in(cx, |editor, _, cx| {
+                    let matches = editor
+                        .state
+                        .note
+                        .as_ref()
+                        .is_some_and(|n| n.id == note_id && n.markdown == note_markdown);
+                    if matches {
+                        editor.suggest_busy = true;
+                        cx.notify();
+                    }
+                    matches
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let result = executor
+                .spawn(async move { run_job(settings, &note, Job::Suggest(None)) })
+                .await;
+            let _ = this.update_in(cx, |editor, _, cx| {
+                editor.suggest_busy = false;
+                let matches = editor
+                    .state
+                    .note
+                    .as_ref()
+                    .is_some_and(|n| n.id == note_id && n.markdown == note_markdown);
+                if matches && let Ok(JobResult::Suggestions(suggestions)) = result {
+                    editor.ai_suggestions = suggestions;
+                    editor.last_suggested = Some((note_id, note_markdown));
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn capture_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -233,6 +313,7 @@ impl Editor {
             return;
         }
         self.cancel_job();
+        self.cancel_suggest_job();
         self.code_output.clear();
         self.ai_suggestions.clear();
         self.confirm_delete = false;
@@ -249,6 +330,7 @@ impl Editor {
                 )
             });
             self.schedule_drift(window, cx);
+            self.schedule_proactive_suggest(window, cx);
         }
         self.capture_selection(window, cx);
         cx.notify();
@@ -619,7 +701,11 @@ impl Editor {
         let note_present = self.state.note.is_some();
         let mut suggestions = self.state.suggestions(self.selection.clone());
         for suggestion in &self.ai_suggestions {
-            if !suggestions.iter().any(|item| item.id == suggestion.id) {
+            let label = suggestion.label.trim();
+            let duplicate = suggestions.iter().any(|item| {
+                item.id == suggestion.id || item.label.trim().eq_ignore_ascii_case(label)
+            });
+            if !duplicate {
                 suggestions.push(suggestion.clone());
             }
         }
@@ -867,7 +953,8 @@ impl Editor {
         }
 
         let has_pills = !suggestions.is_empty() || !self.state.pinned.is_empty();
-        let has_dock = has_pills || self.links.is_some() || self.choice.is_some();
+        let has_dock =
+            has_pills || self.suggest_busy || self.links.is_some() || self.choice.is_some();
         let active_view_id = self.state.view.as_ref().map(|view| view.id);
         let moss_pill = theme::pill_button(true, cx);
         let neutral_pill = theme::pill_button(false, cx);
@@ -1150,7 +1237,7 @@ impl Editor {
                 .flex_col()
                 .gap_2();
 
-            if has_pills {
+            if has_pills || self.suggest_busy {
                 dock = dock.child(
                     div()
                         .flex()
@@ -1174,7 +1261,7 @@ impl Editor {
                                 }))
                         }))
                         .children(suggestions.into_iter().map(|suggestion| {
-                            Button::new(SharedString::from(suggestion.id))
+                            let mut button = Button::new(SharedString::from(suggestion.id))
                                 .label(suggestion.label)
                                 .custom(moss_pill)
                                 .xsmall()
@@ -1188,8 +1275,22 @@ impl Editor {
                                         "",
                                     );
                                     cx.notify();
-                                }))
-                        })),
+                                }));
+                            if !suggestion.description.trim().is_empty() {
+                                button = button.tooltip(suggestion.description);
+                            }
+                            button
+                        }))
+                        .when(self.suggest_busy, |row| {
+                            row.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    .child("Thinking…"),
+                            )
+                        }),
                 );
             }
 
@@ -1375,6 +1476,32 @@ impl Render for Editor {
     }
 }
 
+fn has_real_suggestion_provider(config: &AiRoutingConfig) -> bool {
+    match config.route(TaskCategory::Suggestion) {
+        Some(ProviderConfig::Ollama { enabled, .. }) => *enabled,
+        Some(ProviderConfig::CloudByok { .. } | ProviderConfig::DesktopCli { .. }) => true,
+        None => false,
+    }
+}
+
+fn proactive_suggest_eligible(
+    config: &AiRoutingConfig,
+    note: Option<&Note>,
+    last_suggested: Option<&(NoteId, String)>,
+) -> bool {
+    if !has_real_suggestion_provider(config) {
+        return false;
+    }
+    let Some(note) = note else {
+        return false;
+    };
+    let trimmed = note.markdown.trim();
+    if trimmed.chars().count() < 12 {
+        return false;
+    }
+    !last_suggested.is_some_and(|(id, md)| *id == note.id && md == &note.markdown)
+}
+
 fn run_job(
     config: notes_domain::AiRoutingConfig,
     note: &notes_domain::Note,
@@ -1528,5 +1655,98 @@ mod tests {
         assert_eq!(rows[0].display, "$122.750");
         assert_eq!(rows[0].expression, "3 × $45.000 × (1 - 15%) + $8.000");
         assert!(rows[0].ends_with_equals);
+    }
+
+    #[test]
+    fn proactive_suggest_eligibility_checks_provider_length_and_dedup() {
+        use notes_domain::{CloudProviderKind, DesktopCli, SyncMeta};
+        let make_note = |id: u128, markdown: &str| Note {
+            id: NoteId::from_u128(id),
+            title: "Test".into(),
+            markdown: markdown.into(),
+            sync: SyncMeta {
+                revision: 1,
+                created_at_ms: 0,
+                modified_at_ms: 0,
+                deleted: false,
+            },
+        };
+        let rich = make_note(1, "Monthly rent $1200, utilities $150");
+        let short = make_note(1, "Hi there");
+        let empty = make_note(1, "   \n\t  ");
+
+        // Unconfigured fallback -> skipped.
+        let fallback = AiRoutingConfig::default();
+        assert!(!proactive_suggest_eligible(&fallback, Some(&rich), None));
+
+        // Disabled Ollama -> skipped.
+        let ollama_off = AiRoutingConfig {
+            default_provider: Some(ProviderConfig::Ollama {
+                endpoint: "http://localhost:11434".into(),
+                model: "qwen3:8b".into(),
+                enabled: false,
+            }),
+            ..Default::default()
+        };
+        assert!(!proactive_suggest_eligible(&ollama_off, Some(&rich), None));
+
+        // Enabled Ollama -> eligible.
+        let ollama_on = AiRoutingConfig {
+            default_provider: Some(ProviderConfig::Ollama {
+                endpoint: "http://localhost:11434".into(),
+                model: "qwen3:8b".into(),
+                enabled: true,
+            }),
+            ..Default::default()
+        };
+        assert!(proactive_suggest_eligible(&ollama_on, Some(&rich), None));
+
+        // Configured CLI provider -> eligible for rich note, skipped for empty/short/None/duplicate.
+        let cli_cfg = AiRoutingConfig {
+            default_provider: Some(ProviderConfig::DesktopCli {
+                cli: DesktopCli::Codex,
+                model: None,
+                extra_args: vec![],
+            }),
+            ..Default::default()
+        };
+        assert!(proactive_suggest_eligible(&cli_cfg, Some(&rich), None));
+        assert!(!proactive_suggest_eligible(&cli_cfg, None, None));
+        assert!(!proactive_suggest_eligible(&cli_cfg, Some(&empty), None));
+        assert!(!proactive_suggest_eligible(&cli_cfg, Some(&short), None));
+
+        // Duplicate (note_id, markdown) -> skipped; edited markdown or different note -> eligible.
+        let last = (rich.id, rich.markdown.clone());
+        assert!(!proactive_suggest_eligible(
+            &cli_cfg,
+            Some(&rich),
+            Some(&last)
+        ));
+        let edited = make_note(1, "Monthly rent $1250, utilities $150");
+        assert!(proactive_suggest_eligible(
+            &cli_cfg,
+            Some(&edited),
+            Some(&last)
+        ));
+        let other = make_note(2, &rich.markdown);
+        assert!(proactive_suggest_eligible(
+            &cli_cfg,
+            Some(&other),
+            Some(&last)
+        ));
+
+        // Task-specific CloudByok override for Suggestion -> eligible even without default_provider.
+        let mut routed = AiRoutingConfig::default();
+        routed.routes.insert(
+            TaskCategory::Suggestion,
+            ProviderConfig::CloudByok {
+                kind: CloudProviderKind::OpenAi,
+                endpoint: "https://api.openai.com/v1".into(),
+                model: "o4-mini".into(),
+                api_key_env: "OPENAI_API_KEY".into(),
+                inline_api_key: None,
+            },
+        );
+        assert!(proactive_suggest_eligible(&routed, Some(&rich), None));
     }
 }

@@ -1,18 +1,61 @@
-Use the following JSON ViewSpec shape (UUIDs are strings, Rust enums are externally tagged):
-{"id":"new UUID","source_note":"exact input note.id","label":"human-readable name","pinned":false,"referenced_notes":[],"extraction_rules":[],"drift_signature":"short description of extraction assumptions","primitive":{"Metric":{"label":"Total","value":{"Sum":{"Var":"numbers"}},"unit":null}},"controls_state":{}}
-For suggestion output embed this shape in each suggestion, rather than returning the shape directly.
-Use the selected text as context when present. Keep the view local and deterministic. Only use other note IDs supplied in candidate_notes or already referenced by current. List every ID you reference in referenced_notes. Do not generate HTML, CSS, JS, commands, or other executable code.
-Extraction rule variants and payload fields:
-- KeyValueNumbers(pattern, output_var), LineItems(pattern, fields [strings], output_var), TableRows(columns [strings], output_var), NoteReference(note_id, alias)
-Primitive variants and payload fields:
-- Stack(direction: Horizontal or Vertical, children [primitive]); Metric(label, value expr, unit optional string)
-- GroupedList(group_by, sort_by optional string, descending bool, items expr); Table(columns [{field,label}], rows expr, sort_by optional string, descending bool)
-- Checklist(items expr); SimpleChart(kind: Bar, Line, or Pie; title, x_field, y_field, data expr); FilterBar(target_var, placeholder)
-- Slider(id,label,min,max,step,default_value numeric); Checkbox(id,label,default_value bool); TextInput(id,label,placeholder,default_value string)
-- Select and RadioGroup(id,label,options [strings],default_value string); Button(id,label,action)
-- Button action is "Recompile", "ApplyToNote", "ResetControls", or {"SetControl":{"control_id":"id","value":{"Bool":true}}}. Control values use Text, Number or Bool variants.
-Expression variants:
-- Text, Number, Bool, Var, Control, NoteText wrap a literal, name, or UUID (e.g. {"Var":"items"}).
-- NoteVar wraps {note_id,var}. Add/Sub/Mul/Div wrap [expr,expr]. Neg/Sum/Avg/Min/Max/Count wrap one expr.
-- Filter wraps {input:expr,field,op,value:expr}; SortBy wraps {input:expr,field,descending}; GroupBy wraps {input:expr,field}.
-- If wraps {cond:expr,then_branch:expr,else_branch:expr}; Compare wraps {left:expr,op,right:expr}. Compare op is Eq, Ne, Lt, Le, Gt, Ge or Contains.
+All Rust enums use default serde external tagging. UUIDs must be valid RFC 4122 strings. Never add unknown fields. Do not generate HTML, CSS, JS, shell commands, or executable code.
+Always set "source_note" to the exact input note.id UUID. Only reference other note IDs supplied in candidate_notes or already in current.referenced_notes, and list every referenced note ID in "referenced_notes".
+Infer implicit calculations, totals, breakdowns, interactive simulators (with Slider, TextInput, Checkbox, Select, or RadioGroup controls), tables, grouped lists, checklists, or charts from the note's natural-language content. Use selection_text as focus when present.
+
+ViewSpec shape:
+{
+  "id": "11111111-2222-4333-8444-555555555555",
+  "source_note": "<exact input note.id UUID>",
+  "label": "Human-readable view title",
+  "pinned": false,
+  "referenced_notes": [],
+  "extraction_rules": [],
+  "drift_signature": "short summary of extraction assumptions",
+  "primitive": { ...ViewPrimitive... },
+  "controls_state": {}
+}
+
+Suggestion shape (for suggestion tasks, return a JSON array of these objects, or [] if nothing useful applies):
+{
+  "id": "unique-slug",
+  "label": "Short pill label",
+  "description": "One-sentence explanation of what this view computes or lets you explore",
+  "source_selection": null,
+  "view": { ...ViewSpec... }
+}
+
+ExtractionRule variants (pattern is a literal line prefix, "" for default Markdown recognition, or a "{field}: {value}" template — NOT regex):
+- {"KeyValueNumbers":{"pattern":"","output_var":"expenses"}}
+- {"LineItems":{"pattern":"","fields":["item","amount"],"output_var":"items"}}
+- {"TableRows":{"columns":["Item","Cost"],"output_var":"rows"}}
+- {"NoteReference":{"note_id":"<UUID>","alias":"budget"}}
+
+ViewPrimitive variants:
+- {"Stack":{"direction":"Vertical"|"Horizontal","children":[<ViewPrimitive>,...]}} (children must be non-empty)
+- {"Metric":{"label":"Total","value":<Expr>,"unit":"$"|null}}
+- {"GroupedList":{"group_by":"category","sort_by":null|"field","descending":false,"items":<Expr>}}
+- {"Table":{"columns":[{"field":"name","label":"Name"}],"rows":<Expr>,"sort_by":null|"field","descending":false}} (columns must be non-empty)
+- {"Checklist":{"items":<Expr>}}
+- {"SimpleChart":{"kind":<ChartKind>,"title":"Breakdown","x_field":"name","y_field":"amount","data":<Expr>}}
+- {"FilterBar":{"target_var":"items","placeholder":"Filter..."}}
+- {"Slider":{"id":"discount","label":"Discount %","min":0.0,"max":50.0,"step":1.0,"default_value":15.0}} (max > min, step > 0, min <= default_value <= max)
+- {"Checkbox":{"id":"shipping","label":"Include shipping","default_value":true}}
+- {"TextInput":{"id":"note","label":"Label","placeholder":"Enter...","default_value":""}}
+- {"Select":{"id":"mode","label":"Mode","options":["A","B"],"default_value":"A"}} (default_value must be in options)
+- {"RadioGroup":{"id":"tier","label":"Tier","options":["Low","High"],"default_value":"Low"}} (default_value must be in options)
+- {"Button":{"id":"apply","label":"Apply to note","action":<ButtonAction>}}
+
+ChartKind: "Bar" | "Line" | "Pie"
+ButtonAction: "Recompile" | "ApplyToNote" | "ResetControls" | {"SetControl":{"control_id":"id","value":<ControlValue>}}
+ControlValue: {"Text":"..."} | {"Number":15.0} | {"Bool":true}
+CompareOp: "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge" | "Contains"
+
+Expr variants:
+- Literals/refs: {"Text":"..."}, {"Number":42.0}, {"Bool":true}, {"Var":"items"}, {"Control":"discount"}, {"NoteText":"<UUID>"}, {"NoteVar":{"note_id":"<UUID>","var":"expenses"}}
+- Binary math: {"Add":[<Expr>,<Expr>]}, {"Sub":[<Expr>,<Expr>]}, {"Mul":[<Expr>,<Expr>]}, {"Div":[<Expr>,<Expr>]}
+- Unary/aggregates: {"Neg":<Expr>}, {"Sum":<Expr>}, {"Avg":<Expr>}, {"Min":<Expr>}, {"Max":<Expr>}, {"Count":<Expr>}
+- Collections: {"Filter":{"input":<Expr>,"field":"category","op":<CompareOp>,"value":<Expr>}}, {"SortBy":{"input":<Expr>,"field":"amount","descending":true}}, {"GroupBy":{"input":<Expr>,"field":"category"}}
+- Logic: {"If":{"cond":<Expr>,"then_branch":<Expr>,"else_branch":<Expr>}}, {"Compare":{"left":<Expr>,"op":<CompareOp>,"right":<Expr>}}
+
+Example Suggestion JSON (interactive simulator):
+[{"id":"discount-sim","label":"Discount simulator","description":"Adjust discount and shipping interactively","source_selection":null,"view":{"id":"11111111-2222-4333-8444-555555555555","source_note":"<exact input note.id UUID>","label":"Discount Simulator","pinned":false,"referenced_notes":[],"extraction_rules":[],"drift_signature":"3 items at 45000 with 15% discount and 8000 shipping","primitive":{"Stack":{"direction":"Vertical","children":[{"Slider":{"id":"discount","label":"Discount (%)","min":0.0,"max":50.0,"step":1.0,"default_value":15.0}},{"Checkbox":{"id":"with_shipping","label":"Include shipping","default_value":true}},{"Metric":{"label":"Total","value":{"Add":[{"Mul":[{"Number":135000.0},{"Sub":[{"Number":1.0},{"Div":[{"Control":"discount"},{"Number":100.0}]}]}]},{"If":{"cond":{"Control":"with_shipping"},"then_branch":{"Number":8000.0},"else_branch":{"Number":0.0}}}]},"unit":"$"}}]}},"controls_state":{}}}]

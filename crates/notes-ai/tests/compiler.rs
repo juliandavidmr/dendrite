@@ -149,3 +149,86 @@ fn offline_fallback_compiles_a_metric_and_suggests_only_with_valid_selection() {
         Err(AiError::InvalidSelection)
     );
 }
+
+#[test]
+fn parses_prose_wrapped_fenced_and_raw_cli_responses_while_rejecting_invalid_specs() {
+    let valid_spec = spec();
+    let prose_fenced = format!(
+        "Sure! Here is the reactive view for your note:\n\n\x60\x60\x60json\n{valid_spec}\n\x60\x60\x60\n\nHope that helps!"
+    );
+    assert!(matches!(
+        ViewSpecCompiler::new(MockProvider(prose_fenced))
+            .compile_view_spec(&note(), "total expenses", None, &[]),
+        Ok(CompileOutcome::Compiled(_))
+    ));
+
+    let prose_raw = format!(
+        "[codex] Analyzing note...\nHere is your compiled ViewSpec:\n{valid_spec}\nDone."
+    );
+    assert!(matches!(
+        ViewSpecCompiler::new(MockProvider(prose_raw))
+            .compile_view_spec(&note(), "total expenses", None, &[]),
+        Ok(CompileOutcome::Compiled(_))
+    ));
+
+    let suggestion_array = json!([{
+        "id": "expense-total",
+        "label": "Expense total",
+        "description": "Sum all expense entries",
+        "source_selection": null,
+        "view": valid_spec
+    }]);
+    let prose_suggestions = format!(
+        "I analyzed your note and found a useful view:\n\x60\x60\x60json\n{suggestion_array}\n\x60\x60\x60\nLet me know if you want changes."
+    );
+    let suggestions = ViewSpecCompiler::new(MockProvider(prose_suggestions))
+        .suggest_views(&note(), None)
+        .unwrap();
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0].label, "Expense total");
+
+    // Still strictly rejects unknown fields even inside prose-wrapped JSON.
+    let mut invalid = spec();
+    *invalid.pointer_mut("/primitive").unwrap() =
+        json!({"Metric": {"label": "Total", "value": {"Number": 70}, "script": "alert(1)"}});
+    let prose_invalid = format!("Here you go:\n{invalid}\nEnjoy!");
+    assert_eq!(
+        ViewSpecCompiler::new(MockProvider(prose_invalid))
+            .compile_view_spec(&note(), "total expenses", None, &[]),
+        Err(AiError::InvalidViewSpec)
+    );
+
+    // Does not rescue a valid ViewSpec nested inside an invalid outer JSON object.
+    let nested_invalid = json!({"wrapper": spec()}).to_string();
+    assert_eq!(
+        ViewSpecCompiler::new(MockProvider(nested_invalid))
+            .compile_view_spec(&note(), "total expenses", None, &[]),
+        Err(AiError::InvalidViewSpec)
+    );
+}
+
+#[test]
+fn prompts_include_exact_serde_contract_and_example() {
+    let requests = RefCell::new(Vec::new());
+    let provider = TrackingProvider(requests);
+    let compiler = ViewSpecCompiler::new(&provider);
+    let _ = compiler.compile_view_spec(&note(), "simulate discount", None, &[]);
+    let recorded = provider.0.borrow();
+    let req = recorded.last().unwrap();
+    let hint = req.json_schema_hint.as_deref().unwrap();
+    for term in [
+        "ViewSpec",
+        "ExtractionRule",
+        "ViewPrimitive",
+        "Expr",
+        "ControlValue",
+        "ButtonAction",
+        "ChartKind",
+        "CompareOp",
+        "Suggestion",
+        "Slider",
+        "source_note",
+    ] {
+        assert!(hint.contains(term), "schema hint missing {term}");
+    }
+}
