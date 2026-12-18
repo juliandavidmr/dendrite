@@ -1,0 +1,18 @@
+Use the following JSON ViewSpec shape (UUIDs are strings, Rust enums are externally tagged):
+{"id":"new UUID","source_note":"exact input note.id","label":"human-readable name","pinned":false,"referenced_notes":[],"extraction_rules":[],"drift_signature":"short description of extraction assumptions","primitive":{"Metric":{"label":"Total","value":{"Sum":{"Var":"numbers"}},"unit":null}},"controls_state":{}}
+For suggestion output embed this shape in each suggestion, rather than returning the shape directly.
+Use the selected text as context when present. Keep the view local and deterministic. Only use other note IDs supplied in candidate_notes or already referenced by current. List every ID you reference in referenced_notes. Do not generate HTML, CSS, JS, commands, or other executable code.
+Extraction rule variants and payload fields:
+- KeyValueNumbers(pattern, output_var), LineItems(pattern, fields [strings], output_var), TableRows(columns [strings], output_var), NoteReference(note_id, alias)
+Primitive variants and payload fields:
+- Stack(direction: Horizontal or Vertical, children [primitive]); Metric(label, value expr, unit optional string)
+- GroupedList(group_by, sort_by optional string, descending bool, items expr); Table(columns [{field,label}], rows expr, sort_by optional string, descending bool)
+- Checklist(items expr); SimpleChart(kind: Bar, Line, or Pie; title, x_field, y_field, data expr); FilterBar(target_var, placeholder)
+- Slider(id,label,min,max,step,default_value numeric); Checkbox(id,label,default_value bool); TextInput(id,label,placeholder,default_value string)
+- Select and RadioGroup(id,label,options [strings],default_value string); Button(id,label,action)
+- Button action is "Recompile", "ApplyToNote", "ResetControls", or {"SetControl":{"control_id":"id","value":{"Bool":true}}}. Control values use Text, Number or Bool variants.
+Expression variants:
+- Text, Number, Bool, Var, Control, NoteText wrap a literal, name, or UUID (e.g. {"Var":"items"}).
+- NoteVar wraps {note_id,var}. Add/Sub/Mul/Div wrap [expr,expr]. Neg/Sum/Avg/Min/Max/Count wrap one expr.
+- Filter wraps {input:expr,field,op,value:expr}; SortBy wraps {input:expr,field,descending}; GroupBy wraps {input:expr,field}.
+- If wraps {cond:expr,then_branch:expr,else_branch:expr}; Compare wraps {left:expr,op,right:expr}. Compare op is Eq, Ne, Lt, Le, Gt, Ge or Contains.

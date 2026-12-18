@@ -1,34 +1,161 @@
-use std::collections::HashMap;
+use std::fmt;
 
-pub use notes_domain::{DesktopCli, ProviderConfig, TaskCategory};
+pub use notes_domain::{
+    AiRoutingConfig, CloudProviderKind, DesktopCli, ProviderConfig, TaskCategory,
+};
 
-pub trait AiProvider {
-    fn complete(&self, model: &str, prompt: &str) -> Result<String, String>;
+#[cfg(not(target_arch = "wasm32"))]
+mod cli;
+mod compiler;
+mod http;
+mod mock;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use cli::{CommandRunner, DesktopCliProvider, ProcessRunner};
+pub use compiler::{CompileOutcome, ViewSpecCompiler};
+pub use http::{CloudByokProvider, CurlTransport, HttpTransport, OllamaProvider};
+pub use mock::MockAiProvider;
+
+#[derive(Clone)]
+pub struct AiRequest {
+    pub task: TaskCategory,
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub json_schema_hint: Option<String>,
 }
 
-pub struct MockProvider(pub String);
-
-impl AiProvider for MockProvider {
-    fn complete(&self, _: &str, _: &str) -> Result<String, String> {
-        Ok(self.0.clone())
+impl AiRequest {
+    fn system_with_hint(&self) -> String {
+        match &self.json_schema_hint {
+            Some(hint) => format!("{}\n\nJSON output contract:\n{hint}", self.system_prompt),
+            None => self.system_prompt.clone(),
+        }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AiRoute {
-    pub provider: ProviderConfig,
-    pub model: String,
+pub struct AiResponse {
+    pub text: String,
 }
 
-#[derive(Default)]
-pub struct AiRouter(HashMap<TaskCategory, AiRoute>);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AiError {
+    ProviderDisabled,
+    MissingApiKey,
+    InvalidEndpoint,
+    UnsupportedPlatform,
+    TransportFailed,
+    CliNotFound(DesktopCli),
+    CliFailed,
+    InvalidResponse,
+    InvalidSelection,
+    InvalidViewSpec,
+}
 
-impl AiRouter {
-    pub fn set(&mut self, category: TaskCategory, route: AiRoute) {
-        self.0.insert(category, route);
+impl fmt::Display for AiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CliNotFound(cli) => write!(f, "Desktop CLI not found: {cli:?}"),
+            error => f.write_str(match error {
+                Self::ProviderDisabled => "AI provider is disabled",
+                Self::MissingApiKey => "Cloud AI API key is not configured",
+                Self::InvalidEndpoint => "Invalid AI endpoint",
+                Self::UnsupportedPlatform => "AI transport is unavailable on this platform",
+                Self::TransportFailed => "AI HTTP request failed",
+                Self::CliFailed => "Desktop AI CLI failed",
+                Self::InvalidResponse => "Invalid AI response",
+                Self::InvalidSelection => "Selection is not a valid UTF-8 byte range",
+                Self::InvalidViewSpec => "Invalid View Spec",
+                Self::CliNotFound(_) => unreachable!(),
+            }),
+        }
+    }
+}
+
+impl std::error::Error for AiError {}
+
+pub trait AiProvider {
+    fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError>;
+}
+
+impl<P: AiProvider + ?Sized> AiProvider for &P {
+    fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
+        (**self).complete(request)
+    }
+}
+
+/// A fixed response fixture for exercising a particular compiler response.
+pub struct MockProvider(pub String);
+
+impl AiProvider for MockProvider {
+    fn complete(&self, _: &AiRequest) -> Result<AiResponse, AiError> {
+        Ok(AiResponse {
+            text: self.0.clone(),
+        })
+    }
+}
+
+pub struct AiRouter<T = CurlTransport> {
+    config: AiRoutingConfig,
+    transport: T,
+}
+
+impl Default for AiRouter {
+    fn default() -> Self {
+        Self::new(AiRoutingConfig::default(), CurlTransport)
+    }
+}
+
+impl<T: HttpTransport> AiRouter<T> {
+    pub fn new(config: AiRoutingConfig, transport: T) -> Self {
+        Self { config, transport }
     }
 
-    pub fn route(&self, category: TaskCategory) -> Option<&AiRoute> {
-        self.0.get(&category)
+    pub fn route(&self, category: TaskCategory) -> Option<&ProviderConfig> {
+        self.config.route(category)
+    }
+}
+
+impl<T: HttpTransport> AiProvider for AiRouter<T> {
+    fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
+        match self.route(request.task) {
+            Some(ProviderConfig::CloudByok {
+                kind,
+                endpoint,
+                model,
+                api_key_env,
+                inline_api_key,
+            }) => {
+                let response = CloudByokProvider::new(
+                    *kind,
+                    endpoint,
+                    model,
+                    api_key_env,
+                    inline_api_key.clone(),
+                    &self.transport,
+                )
+                .complete(request);
+                if response == Err(AiError::MissingApiKey) {
+                    MockAiProvider.complete(request)
+                } else {
+                    response
+                }
+            }
+            Some(ProviderConfig::Ollama {
+                endpoint,
+                model,
+                enabled,
+            }) => OllamaProvider::new(endpoint, model, *enabled, &self.transport).complete(request),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(ProviderConfig::DesktopCli {
+                cli,
+                model,
+                extra_args,
+            }) => DesktopCliProvider::new(*cli, model.clone(), extra_args.clone(), ProcessRunner)
+                .complete(request),
+            #[cfg(target_arch = "wasm32")]
+            Some(ProviderConfig::DesktopCli { .. }) => Err(AiError::UnsupportedPlatform),
+            None => MockAiProvider.complete(request),
+        }
     }
 }

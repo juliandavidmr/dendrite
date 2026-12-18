@@ -6,3 +6,5 @@ publish.workspace = true
 
 [dependencies]
 notes-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
