@@ -232,11 +232,16 @@ fn desktop_cli_uses_literal_arguments_and_identifies_missing_binary() {
                 assert!(args.contains(&"--ephemeral".into()));
                 assert!(args.contains(&"--no-subagents".into()));
                 assert!(args.contains(&"--skip-git-repo-check".into()));
+                assert!(args.contains(&"--json".into()));
                 assert!(args.windows(2).any(|pair| pair == ["-c", "mcp_servers={}"]));
                 assert!(
                     args.windows(2)
                         .any(|pair| pair == ["-c", "features.hooks=false"])
                 );
+            }
+            if cli == DesktopCli::Claude {
+                assert!(args.contains(&"--no-session-persistence".into()));
+                assert!(args.contains(&"--disable-slash-commands".into()));
             }
             if cli == DesktopCli::Grok {
                 assert!(args.contains(&"--disable-web-search".into()));
@@ -956,4 +961,131 @@ fn desktop_cli_fast_mode_flags_overrides_and_rejection_fallback() {
                 .any(|a| a.contains("fast") || a.contains("service_tier") || a == "--settings")
         );
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn codex_json_output_extracts_agent_message_and_retries_turn_failed_fast_rejection() {
+    let req = request(TaskCategory::ViewCompilation);
+
+    let jsonl = concat!(
+        r#"{"type":"thread.started","thread_id":"t-1"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"i0","type":"error","message":"warning only"}}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"{\"ok\":true}"}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}"#,
+        "\n"
+    );
+    let runner = |_: &str, _: &[String]| Ok(jsonl.to_owned());
+    let res =
+        DesktopCliProvider::new(DesktopCli::Codex, Some("gpt-6-luna".into()), vec![], runner)
+            .complete(&req)
+            .unwrap();
+    assert_eq!(res.text, r#"{"ok":true}"#);
+
+    let calls = RefCell::new(Vec::<Vec<String>>::new());
+    let retry_runner = |_: &str, args: &[String]| {
+        let mut log = calls.borrow_mut();
+        log.push(args.to_vec());
+        if log.len() == 1 {
+            Ok(concat!(
+                r#"{"type":"turn.failed","error":{"message":"service_tier fast not supported"}}"#,
+                "\n"
+            )
+            .to_owned())
+        } else {
+            Ok(concat!(
+                r#"{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"recovered"}}"#,
+                "\n",
+                r#"{"type":"turn.completed"}"#,
+                "\n"
+            )
+            .to_owned())
+        }
+    };
+    let res = DesktopCliProvider::new(
+        DesktopCli::Codex,
+        Some("gpt-6-luna".into()),
+        vec![],
+        retry_runner,
+    )
+    .complete(&req)
+    .unwrap();
+    assert_eq!(res.text, "recovered");
+    let log = calls.borrow();
+    assert_eq!(log.len(), 2);
+    assert!(
+        !log[1]
+            .windows(2)
+            .any(|p| p[1].starts_with("service_tier="))
+    );
+
+    let count = RefCell::new(0usize);
+    let fatal_runner = |_: &str, _: &[String]| {
+        *count.borrow_mut() += 1;
+        Ok(concat!(
+            r#"{"type":"turn.failed","error":{"message":"authentication expired"}}"#,
+            "\n"
+        )
+        .to_owned())
+    };
+    let err = DesktopCliProvider::new(
+        DesktopCli::Codex,
+        Some("gpt-6-luna".into()),
+        vec![],
+        fatal_runner,
+    )
+    .complete(&req)
+    .unwrap_err();
+    assert_eq!(err, AiError::CliFailed("authentication expired".into()));
+    assert_eq!(*count.borrow(), 1);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[test]
+fn process_runner_returns_immediately_on_codex_json_turn_completed() {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "dendrite-codex-early-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("codex");
+    fs::write(
+        &script,
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"1\",\"type\":\"agent_message\",\"text\":\"done\"}}'\n\
+         printf '%s\\n' '{\"type\":\"turn.completed\"}'\n\
+         sleep 5\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+
+    let start = Instant::now();
+    let result = ProcessRunner::with_timeout(Duration::from_secs(5)).run(
+        script.to_str().unwrap(),
+        &["exec".into(), "--json".into()],
+    );
+    let elapsed = start.elapsed();
+    let _ = fs::remove_dir_all(&dir);
+
+    let output = result.unwrap();
+    assert!(output.contains("\"agent_message\""));
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "expected early return before sleep 5, took {elapsed:?}"
+    );
 }

@@ -1,6 +1,9 @@
 use std::{
-    io::{self, Read},
+    fs,
+    io::{self, BufRead, BufReader, Read},
+    path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -13,6 +16,211 @@ use crate::{
 const MAX_STDERR_EXCERPT_CHARS: usize = 160;
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(30);
 const CLI_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const MINIMAL_CODEX_INSTRUCTIONS: &str = "You are Dendrite's reactive view compiler. Never call tools, shell commands, or MCP servers. Output ONLY valid JSON.\n";
+
+enum StdoutDone {
+    Early(Vec<u8>),
+    Eof(Vec<u8>),
+}
+
+fn is_program_name(program: &str, expected: &str) -> bool {
+    Path::new(program).file_name().and_then(|s| s.to_str()) == Some(expected)
+}
+
+fn has_custom_codex_config(config_toml: &str) -> bool {
+    for raw_line in config_toml.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("[model_providers.") {
+            return true;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            let value = value
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            if (key == "model_provider" && value != "openai")
+                || key == "chatgpt_base_url"
+                || key == "openai_base_url"
+                || (key == "cli_auth_credentials_store" && value == "keyring")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn sanitized_user_tag() -> String {
+    let raw = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default();
+    let tag: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(32)
+        .collect();
+    if tag.is_empty() { "user".into() } else { tag }
+}
+
+fn source_codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".codex"))
+        })
+}
+
+fn write_if_changed(path: &Path, content: &str) -> io::Result<()> {
+    if fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return Ok(());
+    }
+    fs::write(path, content)
+}
+
+#[cfg(unix)]
+fn sync_symlink(link_path: &Path, target: &Path) -> io::Result<()> {
+    if fs::read_link(link_path).ok().as_deref() == Some(target) {
+        return Ok(());
+    }
+    if fs::symlink_metadata(link_path).is_ok() {
+        fs::remove_file(link_path)?;
+    }
+    std::os::unix::fs::symlink(target, link_path)
+}
+
+fn prepare_isolated_codex_home() -> Option<PathBuf> {
+    let source = source_codex_home();
+    if let Some(config_path) = source.as_ref().map(|d| d.join("config.toml"))
+        && let Ok(text) = fs::read_to_string(config_path)
+        && has_custom_codex_config(&text)
+    {
+        return None;
+    }
+    let auth_file = source
+        .as_ref()
+        .map(|d| d.join("auth.json"))
+        .filter(|p| p.is_file());
+    let has_api_key = std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty());
+    if auth_file.is_none() && !has_api_key {
+        return None;
+    }
+    #[cfg(not(unix))]
+    if !has_api_key {
+        return None;
+    }
+    let isolated_dir =
+        std::env::temp_dir().join(format!("dendrite-codex-home-{}", sanitized_user_tag()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&isolated_dir)
+            .ok()?;
+        if let Some(auth_src) = &auth_file {
+            sync_symlink(&isolated_dir.join("auth.json"), auth_src).ok()?;
+        }
+        if let Some(cache_src) = source
+            .as_ref()
+            .map(|d| d.join("models_cache.json"))
+            .filter(|p| p.is_file())
+        {
+            let _ = sync_symlink(&isolated_dir.join("models_cache.json"), &cache_src);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&isolated_dir).ok()?;
+    }
+    let instructions_path = isolated_dir.join("instructions.md");
+    write_if_changed(&instructions_path, MINIMAL_CODEX_INSTRUCTIONS).ok()?;
+    let escaped_instructions = instructions_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let config = format!(
+        "approval_policy = \"never\"\n\
+         project_doc_max_bytes = 0\n\
+         web_search = \"disabled\"\n\
+         model_instructions_file = \"{escaped_instructions}\"\n\
+         \n\
+         [mcp_servers]\n\
+         \n\
+         [features]\n\
+         hooks = false\n\
+         multi_agent_v2 = false\n\
+         plugins = false\n\
+         apps = false\n\
+         memories = false\n\
+         browser_use = false\n\
+         view_image = false\n\
+         shell_tool = false\n\
+         unified_exec = false\n\
+         sleep_tool = false\n\
+         image_generation = false\n\
+         tool_suggest = false\n"
+    );
+    write_if_changed(&isolated_dir.join("config.toml"), &config).ok()?;
+    Some(isolated_dir)
+}
+
+fn extract_codex_json_output(raw: &str) -> io::Result<String> {
+    let mut saw_event = false;
+    let mut last_message: Option<String> = None;
+    let mut turn_error: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(event_type) = value.get("type").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        saw_event = true;
+        match event_type {
+            "item.completed" if value["item"]["type"] == "agent_message" => {
+                if let Some(text) = value["item"]["text"].as_str() {
+                    last_message = Some(text.to_owned());
+                }
+            }
+            "turn.failed" => {
+                turn_error = value["error"]["message"]
+                    .as_str()
+                    .map(ToOwned::to_owned)
+                    .or_else(|| Some("Codex turn failed".into()));
+            }
+            "error" if turn_error.is_none() => {
+                turn_error = value["message"].as_str().map(ToOwned::to_owned);
+            }
+            _ => {}
+        }
+    }
+    if let Some(message) = last_message {
+        Ok(message)
+    } else if let Some(err) = turn_error {
+        Err(io::Error::other(err))
+    } else if saw_event {
+        Ok(String::new())
+    } else {
+        Ok(raw.to_owned())
+    }
+}
 
 fn format_cli_failure(status: ExitStatus, stderr: &[u8]) -> io::Error {
     let single_line = String::from_utf8_lossy(stderr)
@@ -61,13 +269,22 @@ impl ProcessRunner {
 
 impl CommandRunner for ProcessRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<String> {
+        let is_codex = is_program_name(program, "codex");
+        let is_claude = is_program_name(program, "claude");
         let mut command = Command::new(program);
-        if program == "opencode" {
+        if is_program_name(program, "opencode") {
             command.env("OPENCODE_PERMISSION", r#""deny""#);
         }
-        if program == "codex" {
+        if is_codex {
+            command.current_dir(std::env::temp_dir());
+            if let Some(isolated_home) = prepare_isolated_codex_home() {
+                command.env("CODEX_HOME", isolated_home);
+            }
+        }
+        if is_claude {
             command.current_dir(std::env::temp_dir());
         }
+        let early_return_json = is_codex && args.iter().any(|arg| arg == "--json");
         let mut child = command
             .args(args)
             .stdin(Stdio::null())
@@ -75,13 +292,6 @@ impl CommandRunner for ProcessRunner {
             .stderr(Stdio::piped())
             .spawn()?;
 
-        let stdout_handle = child.stdout.take().map(|mut pipe| {
-            thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
-                buf
-            })
-        });
         let stderr_handle = child.stderr.take().map(|mut pipe| {
             thread::spawn(move || {
                 let mut buf = Vec::new();
@@ -91,6 +301,98 @@ impl CommandRunner for ProcessRunner {
         });
 
         let deadline = Instant::now() + self.timeout;
+        if early_return_json {
+            let (tx, rx) = mpsc::channel();
+            let stdout_handle = child.stdout.take().map(|pipe| {
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(pipe);
+                    let mut all_bytes = Vec::new();
+                    let mut line = Vec::new();
+                    let mut saw_agent_message = false;
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                all_bytes.extend_from_slice(&line);
+                                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&line)
+                                {
+                                    if val["type"] == "item.completed"
+                                        && val["item"]["type"] == "agent_message"
+                                        && val["item"]["text"]
+                                            .as_str()
+                                            .is_some_and(|text| !text.trim().is_empty())
+                                    {
+                                        saw_agent_message = true;
+                                    }
+                                    if val["type"] == "turn.completed" && saw_agent_message {
+                                        let _ = tx.send(StdoutDone::Early(all_bytes));
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = tx.send(StdoutDone::Eof(all_bytes));
+                })
+            });
+
+            let mut eof_stdout = None;
+            let status = loop {
+                match rx.try_recv() {
+                    Ok(StdoutDone::Early(bytes)) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(handle) = stdout_handle {
+                            let _ = handle.join();
+                        }
+                        // Detached: killed CLI descendants may inherit and hold stderr open.
+                        drop(stderr_handle);
+                        return String::from_utf8(bytes).map_err(io::Error::other);
+                    }
+                    Ok(StdoutDone::Eof(bytes)) => {
+                        eof_stdout = Some(bytes);
+                    }
+                    Err(_) => {}
+                }
+                match child.try_wait()? {
+                    Some(status) => break status,
+                    None if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "AI CLI timed out"));
+                    }
+                    None => thread::sleep(CLI_POLL_INTERVAL),
+                }
+            };
+
+            let stdout = eof_stdout
+                .or_else(|| {
+                    rx.recv().ok().map(|done| match done {
+                        StdoutDone::Early(bytes) | StdoutDone::Eof(bytes) => bytes,
+                    })
+                })
+                .unwrap_or_default();
+            if let Some(handle) = stdout_handle {
+                let _ = handle.join();
+            }
+            let stderr = stderr_handle
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
+            if !status.success() {
+                return Err(format_cli_failure(status, &stderr));
+            }
+            return String::from_utf8(stdout).map_err(io::Error::other);
+        }
+
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+
         let status = loop {
             match child.try_wait()? {
                 Some(status) => break status,
@@ -187,7 +489,16 @@ impl<R> DesktopCliProvider<R> {
 impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
     fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
         let (program, flags): (&str, &[&str]) = match self.cli {
-            DesktopCli::Claude => ("claude", &["-p", "--tools", ""]),
+            DesktopCli::Claude => (
+                "claude",
+                &[
+                    "-p",
+                    "--tools",
+                    "",
+                    "--no-session-persistence",
+                    "--disable-slash-commands",
+                ],
+            ),
             DesktopCli::Codex => (
                 "codex",
                 &[
@@ -197,6 +508,7 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
                     "--skip-git-repo-check",
                     "--sandbox",
                     "read-only",
+                    "--json",
                     "-c",
                     "mcp_servers={}",
                     "-c",
@@ -262,9 +574,17 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
                 DesktopCli::Claude => !claude_overridden,
                 DesktopCli::Grok | DesktopCli::OpenCode => false,
             };
-        let result = match self.runner.run(program, &build_args(Some(self.fast_mode))) {
+        let invoke = |args: &[String]| -> io::Result<String> {
+            let output = self.runner.run(program, args)?;
+            if self.cli == DesktopCli::Codex {
+                extract_codex_json_output(&output)
+            } else {
+                Ok(output)
+            }
+        };
+        let result = match invoke(&build_args(Some(self.fast_mode))) {
             Err(error) if injected_fast && is_fast_mode_cli_rejection(&error) => {
-                self.runner.run(program, &build_args(None))
+                invoke(&build_args(None))
             }
             other => other,
         };
@@ -277,5 +597,38 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
                 }
             })
             .and_then(completion)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_custom_codex_config;
+
+    #[test]
+    fn custom_codex_config_detection_preserves_non_default_providers_and_keyring() {
+        let standard = r#"
+            service_tier = "default"
+            model_provider = "openai"
+            model_instructions_file = "/tmp/instructions.md"
+
+            [plugins."github@openai-curated"]
+            enabled = true
+        "#;
+        assert!(!has_custom_codex_config(standard));
+
+        assert!(has_custom_codex_config(
+            r#"[model_providers.custom]
+               base_url = "https://example.invalid/v1""#
+        ));
+        assert!(has_custom_codex_config(r#"model_provider = "azure""#));
+        assert!(has_custom_codex_config(
+            r#"chatgpt_base_url = "https://proxy.invalid""#
+        ));
+        assert!(has_custom_codex_config(
+            r#"openai_base_url = "https://proxy.invalid/v1""#
+        ));
+        assert!(has_custom_codex_config(
+            r#"cli_auth_credentials_store = "keyring""#
+        ));
     }
 }

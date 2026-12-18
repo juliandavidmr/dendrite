@@ -360,7 +360,8 @@ impl Editor {
         let settings = self.state.settings.clone();
         let executor = cx.background_executor().clone();
         self.suggest_job = Some(cx.spawn_in(window, async move |this, cx| {
-            executor.timer(Duration::from_millis(1100)).await;
+            let debounce_ms = if settings.fast_mode { 650 } else { 1100 };
+            executor.timer(Duration::from_millis(debounce_ms)).await;
             let still_current = this
                 .update_in(cx, |editor, _, cx| {
                     let matches = editor
