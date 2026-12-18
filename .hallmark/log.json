@@ -1,0 +1,27 @@
+[
+ {
+  "mode": "redesign",
+  "depth": "full",
+  "scope": "app",
+  "shape": "app screen",
+  "theme": "garden",
+  "axes": "light/roman-serif/chromatic-green",
+  "hero": "none",
+  "nav": "collapsible sidebar + 44px topbar",
+  "footer": "sidebar utility bar",
+  "imagery": "none",
+  "photos": [],
+  "entry": "apps/desktop/src/ui/theme.rs",
+  "fingerprint": "garden-app-screen-gpui",
+  "sections": [
+   "sidebar",
+   "writing-canvas",
+   "derived-drawer",
+   "settings"
+  ],
+  "signature": "centered warm-oat writing canvas with subtle moss inline annotations",
+  "waived": [],
+  "prompt": "calm tactile writing notes workspace inspired by Apple Notes",
+  "date": "2026-12-18"
+ }
+]
