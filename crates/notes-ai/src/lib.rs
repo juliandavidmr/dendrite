@@ -7,13 +7,18 @@ pub use notes_domain::{
 #[cfg(not(target_arch = "wasm32"))]
 mod cli;
 mod compiler;
+mod fast_mode;
 mod http;
 mod mock;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use cli::{CommandRunner, DesktopCliProvider, ProcessRunner};
 pub use compiler::{CompileOutcome, ViewSpecCompiler};
-pub use http::{CloudByokProvider, CurlTransport, HttpTransport, OllamaProvider};
+pub use fast_mode::{
+    FastModeMechanism, FastModeSupport, cli_fast_mode_support, cloud_fast_mode_support,
+    fast_mode_support, ollama_fast_mode_support,
+};
+pub use http::{CloudByokProvider, CurlTransport, HttpError, HttpTransport, OllamaProvider};
 pub use mock::MockAiProvider;
 
 #[derive(Clone)]
@@ -134,6 +139,7 @@ impl<T: HttpTransport> AiProvider for AiRouter<T> {
                     inline_api_key.clone(),
                     &self.transport,
                 )
+                .with_fast_mode(self.config.fast_mode)
                 .complete(request);
                 if response == Err(AiError::MissingApiKey) {
                     MockAiProvider.complete(request)
@@ -145,7 +151,9 @@ impl<T: HttpTransport> AiProvider for AiRouter<T> {
                 endpoint,
                 model,
                 enabled,
-            }) => OllamaProvider::new(endpoint, model, *enabled, &self.transport).complete(request),
+            }) => OllamaProvider::new(endpoint, model, *enabled, &self.transport)
+                .with_fast_mode(self.config.fast_mode)
+                .complete(request),
             #[cfg(not(target_arch = "wasm32"))]
             Some(ProviderConfig::DesktopCli {
                 cli,
@@ -157,6 +165,7 @@ impl<T: HttpTransport> AiProvider for AiRouter<T> {
                 extra_args.clone(),
                 ProcessRunner::default(),
             )
+            .with_fast_mode(self.config.fast_mode)
             .complete(request),
             #[cfg(target_arch = "wasm32")]
             Some(ProviderConfig::DesktopCli { .. }) => Err(AiError::UnsupportedPlatform),

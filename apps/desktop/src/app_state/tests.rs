@@ -89,6 +89,24 @@ fn routing_is_persisted_and_inline_credentials_are_rejected() {
 }
 
 #[test]
+fn fast_mode_defaults_on_for_new_and_legacy_stores_and_persists_when_disabled() {
+    let app = app();
+    assert!(app.settings.fast_mode);
+
+    let mut legacy_store = SqliteNoteStore::open(":memory:").unwrap();
+    legacy_store
+        .save_setting(AI_SETTINGS, r#"{"routes":{},"default_provider":null}"#)
+        .unwrap();
+    let mut legacy_app = Desktop::new(legacy_store).unwrap();
+    assert!(legacy_app.settings.fast_mode);
+
+    let mut updated = legacy_app.settings.clone();
+    updated.fast_mode = false;
+    legacy_app.save_settings(updated).unwrap();
+    assert!(!Desktop::new(legacy_app.store).unwrap().settings.fast_mode);
+}
+
+#[test]
 fn derived_view_reads_updated_referenced_note_without_recompiling() {
     use notes_domain::{Expr, ViewPrimitive};
     let mut app = app();

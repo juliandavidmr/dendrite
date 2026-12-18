@@ -5,8 +5,11 @@ use gpui_component::{
     IndexPath, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     select::{SearchableVec, Select, SelectEvent, SelectState},
+};
+use notes_ai::{
+    FastModeSupport, cli_fast_mode_support, cloud_fast_mode_support, ollama_fast_mode_support,
 };
 use notes_domain::{CloudProviderKind, DesktopCli, ProviderConfig, TaskCategory};
 
@@ -221,6 +224,39 @@ fn preset_models(kind: Kind) -> &'static [&'static str] {
     }
 }
 
+fn fast_mode_status_text(
+    kind: Kind,
+    endpoint: &str,
+    model: &str,
+    fast_mode_enabled: bool,
+) -> Option<String> {
+    if kind == Kind::Fallback {
+        return None;
+    }
+    if !fast_mode_enabled {
+        return Some("Fast mode is off in settings — uses standard speed.".into());
+    }
+    let support = match kind {
+        Kind::Fallback => return None,
+        Kind::Cloud(cloud_kind) => cloud_fast_mode_support(cloud_kind, endpoint, model),
+        Kind::Ollama => ollama_fast_mode_support(model),
+        Kind::Cli(cli) => {
+            let trimmed = model.trim();
+            cli_fast_mode_support(
+                cli,
+                (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default"))
+                    .then_some(trimmed),
+            )
+        }
+    };
+    Some(match support {
+        FastModeSupport::Supported(mechanism) => {
+            format!("Fast mode active: {}.", mechanism.label())
+        }
+        FastModeSupport::Unsupported(reason) => format!("Fast mode not applied: {reason}."),
+    })
+}
+
 pub(super) struct Settings {
     task: Option<TaskCategory>,
     provider: Kind,
@@ -265,7 +301,12 @@ impl Settings {
             )
         });
 
+        let endpoint = field("Provider endpoint URL", window, cx);
+        let model = field("Enter custom model name", window, cx);
+
         let subscriptions = vec![
+            cx.subscribe(&model, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe(&endpoint, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe_in(
                 &provider_select,
                 window,
@@ -310,8 +351,8 @@ impl Settings {
             provider_select,
             model_select,
             effort_select,
-            endpoint: field("Provider endpoint URL", window, cx),
-            model: field("Enter custom model name", window, cx),
+            endpoint,
+            model,
             sync_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Shared sync key (64 hex digits)")
@@ -420,6 +461,17 @@ impl Editor {
             .selected_value()
             .map(|value| ReasoningEffort::from_label(value.as_ref()))
             .unwrap_or(ReasoningEffort::Default)
+    }
+
+    fn selected_fast_mode_status(&self, cx: &Context<Self>) -> Option<String> {
+        let model = self.selected_model(cx);
+        let endpoint = self.settings.endpoint.read(cx).value().trim().to_string();
+        fast_mode_status_text(
+            self.settings.provider,
+            &endpoint,
+            &model,
+            self.state.settings.fast_mode,
+        )
     }
 
     fn load_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -665,6 +717,8 @@ impl Editor {
     }
 
     pub(super) fn settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let fast_mode_enabled = self.state.settings.fast_mode;
+        let fast_mode_status = self.selected_fast_mode_status(cx);
         let form = &self.settings;
         let subtle = theme::subtle_button(cx);
         div()
@@ -743,6 +797,48 @@ impl Editor {
                         div()
                             .w_full()
                             .min_w_0()
+                            .pb_3()
+                            .border_b_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                Checkbox::new("ai-fast-mode")
+                                    .label("Fast mode")
+                                    .checked(fast_mode_enabled)
+                                    .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                                        let mut config = this.state.settings.clone();
+                                        config.fast_mode = *enabled;
+                                        if report(
+                                            &mut this.status,
+                                            this.state.save_settings(config),
+                                            if *enabled {
+                                                "Fast mode enabled"
+                                            } else {
+                                                "Fast mode disabled"
+                                            },
+                                        )
+                                        .is_some()
+                                        {
+                                            this.last_suggested = None;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(theme::ink_muted())
+                                    .child("Enabled by default. Uses each provider's native fast mode whenever the selected model supports it."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_1p5()
@@ -810,6 +906,14 @@ impl Editor {
                                 .child(Select::new(&form.model_select).small())
                                 .when(form.custom_model, |field| {
                                     field.child(Input::new(&form.model).small())
+                                })
+                                .when_some(fast_mode_status, |field, text| {
+                                    field.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::ink_muted())
+                                            .child(text),
+                                    )
                                 }),
                         )
                     })
@@ -1030,5 +1134,54 @@ mod tests {
             vec!["--effort", "high"]
         );
         assert!(ReasoningEffort::Low.to_extra_args(DesktopCli::Claude).is_empty());
+    }
+
+    #[test]
+    fn fast_mode_status_text_reports_state_and_model_compatibility() {
+        assert_eq!(fast_mode_status_text(Kind::Fallback, "", "", true), None);
+        assert_eq!(
+            fast_mode_status_text(
+                Kind::Cloud(CloudProviderKind::OpenAi),
+                "https://api.openai.com/v1/chat/completions",
+                "gpt-6.2-sol",
+                false,
+            )
+            .as_deref(),
+            Some("Fast mode is off in settings — uses standard speed.")
+        );
+        assert_eq!(
+            fast_mode_status_text(
+                Kind::Cloud(CloudProviderKind::OpenAi),
+                "https://api.openai.com/v1/chat/completions",
+                "gpt-6.2-sol",
+                true,
+            )
+            .as_deref(),
+            Some("Fast mode active: OpenAI priority tier.")
+        );
+        assert!(
+            fast_mode_status_text(
+                Kind::Cloud(CloudProviderKind::Anthropic),
+                "https://api.anthropic.com/v1/messages",
+                "claude-sonnet-5-5",
+                true,
+            )
+            .unwrap()
+            .starts_with("Fast mode not applied:")
+        );
+        assert_eq!(
+            fast_mode_status_text(Kind::Ollama, "http://localhost:11434", "gpt-oss:20b", true)
+                .as_deref(),
+            Some("Fast mode active: Ollama low thinking.")
+        );
+        assert_eq!(
+            fast_mode_status_text(Kind::Cli(DesktopCli::Codex), "", "default", true).as_deref(),
+            Some("Fast mode active: Codex fast tier.")
+        );
+        assert!(
+            fast_mode_status_text(Kind::Cli(DesktopCli::Grok), "", "grok-4.7", true)
+                .unwrap()
+                .starts_with("Fast mode not applied:")
+        );
     }
 }
