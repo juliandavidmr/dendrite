@@ -1,7 +1,8 @@
+mod code;
 mod derived;
 mod settings;
 
-use std::{ops::Range, time::Duration};
+use std::{collections::HashMap, ops::Range, time::Duration};
 
 use gpui::{
     App, AppContext, Context, Entity, EntityInputHandler, MouseButton, SharedString, Subscription,
@@ -68,6 +69,7 @@ pub struct Editor {
     show_settings: bool,
     confirm_delete: bool,
     status: SharedString,
+    code_output: HashMap<usize, (bool, SharedString)>,
     job: Option<Task<()>>,
     busy: bool,
     _subscriptions: Vec<Subscription>,
@@ -152,6 +154,7 @@ impl Editor {
             show_settings: false,
             confirm_delete: false,
             status: "".into(),
+            code_output: HashMap::new(),
             job: None,
             busy: false,
             _subscriptions: subscriptions,
@@ -162,6 +165,7 @@ impl Editor {
 
     fn load_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_job();
+        self.code_output.clear();
         self.selection = None;
         self.ai_suggestions.clear();
         self.links = None;
@@ -207,6 +211,7 @@ impl Editor {
             return;
         }
         self.cancel_job();
+        self.code_output.clear();
         self.ai_suggestions.clear();
         self.confirm_delete = false;
         let result = self.state.edit(text.to_string());
@@ -563,6 +568,7 @@ impl Editor {
                     )
                     .child(Input::new(&self.input)),
             )
+            .child(self.code_panel(cx))
             .child(
                 div()
                     .id("annotations")

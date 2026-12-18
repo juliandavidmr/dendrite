@@ -1,5 +1,6 @@
 mod migrate;
 mod portability;
+mod replication;
 mod search;
 
 use std::{
@@ -12,6 +13,7 @@ use std::{
 use notes_domain::{DependencyEdge, Note, NoteId, SyncMeta, ViewSpec, ViewSpecId};
 use rusqlite::{Connection, OptionalExtension, params};
 
+pub use replication::SyncSnapshot;
 pub use search::{NoteCandidate, NoteSearchHit};
 
 #[derive(Debug)]
@@ -347,20 +349,7 @@ impl NoteStore for SqliteNoteStore {
         dependencies: &[NoteId],
     ) -> Result<(), StoreError> {
         let tx = self.0.transaction()?;
-        let dependent = dependent.0.to_string();
-        tx.execute(
-            "DELETE FROM note_edges WHERE dependent_id = ?1",
-            [&dependent],
-        )?;
-        {
-            let mut insert = tx.prepare(
-                "INSERT INTO note_edges (dependent_id, dependency_id) VALUES (?1, ?2)
-                 ON CONFLICT(dependent_id, dependency_id) DO NOTHING",
-            )?;
-            for dependency in dependencies {
-                insert.execute(params![dependent, dependency.0.to_string()])?;
-            }
-        }
+        replace_edges(&tx, dependent, dependencies)?;
         tx.commit()?;
         Ok(())
     }
@@ -380,26 +369,55 @@ impl NoteStore for SqliteNoteStore {
     }
 
     fn save_setting(&mut self, key: &str, value_json: &str) -> Result<(), StoreError> {
-        self.0.execute(
-            "INSERT INTO app_settings (key, value_json) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
-            params![key, value_json],
-        )?;
-        Ok(())
+        save_setting(&self.0, key, value_json)
     }
 
     fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
-        Ok(self
-            .0
-            .query_row(
-                "SELECT value_json FROM app_settings WHERE key = ?1",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()?)
+        get_setting(&self.0, key)
     }
 
     fn backup_database(&self, dest_path: &Path) -> Result<(), StoreError> {
         portability::backup(&self.0, dest_path)
     }
+}
+
+fn replace_edges(
+    db: &Connection,
+    dependent: NoteId,
+    dependencies: &[NoteId],
+) -> Result<(), StoreError> {
+    let dependent = dependent.0.to_string();
+    db.execute(
+        "DELETE FROM note_edges WHERE dependent_id = ?1",
+        [&dependent],
+    )?;
+    {
+        let mut insert = db.prepare(
+            "INSERT INTO note_edges (dependent_id, dependency_id) VALUES (?1, ?2)
+                 ON CONFLICT(dependent_id, dependency_id) DO NOTHING",
+        )?;
+        for dependency in dependencies {
+            insert.execute(params![dependent, dependency.0.to_string()])?;
+        }
+    }
+    Ok(())
+}
+
+fn save_setting(db: &Connection, key: &str, value_json: &str) -> Result<(), StoreError> {
+    db.execute(
+        "INSERT INTO app_settings (key, value_json) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        params![key, value_json],
+    )?;
+    Ok(())
+}
+
+fn get_setting(db: &Connection, key: &str) -> Result<Option<String>, StoreError> {
+    Ok(db
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?)
 }

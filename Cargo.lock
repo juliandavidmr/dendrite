@@ -3675,7 +3675,9 @@ dependencies = [
  "notes-domain",
  "notes-eval",
  "notes-graph",
+ "notes-runner",
  "notes-storage",
+ "notes-sync",
  "serde_json",
  "uuid",
 ]

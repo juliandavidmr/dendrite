@@ -1,3 +1,5 @@
+mod replication;
+
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
@@ -14,9 +16,13 @@ use notes_eval::{
     evaluate_view, extract_vars,
 };
 use notes_graph::{CycleDiagnostic, DependencyGraph};
+use notes_runner::{
+    CodeBlock, CodeRunner, ExecutionOutput, ExecutionTrigger, RunnerPolicy, extract_code_blocks,
+};
 use notes_storage::{NoteCandidate, NoteStore, SqliteNoteStore};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const BASH_SETTING: &str = "allow_desktop_bash";
 const AI_SETTINGS: &str = "ai_routing";
 
 pub struct Desktop {
@@ -67,6 +73,38 @@ impl Desktop {
             app.open(*id)?;
         }
         Ok(app)
+    }
+
+    pub fn allow_bash(&self) -> Result<bool> {
+        Ok(self.store.get_setting(BASH_SETTING)?.as_deref() == Some("true"))
+    }
+
+    pub fn set_allow_bash(&mut self, enabled: bool) -> Result<()> {
+        self.store
+            .save_setting(BASH_SETTING, if enabled { "true" } else { "false" })?;
+        Ok(())
+    }
+
+    pub fn code_blocks(&self) -> Vec<CodeBlock> {
+        self.note
+            .as_ref()
+            .map(|note| extract_code_blocks(&note.markdown))
+            .unwrap_or_default()
+    }
+
+    pub fn run_block(
+        &self,
+        block: &CodeBlock,
+        trigger: ExecutionTrigger,
+    ) -> Result<ExecutionOutput> {
+        if !self.code_blocks().contains(block) {
+            return Err("This code block changed; review it before running".into());
+        }
+        let policy = RunnerPolicy {
+            allow_bash_desktop: self.allow_bash()?,
+            ..RunnerPolicy::default()
+        };
+        Ok(CodeRunner::execute(block, trigger, &policy)?)
     }
 
     fn load_edges(&mut self) -> Result<()> {

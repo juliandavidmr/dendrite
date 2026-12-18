@@ -161,3 +161,113 @@ fn export_is_exact_and_never_overwrites() {
     assert!(rejected.is_err());
     assert_eq!(exported, text);
 }
+
+#[test]
+fn active_javascript_requires_a_manual_click() {
+    use notes_runner::ExecutionTrigger::*;
+    let mut app = app();
+    app.create().unwrap();
+    app.edit("```js\nconsole.log(42);\n```".into()).unwrap();
+    let block = &app.code_blocks()[0];
+    for trigger in [AutoLoad, ReactiveUpdate, AiTriggered] {
+        assert_eq!(
+            app.run_block(block, trigger).unwrap_err().to_string(),
+            "Code execution requires a manual user click"
+        );
+    }
+    let output = app.run_block(block, ManualUserClick).unwrap();
+    assert_eq!(output.stdout.trim(), "42");
+    assert_eq!(output.exit_code, Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_requires_persisted_opt_in() {
+    use notes_runner::ExecutionTrigger::ManualUserClick;
+    let mut app = app();
+    app.create().unwrap();
+    app.edit("```sh\nprintf allowed\n```".into()).unwrap();
+    let block = &app.code_blocks()[0];
+    assert_eq!(
+        app.run_block(block, ManualUserClick)
+            .unwrap_err()
+            .to_string(),
+        "Desktop Bash execution requires explicit opt-in"
+    );
+    app.set_allow_bash(true).unwrap();
+    let app = Desktop::new(app.store).unwrap();
+    assert_eq!(
+        app.run_block(block, ManualUserClick).unwrap().stdout,
+        "allowed"
+    );
+}
+
+#[test]
+fn encrypted_sync_merges_notes_views_edges_and_tombstones_between_databases() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let source_path = dir.join("source.sqlite3");
+    let target_path = dir.join("target.sqlite3");
+    let bundle = dir.join("first.sync.json");
+    let followup = dir.join("second.sync.json");
+    let key = [42; 32];
+    let open = |path: &Path| Desktop::new(SqliteNoteStore::open(path).unwrap()).unwrap();
+
+    let mut source = open(&source_path);
+    source.create().unwrap();
+    source.edit("PrivateSyncFixture".into()).unwrap();
+    let dependency = source.note.as_ref().unwrap().id;
+    source.create().unwrap();
+    source
+        .edit(format!(
+            "Budget\n\nLunch: 10\n[Source](dendrite:{})",
+            dependency.0
+        ))
+        .unwrap();
+    let note = source.note.clone().unwrap();
+    let CompileOutcome::Compiled(spec) = compiler(Default::default())
+        .compile_view_spec(&note, "total", None, &[])
+        .unwrap()
+    else {
+        panic!("expected a compiled View Spec")
+    };
+    source.install(spec).unwrap();
+    source.pin(true).unwrap();
+    let view = source.pinned[0].clone();
+    source.export_sync(&bundle, &key).unwrap();
+    assert!(
+        !std::fs::read_to_string(&bundle)
+            .unwrap()
+            .contains("PrivateSyncFixture")
+    );
+
+    let mut target = open(&target_path);
+    target.create().unwrap();
+    let unrelated = target.note.as_ref().unwrap().id;
+    assert!(target.import_sync(&bundle, &[0; 32]).is_err());
+    assert_eq!(target.notes("").unwrap().len(), 1);
+    assert_eq!(target.import_sync(&bundle, &key).unwrap(), 4);
+    target.open(note.id).unwrap();
+    assert_eq!(target.note.as_ref().unwrap().markdown, note.markdown);
+    assert_eq!(target.pinned, vec![view]);
+    assert!(target.edges[&note.id].contains(&dependency));
+    assert!(
+        target
+            .notes("")
+            .unwrap()
+            .iter()
+            .any(|row| row.0 == unrelated)
+    );
+
+    drop(target);
+    let mut target = open(&target_path);
+    assert_eq!(target.import_sync(&bundle, &key).unwrap(), 0);
+    source.open(dependency).unwrap();
+    source.delete().unwrap();
+    source.export_sync(&followup, &key).unwrap();
+    assert_eq!(target.import_sync(&followup, &key).unwrap(), 1);
+    assert_eq!(target.import_sync(&bundle, &key).unwrap(), 0);
+    assert!(target.notes("PrivateSyncFixture").unwrap().is_empty());
+    drop((source, target));
+    std::fs::remove_dir_all(dir).unwrap();
+}

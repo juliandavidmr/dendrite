@@ -1,5 +1,10 @@
-use gpui::{Context, SharedString, Window, div, prelude::*};
-use gpui_component::{Selectable, button::Button, checkbox::Checkbox, input::Input};
+use gpui::{Context, PathPromptOptions, SharedString, Window, div, prelude::*};
+use gpui_component::{
+    Selectable,
+    button::Button,
+    checkbox::Checkbox,
+    input::{Input, InputState},
+};
 use notes_domain::{CloudProviderKind, DesktopCli, ProviderConfig, TaskCategory};
 
 use super::{Editor, InputEntity, field, report};
@@ -44,6 +49,7 @@ pub(super) struct Settings {
     endpoint: InputEntity,
     model: InputEntity,
     key: InputEntity,
+    sync_key: InputEntity,
 }
 
 impl Settings {
@@ -54,6 +60,11 @@ impl Settings {
             enabled: false,
             endpoint: field("Provider endpoint URL", window, cx),
             model: field("Model name", window, cx),
+            sync_key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Shared sync key (64 hex digits)")
+                    .masked(true)
+            }),
             key: field("API key environment variable", window, cx),
         }
     }
@@ -211,6 +222,71 @@ impl Editor {
         cx.notify();
     }
 
+    fn sync_bundle(&mut self, import: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.settings.sync_key.read(cx).value();
+        let mut key = [0; 32];
+        let text = text.trim();
+        if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            self.status = "Enter a shared sync key with 64 hexadecimal digits.".into();
+            cx.notify();
+            return;
+        }
+        for (byte, pair) in key.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+        }
+        self.settings
+            .sync_key
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        let open = import.then(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Import Encrypted Sync Bundle".into()),
+            })
+        });
+        let save = (!import).then(|| {
+            let dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
+            cx.prompt_for_new_path(&dir, Some("Dendrite.sync.json"))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = if let Some(open) = open {
+                open.await.map(|result| {
+                    result.map(|paths| paths.and_then(|paths| paths.into_iter().next()))
+                })
+            } else {
+                save.expect("export opens a save picker").await
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match picked {
+                    Ok(Ok(Some(path))) if this.flush_editor(cx) => {
+                        if import {
+                            let result = this.state.import_sync(&path, &key);
+                            if let Some(count) =
+                                report(&mut this.status, result, "Sync bundle merged")
+                            {
+                                this.load_editor(window, cx);
+                                this.status =
+                                    format!("Sync bundle merged ({count} new operations)").into();
+                            }
+                        } else {
+                            report(
+                                &mut this.status,
+                                this.state.export_sync(&path, &key),
+                                "Encrypted sync bundle exported",
+                            );
+                        }
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => this.status = error.to_string().into(),
+                    Err(_) => this.status = "Sync file picker closed".into(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let form = &self.settings;
         div().flex().flex_col().gap_3().child(div().text_lg().child("AI settings"))
@@ -231,5 +307,21 @@ impl Editor {
                     .on_click(cx.listener(|this, enabled: &bool, _, cx| { this.settings.enabled = *enabled; cx.notify(); })))
             })
             .child(Button::new("save-route").label("Save routing").on_click(cx.listener(|this, _, _, cx| this.save_route(cx))))
+            .child(div().text_lg().child("Code execution"))
+            .child(Checkbox::new("bash-opt-in").label("Allow Desktop Bash Execution")
+                .checked(self.state.allow_bash().unwrap_or(false))
+                .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                    report(&mut this.status, this.state.set_allow_bash(*enabled), "Execution preference saved");
+                    cx.notify();
+                })))
+            .child(div().text_sm().child("Bash runs with your account permissions. Only run code you trust."))
+            .child(div().text_lg().child("Encrypted file sync"))
+            .child(div().text_sm().child("Use the same randomly generated key on both devices. Import can replace or remove conflicting notes; only import from trusted peers."))
+            .child(Input::new(&form.sync_key))
+            .child(div().flex().flex_wrap().gap_2()
+                .child(Button::new("export-sync").label("Export Encrypted Sync Bundle")
+                    .on_click(cx.listener(|this, _, window, cx| this.sync_bundle(false, window, cx))))
+                .child(Button::new("import-sync").label("Import & Merge Sync Bundle")
+                    .on_click(cx.listener(|this, _, window, cx| this.sync_bundle(true, window, cx)))))
     }
 }
