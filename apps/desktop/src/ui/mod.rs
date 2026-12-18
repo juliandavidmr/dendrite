@@ -22,7 +22,7 @@ use notes_domain::{
 };
 use notes_storage::NoteCandidate;
 
-use crate::app_state::{Desktop, Result, compiler, merged_annotations};
+use crate::app_state::{Desktop, Result, capture_line_snapshots, compiler, merged_annotations};
 
 type InputEntity = Entity<InputState>;
 
@@ -40,6 +40,7 @@ struct PositionedAnnotation {
     display: String,
     is_error: bool,
     is_ai: bool,
+    is_loading: bool,
 }
 
 enum Job {
@@ -86,6 +87,7 @@ pub struct Editor {
     choice: Option<Choice>,
     ai_suggestions: Vec<Suggestion>,
     ai_inline_calcs: Vec<CompiledInlineCalc>,
+    ai_calc_snapshots: HashMap<usize, String>,
     sidebar: bool,
     inspecting: bool,
     show_settings: bool,
@@ -185,6 +187,7 @@ impl Editor {
             choice: None,
             ai_suggestions: vec![],
             ai_inline_calcs: vec![],
+            ai_calc_snapshots: HashMap::new(),
             sidebar: true,
             inspecting: false,
             show_settings: false,
@@ -215,6 +218,7 @@ impl Editor {
         self.selection = None;
         self.ai_suggestions.clear();
         self.ai_inline_calcs.clear();
+        self.ai_calc_snapshots.clear();
         self.last_suggested = None;
         self.links = None;
         self.confirm_delete = false;
@@ -327,6 +331,8 @@ impl Editor {
                 if matches {
                     match result {
                         Ok(JobResult::Analysis(analysis)) => {
+                            editor.ai_calc_snapshots =
+                                capture_line_snapshots(&note_markdown, &analysis.inline_calcs);
                             editor.ai_suggestions = analysis.suggestions;
                             editor.ai_inline_calcs = analysis.inline_calcs;
                             editor.annotations_dirty = true;
@@ -529,6 +535,14 @@ impl Editor {
                         if analysis.suggestions.is_empty() && analysis.inline_calcs.is_empty() {
                             editor.status = "No additional suggestions".into();
                         }
+                        let current_text = editor
+                            .state
+                            .note
+                            .as_ref()
+                            .map(|note| note.markdown.as_str())
+                            .unwrap_or("");
+                        editor.ai_calc_snapshots =
+                            capture_line_snapshots(current_text, &analysis.inline_calcs);
                         editor.ai_suggestions = analysis.suggestions;
                         editor.ai_inline_calcs = analysis.inline_calcs;
                         editor.annotations_dirty = true;
@@ -774,7 +788,13 @@ impl Editor {
             }
         }
         let text = self.input.read(cx).value();
-        let inline_annotations = merged_annotations(&text, &self.ai_inline_calcs);
+        let ai_pending = self.suggest_job.is_some() || self.suggest_busy || self.busy;
+        let inline_annotations = merged_annotations(
+            &text,
+            &self.ai_inline_calcs,
+            &self.ai_calc_snapshots,
+            ai_pending,
+        );
         let cycle = self.state.cycles.first().map(|cycle| {
             let labels = cycle
                 .path
@@ -1052,7 +1072,7 @@ impl Editor {
                         }
                         let top = px(EDITOR_PAD_Y) + (bounds.origin.y - visible_top);
                         let left = px(EDITOR_PAD_X) + bounds.origin.x + px(ANNOTATION_GAP_X);
-                        let label = if row.ends_with_equals {
+                        let label = if row.is_loading || row.ends_with_equals {
                             row.display.clone()
                         } else {
                             format!("= {}", row.display)
@@ -1067,16 +1087,25 @@ impl Editor {
                             display: row.display,
                             is_error: row.is_error,
                             is_ai: row.is_ai,
+                            is_loading: row.is_loading,
                         })
                     })
                     .collect()
             })
         };
 
+        if let Some(target_line) = self.inspected_annotation
+            && positioned_annotations
+                .iter()
+                .any(|pill| pill.line == target_line && pill.is_loading)
+        {
+            self.inspected_annotation = None;
+        }
+
         let inspected_popover = self.inspected_annotation.and_then(|target_line| {
             positioned_annotations
                 .iter()
-                .find(|pill| pill.line == target_line)
+                .find(|pill| pill.line == target_line && !pill.is_loading)
                 .map(|pill| {
                     let sidebar_w = if self.sidebar {
                         theme::SIDEBAR_WIDTH
@@ -1154,9 +1183,13 @@ impl Editor {
                                 .overflow_hidden()
                                 .children(positioned_annotations.into_iter().enumerate().map(
                                     |(idx, pill)| {
-                                        let is_inspected = inspected_line == Some(pill.line);
+                                        let is_loading = pill.is_loading;
+                                        let is_inspected =
+                                            !is_loading && inspected_line == Some(pill.line);
                                         let line = pill.line;
-                                        let (bg, fg) = if pill.is_error {
+                                        let (bg, fg) = if is_loading {
+                                            (theme::paper_2(), theme::muted())
+                                        } else if pill.is_error {
                                             (theme::tint_clay(), theme::clay_ink())
                                         } else {
                                             (theme::tint_moss(), theme::ink())
@@ -1171,23 +1204,34 @@ impl Editor {
                                             .child(
                                                 div()
                                                     .id(("ann-pill", idx))
-                                                    .cursor_pointer()
                                                     .bg(bg)
-                                                    .when(is_inspected, |s| {
-                                                        s.border_1().border_color(theme::accent())
+                                                    .when(is_loading, |s| {
+                                                        s.border_1()
+                                                            .border_color(theme::rule())
+                                                            .font_normal()
                                                     })
-                                                    .hover(|s| s.bg(theme::paper_3()))
+                                                    .when(!is_loading, |s| {
+                                                        s.cursor_pointer()
+                                                            .font_semibold()
+                                                            .hover(|s| s.bg(theme::paper_3()))
+                                                            .when(is_inspected, |s| {
+                                                                s.border_1()
+                                                                    .border_color(theme::accent())
+                                                            })
+                                                    })
                                                     .rounded(px(theme::RADIUS_SM))
                                                     .px_2()
                                                     .py_0p5()
                                                     .text_xs()
-                                                    .font_semibold()
                                                     .text_color(fg)
                                                     .whitespace_nowrap()
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(move |this, _, _, cx| {
                                                             cx.stop_propagation();
+                                                            if is_loading {
+                                                                return;
+                                                            }
                                                             if this.inspected_annotation
                                                                 == Some(line)
                                                             {
@@ -1862,7 +1906,7 @@ mod tests {
             },
         ];
 
-        let rows = merged_annotations(note, &ai_calcs);
+        let rows = merged_annotations(note, &ai_calcs, &HashMap::new(), false);
         assert_eq!(rows.len(), 3);
 
         // Line 0: deterministic wins.
@@ -1902,17 +1946,55 @@ mod tests {
         }];
 
         let initial = "Coffee: 30\nTaxi: 40\nTrip subtotal:";
-        let rows_initial = merged_annotations(initial, &ai_calcs);
+        let snapshots = capture_line_snapshots(initial, &ai_calcs);
+        let rows_initial = merged_annotations(initial, &ai_calcs, &snapshots, false);
         assert_eq!(rows_initial.len(), 1);
         assert_eq!(rows_initial[0].line, 2);
         assert_eq!(rows_initial[0].display, "$70 USD");
         assert!(rows_initial[0].is_ai);
+        assert!(!rows_initial[0].is_loading);
 
         let edited = "Coffee: 50\nTaxi: 65\nTrip subtotal:";
-        let rows_edited = merged_annotations(edited, &ai_calcs);
+        let rows_edited = merged_annotations(edited, &ai_calcs, &snapshots, true);
         assert_eq!(rows_edited.len(), 1);
         assert_eq!(rows_edited[0].line, 2);
         assert_eq!(rows_edited[0].display, "$115 USD");
         assert!(rows_edited[0].is_ai);
+        assert!(!rows_edited[0].is_loading);
+    }
+
+    #[test]
+    fn stale_ai_inline_calc_without_extraction_rules_shows_loading_or_hides() {
+        let ai_calcs = vec![CompiledInlineCalc {
+            line: 0,
+            formula: "4 × 3000".into(),
+            display: "12.000".into(),
+            value: Some(12000.0),
+            extraction_rules: vec![],
+            expr: None,
+        }];
+
+        let initial = "Si la calculadora muestra 4 peras a 3000, el total seria";
+        let snapshots = capture_line_snapshots(initial, &ai_calcs);
+
+        // Unchanged line shows the cached AI result.
+        let rows_initial = merged_annotations(initial, &ai_calcs, &snapshots, false);
+        assert_eq!(rows_initial.len(), 1);
+        assert_eq!(rows_initial[0].display, "12.000");
+        assert!(rows_initial[0].is_ai);
+        assert!(!rows_initial[0].is_loading);
+
+        // Edited line while AI is pending shows live loading state instead of stale result.
+        let edited = "Si la calculadora muestra 6 peras a 3000, el total seria";
+        let rows_loading = merged_annotations(edited, &ai_calcs, &snapshots, true);
+        assert_eq!(rows_loading.len(), 1);
+        assert_eq!(rows_loading[0].line, 0);
+        assert_eq!(rows_loading[0].display, "Updating…");
+        assert!(rows_loading[0].is_ai);
+        assert!(rows_loading[0].is_loading);
+
+        // Edited line when AI is not pending hides the stale result.
+        let rows_hidden = merged_annotations(edited, &ai_calcs, &snapshots, false);
+        assert!(rows_hidden.is_empty());
     }
 }

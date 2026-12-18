@@ -526,6 +526,7 @@ pub struct AnnotationRow {
     pub is_error: bool,
     pub ends_with_equals: bool,
     pub is_ai: bool,
+    pub is_loading: bool,
 }
 
 fn line_ends_with_prompt(line_text: &str) -> bool {
@@ -559,12 +560,35 @@ pub fn annotations(text: &str) -> Vec<AnnotationRow> {
                 is_error: annotation.error.is_some(),
                 ends_with_equals,
                 is_ai: false,
+                is_loading: false,
             })
         })
         .collect()
 }
 
-pub fn merged_annotations(text: &str, ai_calcs: &[CompiledInlineCalc]) -> Vec<AnnotationRow> {
+pub fn capture_line_snapshots(
+    text: &str,
+    ai_calcs: &[CompiledInlineCalc],
+) -> HashMap<usize, String> {
+    let lines: Vec<&str> = text
+        .split_inclusive('\n')
+        .map(|raw| raw.trim_end_matches(['\r', '\n']).trim())
+        .collect();
+    let mut snapshots = HashMap::with_capacity(ai_calcs.len());
+    for calc in ai_calcs {
+        if let Some(&line_text) = lines.get(calc.line) {
+            snapshots.insert(calc.line, line_text.to_owned());
+        }
+    }
+    snapshots
+}
+
+pub fn merged_annotations(
+    text: &str,
+    ai_calcs: &[CompiledInlineCalc],
+    snapshots: &HashMap<usize, String>,
+    ai_pending: bool,
+) -> Vec<AnnotationRow> {
     let mut rows = annotations(text);
     if ai_calcs.is_empty() {
         return rows;
@@ -591,9 +615,24 @@ pub fn merged_annotations(text: &str, ai_calcs: &[CompiledInlineCalc]) -> Vec<An
         if trimmed_line.is_empty() {
             continue;
         }
+        let current_trimmed = trimmed_line.trim();
+        let line_changed = snapshots
+            .get(&calc.line)
+            .is_some_and(|snapshot| snapshot != current_trimmed);
+        let (display, is_loading) = if line_changed && calc.extraction_rules.is_empty() {
+            if ai_pending {
+                ("Updating…".to_owned(), true)
+            } else {
+                continue;
+            }
+        } else {
+            (
+                evaluate_inline_calc(text, calc).unwrap_or_else(|| calc.display.clone()),
+                false,
+            )
+        };
         let anchor_byte = line_start + trimmed_line.len();
         let ends_with_equals = trimmed_line.ends_with('=') || line_ends_with_prompt(trimmed_line);
-        let display = evaluate_inline_calc(text, calc).unwrap_or_else(|| calc.display.clone());
         covered.insert(calc.line);
         rows.push(AnnotationRow {
             line: calc.line,
@@ -603,6 +642,7 @@ pub fn merged_annotations(text: &str, ai_calcs: &[CompiledInlineCalc]) -> Vec<An
             is_error: false,
             ends_with_equals,
             is_ai: true,
+            is_loading,
         });
     }
     rows.sort_by_key(|row| row.line);
