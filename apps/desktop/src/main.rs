@@ -62,6 +62,7 @@ impl Editor {
     fn save(&mut self, cx: &App) -> Result<(), Box<dyn Error>> {
         let updated = Note {
             id: self.note.id,
+            title: self.note.title.clone(),
             markdown: self.input.read(cx).value().to_string(),
             sync: SyncMeta {
                 revision: self
@@ -74,6 +75,7 @@ impl Editor {
                     .duration_since(UNIX_EPOCH)?
                     .as_millis()
                     .try_into()?,
+                ..self.note.sync
             },
         };
         self.store.save(&updated)?;
@@ -126,7 +128,7 @@ impl Render for Editor {
                             .child("Inline annotations")
                             .children(self.annotations.iter().filter_map(|annotation| {
                                 let expression = text.get(annotation.source_bytes.clone())?;
-                                Some(div().child(format!("{expression} = {}", annotation.value)))
+                                Some(div().child(format!("{expression} = {}", annotation.display)))
                             })),
                     ),
             )
@@ -168,10 +170,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(id) => store.get(id)?.ok_or("Note not found")?,
         None => Note {
             id: NoteId(uuid::Uuid::new_v4()),
+            title: String::new(),
             markdown: "2 + 3 * 4 =".into(),
             sync: SyncMeta {
                 revision: 0,
                 modified_at_ms: 0,
+                created_at_ms: 0,
+                deleted: false,
             },
         },
     };

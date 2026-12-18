@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{collections::BTreeMap, fmt, ops::Range};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -13,49 +13,258 @@ impl NoteId {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ViewSpecId(pub Uuid);
+
+impl ViewSpecId {
+    pub const fn from_u128(value: u128) -> Self {
+        Self(Uuid::from_u128(value))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     pub id: NoteId,
+    pub title: String,
     pub markdown: String,
     pub sync: SyncMeta,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SyncMeta {
     pub revision: i64,
     pub modified_at_ms: i64,
+    pub created_at_ms: i64,
+    pub deleted: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InlineAnnotation {
+    /// UTF-8 byte offsets in the source note.
     pub source_bytes: Range<usize>,
-    pub value: f64,
+    /// Zero-based source line.
+    pub line: usize,
+    pub expression: String,
+    pub display: String,
+    pub value: Option<f64>,
+    pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Suggestion {
+    pub id: String,
     pub label: String,
+    pub description: String,
+    /// UTF-8 byte offsets in the source note.
+    pub source_selection: Option<Range<usize>>,
     pub view: ViewSpec,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ViewSpec {
+    pub id: ViewSpecId,
+    pub source_note: NoteId,
     pub label: String,
+    pub pinned: bool,
+    pub referenced_notes: Vec<NoteId>,
+    pub extraction_rules: Vec<ExtractionRule>,
+    pub drift_signature: String,
     pub primitive: ViewPrimitive,
+    pub controls_state: BTreeMap<String, ControlValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ExtractionRule {
+    KeyValueNumbers {
+        pattern: String,
+        output_var: String,
+    },
+    LineItems {
+        pattern: String,
+        fields: Vec<String>,
+        output_var: String,
+    },
+    TableRows {
+        columns: Vec<String>,
+        output_var: String,
+    },
+    NoteReference {
+        note_id: NoteId,
+        alias: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ViewPrimitive {
-    Metric { value: Expr },
-    List { items: Vec<Expr> },
+    Stack {
+        direction: LayoutDirection,
+        children: Vec<ViewPrimitive>,
+    },
+    Metric {
+        label: String,
+        value: Expr,
+        unit: Option<String>,
+    },
+    GroupedList {
+        group_by: String,
+        sort_by: Option<String>,
+        descending: bool,
+        items: Expr,
+    },
+    Table {
+        columns: Vec<TableColumn>,
+        rows: Expr,
+        sort_by: Option<String>,
+        descending: bool,
+    },
+    Checklist {
+        items: Expr,
+    },
+    SimpleChart {
+        kind: ChartKind,
+        title: String,
+        x_field: String,
+        y_field: String,
+        data: Expr,
+    },
+    FilterBar {
+        target_var: String,
+        placeholder: String,
+    },
+    Slider {
+        id: String,
+        label: String,
+        min: f64,
+        max: f64,
+        step: f64,
+        default_value: f64,
+    },
+    Button {
+        id: String,
+        label: String,
+        action: ButtonAction,
+    },
+    Select {
+        id: String,
+        label: String,
+        options: Vec<String>,
+        default_value: String,
+    },
+    Checkbox {
+        id: String,
+        label: String,
+        default_value: bool,
+    },
+    RadioGroup {
+        id: String,
+        label: String,
+        options: Vec<String>,
+        default_value: String,
+    },
+    TextInput {
+        id: String,
+        label: String,
+        placeholder: String,
+        default_value: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LayoutDirection {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TableColumn {
+    pub field: String,
+    pub label: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ChartKind {
+    Bar,
+    Line,
+    Pie,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ButtonAction {
+    Recompile,
+    ApplyToNote,
+    ResetControls,
+    SetControl {
+        control_id: String,
+        value: ControlValue,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ControlValue {
+    Text(String),
+    Number(f64),
+    Bool(bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Expr {
     Text(String),
     Number(f64),
+    Bool(bool),
+    Var(String),
+    Control(String),
     NoteText(NoteId),
+    NoteVar {
+        note_id: NoteId,
+        var: String,
+    },
     Add(Box<Expr>, Box<Expr>),
+    Sub(Box<Expr>, Box<Expr>),
+    Mul(Box<Expr>, Box<Expr>),
+    Div(Box<Expr>, Box<Expr>),
+    Neg(Box<Expr>),
+    Sum(Box<Expr>),
+    Avg(Box<Expr>),
+    Min(Box<Expr>),
+    Max(Box<Expr>),
+    Count(Box<Expr>),
+    Filter {
+        input: Box<Expr>,
+        field: String,
+        op: CompareOp,
+        value: Box<Expr>,
+    },
+    SortBy {
+        input: Box<Expr>,
+        field: String,
+        descending: bool,
+    },
+    GroupBy {
+        input: Box<Expr>,
+        field: String,
+    },
+    If {
+        cond: Box<Expr>,
+        then_branch: Box<Expr>,
+        else_branch: Box<Expr>,
+    },
+    Compare {
+        left: Box<Expr>,
+        op: CompareOp,
+        right: Box<Expr>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Contains,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,28 +273,78 @@ pub struct DependencyEdge {
     pub dependency: NoteId,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum TaskCategory {
     Suggestion,
     ViewCompilation,
+    DriftRecompilation,
+    ViewRefinement,
+    NoteDisambiguation,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CloudProviderKind {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    OpenAiCompatible,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ProviderConfig {
     CloudByok {
+        kind: CloudProviderKind,
         endpoint: String,
-        key_reference: String,
+        model: String,
+        api_key_env: String,
+        /// Serialized with this configuration; prefer the environment reference.
+        inline_api_key: Option<String>,
     },
     Ollama {
         endpoint: String,
+        model: String,
+        #[serde(default)]
+        enabled: bool,
     },
-    DesktopCli(DesktopCli),
+    DesktopCli {
+        cli: DesktopCli,
+        model: Option<String>,
+        extra_args: Vec<String>,
+    },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Endpoints, inline keys, and CLI arguments may contain credentials.
+        let variant = match self {
+            Self::CloudByok { .. } => "CloudByok",
+            Self::Ollama { .. } => "Ollama",
+            Self::DesktopCli { .. } => "DesktopCli",
+        };
+        f.debug_struct(variant).finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DesktopCli {
     Claude,
     Codex,
     Grok,
     OpenCode,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AiRoutingConfig {
+    #[serde(default)]
+    pub routes: BTreeMap<TaskCategory, ProviderConfig>,
+    pub default_provider: Option<ProviderConfig>,
+}
+
+impl AiRoutingConfig {
+    /// Returns the configured provider; adapters must still enforce platform and opt-in rules.
+    pub fn route(&self, category: TaskCategory) -> Option<&ProviderConfig> {
+        self.routes
+            .get(&category)
+            .or(self.default_provider.as_ref())
+    }
 }

@@ -82,10 +82,14 @@ impl NoteStore for SqliteNoteStore {
                 |row| {
                     Ok(Note {
                         id,
+                        // shortcut: Phase 0 rows lack MVP metadata, populate it when the schema is upgraded.
+                        title: String::new(),
                         markdown: row.get(0)?,
                         sync: SyncMeta {
                             revision: row.get(1)?,
                             modified_at_ms: row.get(2)?,
+                            created_at_ms: 0,
+                            deleted: false,
                         },
                     })
                 },

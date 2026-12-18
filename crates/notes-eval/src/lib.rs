@@ -4,7 +4,7 @@ use notes_domain::InlineAnnotation;
 pub fn annotate(source: &str) -> Vec<InlineAnnotation> {
     let mut annotations = Vec::new();
     let mut offset = 0;
-    for line in source.split_inclusive('\n') {
+    for (line_index, line) in source.split_inclusive('\n').enumerate() {
         if let Some(prefix) = line.trim_end().strip_suffix('=') {
             let expression = prefix.trim();
             let start = offset + prefix.len() - prefix.trim_start().len();
@@ -17,7 +17,11 @@ pub fn annotate(source: &str) -> Vec<InlineAnnotation> {
                 {
                     annotations.push(InlineAnnotation {
                         source_bytes: start..start + expression.len(),
-                        value,
+                        line: line_index,
+                        expression: expression.to_owned(),
+                        display: value.to_string(),
+                        value: Some(value),
+                        error: None,
                     });
                 }
             }
