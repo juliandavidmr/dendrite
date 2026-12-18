@@ -13,11 +13,16 @@ type Calculation = Result<f64, EvalError>;
 struct NumberStyle {
     currency: Option<char>,
     thousands_sep: Option<char>,
+    suffix: Option<&'static str>,
 }
 
 impl NumberStyle {
     fn is_styled(self) -> bool {
-        self.currency.is_some() || self.thousands_sep.is_some()
+        self.currency.is_some() || self.thousands_sep.is_some() || self.suffix.is_some()
+    }
+
+    fn has_currency(self) -> bool {
+        self.currency.is_some() || self.suffix.is_some()
     }
 
     fn merge(&mut self, other: Self) {
@@ -26,6 +31,9 @@ impl NumberStyle {
         }
         if self.thousands_sep.is_none() {
             self.thousands_sep = other.thousands_sep;
+        }
+        if self.suffix.is_none() {
+            self.suffix = other.suffix;
         }
     }
 }
@@ -464,6 +472,7 @@ fn parse_styled_number(s: &str) -> Option<(StyledNumber, usize)> {
                 style: NumberStyle {
                     currency,
                     thousands_sep: Some('.'),
+                    suffix: None,
                 },
             },
             prefix_len + num_len,
@@ -478,6 +487,7 @@ fn parse_styled_number(s: &str) -> Option<(StyledNumber, usize)> {
                 style: NumberStyle {
                     currency,
                     thousands_sep: Some(','),
+                    suffix: None,
                 },
             },
             prefix_len + num_len,
@@ -510,6 +520,7 @@ fn parse_styled_number(s: &str) -> Option<(StyledNumber, usize)> {
             style: NumberStyle {
                 currency,
                 thousands_sep: None,
+                suffix: None,
             },
         },
         prefix_len + i,
@@ -634,6 +645,10 @@ fn format_styled_number(value: f64, style: NumberStyle) -> String {
         out.push(decimal_sep);
         out.push_str(&frac);
     }
+    if let Some(suffix) = style.suffix {
+        out.push(' ');
+        out.push_str(suffix);
+    }
     out
 }
 
@@ -744,7 +759,191 @@ fn tokenize_prose(text: &str) -> Vec<ProseToken> {
         tokens.push(ProseToken::Word(trimmed.to_lowercase()));
     }
 
-    tokens
+    fold_trailing_currencies(tokens)
+}
+
+fn match_trailing_currency(
+    word: &str,
+    next: Option<&ProseToken>,
+) -> Option<(NumberStyle, usize)> {
+    match word {
+        "peso" | "pesos" => {
+            if let Some(ProseToken::Word(nat)) = next {
+                let nat_style = match nat.as_str() {
+                    "colombiano" | "colombianos" => Some(NumberStyle {
+                        currency: Some('$'),
+                        thousands_sep: Some('.'),
+                        suffix: Some("COP"),
+                    }),
+                    "mexicano" | "mexicanos" => Some(NumberStyle {
+                        currency: Some('$'),
+                        thousands_sep: Some(','),
+                        suffix: Some("MXN"),
+                    }),
+                    "argentino" | "argentinos" => Some(NumberStyle {
+                        currency: Some('$'),
+                        thousands_sep: Some('.'),
+                        suffix: Some("ARS"),
+                    }),
+                    "chileno" | "chilenos" => Some(NumberStyle {
+                        currency: Some('$'),
+                        thousands_sep: Some('.'),
+                        suffix: Some("CLP"),
+                    }),
+                    "uruguayo" | "uruguayos" => Some(NumberStyle {
+                        currency: Some('$'),
+                        thousands_sep: Some('.'),
+                        suffix: Some("UYU"),
+                    }),
+                    _ => None,
+                };
+                if let Some(style) = nat_style {
+                    return Some((style, 2));
+                }
+            }
+            Some((
+                NumberStyle {
+                    currency: Some('$'),
+                    thousands_sep: Some('.'),
+                    suffix: None,
+                },
+                1,
+            ))
+        }
+        "cop" => Some((
+            NumberStyle {
+                currency: Some('$'),
+                thousands_sep: Some('.'),
+                suffix: Some("COP"),
+            },
+            1,
+        )),
+        "ars" => Some((
+            NumberStyle {
+                currency: Some('$'),
+                thousands_sep: Some('.'),
+                suffix: Some("ARS"),
+            },
+            1,
+        )),
+        "clp" => Some((
+            NumberStyle {
+                currency: Some('$'),
+                thousands_sep: Some('.'),
+                suffix: Some("CLP"),
+            },
+            1,
+        )),
+        "uyu" => Some((
+            NumberStyle {
+                currency: Some('$'),
+                thousands_sep: Some('.'),
+                suffix: Some("UYU"),
+            },
+            1,
+        )),
+        "mxn" => Some((
+            NumberStyle {
+                currency: Some('$'),
+                thousands_sep: Some(','),
+                suffix: Some("MXN"),
+            },
+            1,
+        )),
+        "usd" => Some((
+            NumberStyle {
+                currency: Some('$'),
+                thousands_sep: Some(','),
+                suffix: Some("USD"),
+            },
+            1,
+        )),
+        "eur" => Some((
+            NumberStyle {
+                currency: Some('€'),
+                thousands_sep: Some('.'),
+                suffix: Some("EUR"),
+            },
+            1,
+        )),
+        "gbp" => Some((
+            NumberStyle {
+                currency: Some('£'),
+                thousands_sep: Some(','),
+                suffix: Some("GBP"),
+            },
+            1,
+        )),
+        "pen" | "sol" | "soles" => Some((
+            NumberStyle {
+                currency: None,
+                thousands_sep: Some(','),
+                suffix: Some("PEN"),
+            },
+            1,
+        )),
+        "brl" | "real" | "reales" => Some((
+            NumberStyle {
+                currency: None,
+                thousands_sep: Some('.'),
+                suffix: Some("BRL"),
+            },
+            1,
+        )),
+        "dolar" | "dólar" | "dolares" | "dólares" | "dollar" | "dollars" => Some((
+            NumberStyle {
+                currency: Some('$'),
+                thousands_sep: Some(','),
+                suffix: None,
+            },
+            1,
+        )),
+        "euro" | "euros" => Some((
+            NumberStyle {
+                currency: Some('€'),
+                thousands_sep: Some('.'),
+                suffix: None,
+            },
+            1,
+        )),
+        "libra" | "libras" | "pound" | "pounds" => Some((
+            NumberStyle {
+                currency: Some('£'),
+                thousands_sep: Some(','),
+                suffix: None,
+            },
+            1,
+        )),
+        _ => None,
+    }
+}
+
+fn fold_trailing_currencies(tokens: Vec<ProseToken>) -> Vec<ProseToken> {
+    let mut folded = Vec::with_capacity(tokens.len());
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if let ProseToken::Number {
+            value,
+            mut style,
+            is_percent: false,
+        } = tokens[idx]
+            && let Some(ProseToken::Word(word)) = tokens.get(idx + 1)
+            && let Some((trailing_style, consumed)) =
+                match_trailing_currency(word, tokens.get(idx + 2))
+        {
+            style.merge(trailing_style);
+            folded.push(ProseToken::Number {
+                value,
+                style,
+                is_percent: false,
+            });
+            idx += 1 + consumed;
+            continue;
+        }
+        folded.push(tokens[idx].clone());
+        idx += 1;
+    }
+    folded
 }
 
 fn is_price_preposition(token: &ProseToken) -> bool {
@@ -1040,7 +1239,7 @@ fn parse_prose_calculation(text: &str) -> Option<ProseCalc> {
             is_percent: false,
         } = &tokens[i]
             && *qty > 0.0
-            && qty_style.currency.is_none()
+            && !qty_style.has_currency()
         {
             let mut matched_qty_price = None;
             for words in 1..=4usize {
@@ -1101,7 +1300,7 @@ fn parse_prose_calculation(text: &str) -> Option<ProseCalc> {
             style: amt_style,
             is_percent: false,
         } = &tokens[i]
-            && amt_style.currency.is_some()
+            && amt_style.has_currency()
         {
             style.merge(*amt_style);
             formula = format_styled_number(*amt, *amt_style);

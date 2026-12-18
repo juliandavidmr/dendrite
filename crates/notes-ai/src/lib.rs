@@ -151,8 +151,13 @@ impl<T: HttpTransport> AiProvider for AiRouter<T> {
                 cli,
                 model,
                 extra_args,
-            }) => DesktopCliProvider::new(*cli, model.clone(), extra_args.clone(), ProcessRunner)
-                .complete(request),
+            }) => DesktopCliProvider::new(
+                *cli,
+                model.clone(),
+                extra_args.clone(),
+                ProcessRunner::default(),
+            )
+            .complete(request),
             #[cfg(target_arch = "wasm32")]
             Some(ProviderConfig::DesktopCli { .. }) => Err(AiError::UnsupportedPlatform),
             None => MockAiProvider.complete(request),

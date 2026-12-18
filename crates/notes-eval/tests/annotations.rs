@@ -107,3 +107,30 @@ fn handles_tax_tip_coupons_and_ignores_ordinary_prose() {
     let ordinary_prose = "I have 3 cats and 2 dogs.\nMeeting on 2026-12-17 at 3pm.\nTengo 2 casas de 3 pisos.\nCompré algo de $80.000.";
     assert!(annotate(ordinary_prose).is_empty());
 }
+
+#[test]
+fn infers_prose_calculation_with_trailing_currency_words() {
+    let source = "Compre 4 manzanas a 3000 pesos colombianos, el total a pagar es:";
+    let result = annotate(source);
+    assert_eq!(result.len(), 1);
+    let ann = &result[0];
+    assert_eq!(ann.line, 0);
+    assert_eq!(&source[ann.source_bytes.clone()], source);
+    assert_eq!(ann.value, Some(12_000.0));
+    assert!(ann.display.contains("12.000"), "display was: {}", ann.display);
+    assert_eq!(ann.display, "$12.000 COP");
+    assert!(ann.expression.contains('4'));
+    assert!(
+        ann.expression.contains("3.000") || ann.expression.contains("3000"),
+        "expression was: {}",
+        ann.expression
+    );
+    assert_eq!(ann.error, None);
+
+    let with_discount = "Compre 4 manzanas a 3000 pesos colombianos con 10% de descuento";
+    let discount_result = annotate(with_discount);
+    assert_eq!(discount_result.len(), 1);
+    let discount_ann = &discount_result[0];
+    assert_eq!(discount_ann.value, Some(10_800.0));
+    assert_eq!(discount_ann.display, "$10.800 COP");
+}

@@ -262,7 +262,7 @@ fn desktop_cli_uses_literal_arguments_and_identifies_missing_binary() {
 #[test]
 fn process_runner_includes_concise_single_line_stderr_excerpt_on_failure() {
     let long_err = format!("  line one\n  line two {}  ", "x".repeat(220));
-    let err = ProcessRunner
+    let err = ProcessRunner::default()
         .run(
             "sh",
             &[
@@ -276,4 +276,24 @@ fn process_runner_includes_concise_single_line_stderr_excerpt_on_failure() {
     assert!(message.contains("line one line two"));
     let (_, excerpt) = message.split_once("): ").expect("excerpt after status");
     assert_eq!(excerpt.chars().count(), 160);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[test]
+fn process_runner_times_out_and_kills_stalled_child() {
+    use std::{
+        io,
+        time::{Duration, Instant},
+    };
+
+    let start = Instant::now();
+    let err = ProcessRunner::with_timeout(Duration::from_millis(150))
+        .run("sh", &["-c".into(), "sleep 5".into()])
+        .unwrap_err();
+    let elapsed = start.elapsed();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "timed out too slowly: {elapsed:?}"
+    );
 }

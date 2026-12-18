@@ -1,11 +1,15 @@
 use std::{
-    io,
+    io::{self, Read},
     process::{Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 use crate::{AiError, AiProvider, AiRequest, AiResponse, DesktopCli, http::completion};
 
 const MAX_STDERR_EXCERPT_CHARS: usize = 160;
+const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(20);
+const CLI_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 fn format_cli_failure(status: ExitStatus, stderr: &[u8]) -> io::Error {
     let single_line = String::from_utf8_lossy(stderr)
@@ -33,7 +37,24 @@ where
     }
 }
 
-pub struct ProcessRunner;
+#[derive(Clone, Copy, Debug)]
+pub struct ProcessRunner {
+    timeout: Duration,
+}
+
+impl Default for ProcessRunner {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_CLI_TIMEOUT,
+        }
+    }
+}
+
+impl ProcessRunner {
+    pub const fn with_timeout(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+}
 
 impl CommandRunner for ProcessRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<String> {
@@ -41,11 +62,52 @@ impl CommandRunner for ProcessRunner {
         if program == "opencode" {
             command.env("OPENCODE_PERMISSION", r#""deny""#);
         }
-        let output = command.args(args).stdin(Stdio::null()).output()?;
-        if !output.status.success() {
-            return Err(format_cli_failure(output.status, &output.stderr));
+        let mut child = command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait()? {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "AI CLI timed out"));
+                }
+                None => thread::sleep(CLI_POLL_INTERVAL),
+            }
+        };
+
+        let stdout = stdout_handle
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+
+        if !status.success() {
+            return Err(format_cli_failure(status, &stderr));
         }
-        String::from_utf8(output.stdout).map_err(io::Error::other)
+        String::from_utf8(stdout).map_err(io::Error::other)
     }
 }
 

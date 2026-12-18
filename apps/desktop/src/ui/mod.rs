@@ -311,14 +311,23 @@ impl Editor {
                 .await;
             let _ = this.update_in(cx, |editor, _, cx| {
                 editor.suggest_busy = false;
+                editor.suggest_job = None;
                 let matches = editor
                     .state
                     .note
                     .as_ref()
                     .is_some_and(|n| n.id == note_id && n.markdown == note_markdown);
-                if matches && let Ok(JobResult::Suggestions(suggestions)) = result {
-                    editor.ai_suggestions = suggestions;
-                    editor.last_suggested = Some((note_id, note_markdown));
+                if matches {
+                    match result {
+                        Ok(JobResult::Suggestions(suggestions)) => {
+                            editor.ai_suggestions = suggestions;
+                            editor.last_suggested = Some((note_id, note_markdown));
+                        }
+                        Err(_) => {
+                            editor.last_suggested = Some((note_id, note_markdown));
+                        }
+                        Ok(_) => {}
+                    }
                 }
                 cx.notify();
             });
@@ -1327,12 +1336,22 @@ impl Editor {
                         }))
                         .when(self.suggest_busy, |row| {
                             row.child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .text_xs()
-                                    .text_color(theme::muted())
-                                    .child("Thinking…"),
+                                Button::new("cancel-suggest")
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .cursor_pointer()
+                                    .tooltip("Cancel AI analysis")
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::muted())
+                                            .child("Thinking…  ×"),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_suggest_job();
+                                        cx.notify();
+                                    })),
                             )
                         }),
                 );
