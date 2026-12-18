@@ -34,6 +34,13 @@ CREATE TABLE app_settings (
     value_json TEXT NOT NULL CHECK (json_valid(value_json))
 );
 
+CREATE TABLE IF NOT EXISTS note_ai_cache (
+    note_id TEXT PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
+    source_markdown TEXT NOT NULL,
+    analysis_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
 CREATE VIRTUAL TABLE notes_fts USING fts5(title, markdown);
 
 CREATE TRIGGER notes_insert AFTER INSERT ON notes WHEN new.deleted = 0 BEGIN

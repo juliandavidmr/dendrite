@@ -10,7 +10,7 @@ use std::{
 use notes_ai::{AiRouter, CurlTransport, MockProvider, ViewSpecCompiler};
 use notes_domain::{
     AiRoutingConfig, CompiledInlineCalc, ControlValue, InlineCalcKind, Note, NoteId,
-    ProviderConfig, Suggestion, ViewSpec, ViewSpecId,
+    ProactiveAnalysis, ProviderConfig, Suggestion, ViewSpec, ViewSpecId,
 };
 use notes_eval::{
     EvalContext, EvalValue, EvaluatedView, annotate, detect_drift, detect_suggestion_opportunities,
@@ -497,6 +497,25 @@ impl Desktop {
             return Err("The export path must end in .md".into());
         }
         Ok(self.store.export_note_markdown(id, path, false)?)
+    }
+
+    pub fn save_ai_cache(
+        &mut self,
+        note_id: NoteId,
+        source_markdown: &str,
+        analysis: &ProactiveAnalysis,
+    ) -> Result<()> {
+        self.store
+            .save_ai_cache(note_id, source_markdown, analysis)?;
+        Ok(())
+    }
+
+    pub fn load_ai_cache(
+        &self,
+        note_id: NoteId,
+        expected_markdown: &str,
+    ) -> Result<Option<ProactiveAnalysis>> {
+        Ok(self.store.load_ai_cache(note_id, expected_markdown)?)
     }
 
     pub fn save_settings(&mut self, config: AiRoutingConfig) -> Result<()> {

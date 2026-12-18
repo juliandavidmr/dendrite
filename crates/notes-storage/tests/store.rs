@@ -364,3 +364,134 @@ fn fts_prefers_title_hits_and_survives_vacuum_after_a_delete() {
         assert!(store.search_notes(query, 5).is_ok(), "{query:?}");
     }
 }
+
+#[test]
+fn ai_cache_persists_across_reopen_invalidates_on_edit_and_keeps_markdown_export_clean() {
+    use notes_domain::{
+        CompiledInlineCalc, ExtractionRule, InlineCalcKind, ProactiveAnalysis, Suggestion,
+    };
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join("ai-cache.sqlite");
+    let markdown = "Coffee: 30\nTaxi: 40\nTrip subtotal:";
+
+    let mut store = SqliteNoteStore::open(&path).unwrap();
+    let note = store.create_note("Trip", markdown).unwrap();
+    assert_eq!(store.load_ai_cache(note.id, markdown).unwrap(), None);
+
+    let analysis = ProactiveAnalysis {
+        inline_calcs: vec![
+            CompiledInlineCalc {
+                line: 2,
+                kind: InlineCalcKind::Projection,
+                formula: "Sum of all items".into(),
+                display: "$70 USD".into(),
+                value: Some(70.0),
+                extraction_rules: vec![ExtractionRule::KeyValueNumbers {
+                    pattern: String::new(),
+                    output_var: "items".into(),
+                }],
+                expr: Some(Expr::Sum(Box::new(Expr::Var("items".into())))),
+            },
+            CompiledInlineCalc {
+                line: 0,
+                kind: InlineCalcKind::Notice,
+                formula: "Daily caffeine budget".into(),
+                display: "Within budget".into(),
+                value: None,
+                extraction_rules: vec![],
+                expr: None,
+            },
+        ],
+        suggestions: vec![Suggestion {
+            id: "trip-summary".into(),
+            label: "Trip Summary".into(),
+            description: "Track expenses".into(),
+            source_selection: Some(0..10),
+            view: sample_view(note.id),
+        }],
+    };
+    store.save_ai_cache(note.id, markdown, &analysis).unwrap();
+    drop(store);
+
+    // Reopen file-backed SQLite DB and verify exact round-trip.
+    let reopened = SqliteNoteStore::open(&path).unwrap();
+    assert_eq!(
+        reopened.load_ai_cache(note.id, markdown).unwrap(),
+        Some(analysis.clone())
+    );
+
+    // Changing markdown invalidates the cached result.
+    assert_eq!(
+        reopened
+            .load_ai_cache(note.id, "Coffee: 35\nTaxi: 40\nTrip subtotal:")
+            .unwrap(),
+        None
+    );
+
+    // Markdown exports remain 100% pure source Markdown untouched by AI cache.
+    let single = scratch.0.join("trip.md");
+    reopened
+        .export_note_markdown(note.id, &single, true)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&single).unwrap(), markdown);
+    let export_dir = scratch.0.join("exports");
+    let exported = reopened.export_all_markdown(&export_dir).unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(std::fs::read_to_string(&exported[0]).unwrap(), markdown);
+
+    // Corrupt JSON returns Ok(None) cleanly without crashing.
+    drop(reopened);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE note_ai_cache SET analysis_json = 'not valid json' WHERE note_id = ?1",
+            [note.id.0.to_string()],
+        )
+        .unwrap();
+    }
+    let mut reopened = SqliteNoteStore::open(&path).unwrap();
+    assert_eq!(reopened.load_ai_cache(note.id, markdown).unwrap(), None);
+
+    // Re-save, then soft delete clears the cache.
+    reopened
+        .save_ai_cache(note.id, markdown, &analysis)
+        .unwrap();
+    assert_eq!(
+        reopened.load_ai_cache(note.id, markdown).unwrap(),
+        Some(analysis)
+    );
+    reopened.soft_delete_note(note.id).unwrap();
+    assert_eq!(reopened.load_ai_cache(note.id, markdown).unwrap(), None);
+}
+
+#[test]
+fn migrates_existing_v1_database_without_note_ai_cache_table() {
+    use notes_domain::ProactiveAnalysis;
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join("v1-legacy.sqlite");
+    let mut store = SqliteNoteStore::open(&path).unwrap();
+    let note = store.create_note("Existing", "Hello world").unwrap();
+    drop(store);
+
+    // Simulate an older v1 DB created before note_ai_cache existed.
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("DROP TABLE note_ai_cache;").unwrap();
+    }
+
+    let mut migrated = SqliteNoteStore::open(&path).unwrap();
+    assert_eq!(
+        migrated.load_ai_cache(note.id, "Hello world").unwrap(),
+        None
+    );
+    let empty = ProactiveAnalysis::default();
+    migrated
+        .save_ai_cache(note.id, "Hello world", &empty)
+        .unwrap();
+    assert_eq!(
+        migrated.load_ai_cache(note.id, "Hello world").unwrap(),
+        Some(empty)
+    );
+}

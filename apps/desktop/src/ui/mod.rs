@@ -233,6 +233,14 @@ impl Editor {
             .as_ref()
             .map(|note| note.markdown.clone())
             .unwrap_or_default();
+        if let Some(note) = self.state.note.as_ref()
+            && let Ok(Some(analysis)) = self.state.load_ai_cache(note.id, &note.markdown)
+        {
+            self.ai_calc_snapshots = capture_line_snapshots(&note.markdown, &analysis.inline_calcs);
+            self.ai_inline_calcs = analysis.inline_calcs;
+            self.ai_suggestions = analysis.suggestions;
+            self.last_suggested = Some((note.id, note.markdown.clone()));
+        }
         self.input.update(cx, |input, cx| {
             input.set_value(text, window, cx);
             input.focus(window, cx);
@@ -332,6 +340,9 @@ impl Editor {
                 if matches {
                     match result {
                         Ok(JobResult::Analysis(analysis)) => {
+                            let _ = editor
+                                .state
+                                .save_ai_cache(note_id, &note_markdown, &analysis);
                             editor.ai_calc_snapshots =
                                 capture_line_snapshots(&note_markdown, &analysis.inline_calcs);
                             editor.ai_suggestions = analysis.suggestions;
@@ -511,6 +522,8 @@ impl Editor {
         let Some(note) = self.state.note.clone() else {
             return;
         };
+        let note_id = note.id;
+        let note_markdown = note.markdown.clone();
         self.cancel_job();
         self.busy = true;
         let settings = self.state.settings.clone();
@@ -536,6 +549,9 @@ impl Editor {
                         if analysis.suggestions.is_empty() && analysis.inline_calcs.is_empty() {
                             editor.status = "No additional suggestions".into();
                         }
+                        let _ = editor
+                            .state
+                            .save_ai_cache(note_id, &note_markdown, &analysis);
                         let current_text = editor
                             .state
                             .note
@@ -547,6 +563,14 @@ impl Editor {
                         editor.ai_suggestions = analysis.suggestions;
                         editor.ai_inline_calcs = analysis.inline_calcs;
                         editor.annotations_dirty = true;
+                        if editor
+                            .state
+                            .note
+                            .as_ref()
+                            .is_some_and(|n| n.id == note_id && n.markdown == note_markdown)
+                        {
+                            editor.last_suggested = Some((note_id, note_markdown));
+                        }
                     }
                     Err(error) => {
                         editor.status = format!("Could not generate the view: {error}").into()
@@ -2104,5 +2128,110 @@ mod tests {
             annotation_inspector_title(InlineCalcKind::Equality, false),
             "Inferred formula"
         );
+    }
+
+    #[test]
+    fn cached_proactive_analysis_persists_across_reopen_and_skips_re_invoking_ai() {
+        use notes_domain::{DesktopCli, Expr, ExtractionRule, ViewPrimitive, ViewSpecId};
+        use notes_storage::SqliteNoteStore;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "dendrite-desktop-ai-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("dendrite.sqlite3");
+
+        let cli_cfg = AiRoutingConfig {
+            default_provider: Some(ProviderConfig::DesktopCli {
+                cli: DesktopCli::Codex,
+                model: None,
+                extra_args: vec![],
+            }),
+            ..Default::default()
+        };
+        let markdown = "Coffee: 30\nTaxi: 40\nTrip subtotal:";
+
+        let note_id;
+        let analysis;
+        {
+            let store = SqliteNoteStore::open(&db_path).unwrap();
+            let mut desktop = Desktop::new(store).unwrap();
+            desktop.save_settings(cli_cfg.clone()).unwrap();
+            desktop.create().unwrap();
+            desktop.edit(markdown.into()).unwrap();
+            let note = desktop.note.as_ref().unwrap();
+            note_id = note.id;
+
+            // Before caching, proactive suggest would invoke AI.
+            assert!(proactive_suggest_eligible(
+                &desktop.settings,
+                desktop.note.as_ref(),
+                None
+            ));
+
+            analysis = ProactiveAnalysis {
+                inline_calcs: vec![CompiledInlineCalc {
+                    line: 2,
+                    kind: InlineCalcKind::Equality,
+                    formula: "Sum of items".into(),
+                    display: "$70 USD".into(),
+                    value: Some(70.0),
+                    extraction_rules: vec![ExtractionRule::KeyValueNumbers {
+                        pattern: String::new(),
+                        output_var: "items".into(),
+                    }],
+                    expr: Some(Expr::Sum(Box::new(Expr::Var("items".into())))),
+                }],
+                suggestions: vec![Suggestion {
+                    id: "trip-summary".into(),
+                    label: "Trip Summary".into(),
+                    description: "Expense breakdown".into(),
+                    source_selection: None,
+                    view: ViewSpec {
+                        id: ViewSpecId::from_u128(42),
+                        source_note: note_id,
+                        label: "Trip Summary".into(),
+                        pinned: false,
+                        referenced_notes: vec![],
+                        extraction_rules: vec![],
+                        drift_signature: String::new(),
+                        controls_state: Default::default(),
+                        primitive: ViewPrimitive::Metric {
+                            label: "Total".into(),
+                            value: Expr::Number(70.0),
+                            unit: Some("USD".into()),
+                        },
+                    },
+                }],
+            };
+            desktop.save_ai_cache(note_id, markdown, &analysis).unwrap();
+        }
+
+        // Reopen Desktop on the same SQLite database.
+        let store = SqliteNoteStore::open(&db_path).unwrap();
+        let desktop = Desktop::new(store).unwrap();
+        let reopened_note = desktop.note.as_ref().unwrap();
+        assert_eq!(reopened_note.id, note_id);
+        assert_eq!(reopened_note.markdown, markdown);
+
+        let cached = desktop
+            .load_ai_cache(reopened_note.id, &reopened_note.markdown)
+            .unwrap()
+            .expect("cached ProactiveAnalysis must survive reopening Desktop");
+        assert_eq!(cached, analysis);
+
+        // Restoring last_suggested from the cache prevents re-invoking AI on reopen.
+        let last_suggested = Some((reopened_note.id, reopened_note.markdown.clone()));
+        assert!(!proactive_suggest_eligible(
+            &desktop.settings,
+            desktop.note.as_ref(),
+            last_suggested.as_ref()
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

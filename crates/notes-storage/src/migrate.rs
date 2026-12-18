@@ -3,10 +3,21 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{StoreError, persist_view};
 
+const NOTE_AI_CACHE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS note_ai_cache (
+    note_id TEXT PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
+    source_markdown TEXT NOT NULL,
+    analysis_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+";
+
 pub(crate) fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
-        1 => {}
+        1 => {
+            tx.execute_batch(NOTE_AI_CACHE_SCHEMA)?;
+        }
         0 => {
             let legacy: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'notes')",

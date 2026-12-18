@@ -10,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use notes_domain::{DependencyEdge, Note, NoteId, SyncMeta, ViewSpec, ViewSpecId};
+use notes_domain::{DependencyEdge, Note, NoteId, ProactiveAnalysis, SyncMeta, ViewSpec, ViewSpecId};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub use replication::SyncSnapshot;
@@ -95,6 +95,18 @@ pub trait NoteStore {
     fn load_all_edges(&self) -> Result<Vec<DependencyEdge>, StoreError>;
     fn save_setting(&mut self, key: &str, value_json: &str) -> Result<(), StoreError>;
     fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError>;
+    fn save_ai_cache(
+        &mut self,
+        note_id: NoteId,
+        source_markdown: &str,
+        analysis: &ProactiveAnalysis,
+    ) -> Result<(), StoreError>;
+    fn load_ai_cache(
+        &self,
+        note_id: NoteId,
+        expected_markdown: &str,
+    ) -> Result<Option<ProactiveAnalysis>, StoreError>;
+    fn clear_ai_cache(&mut self, note_id: NoteId) -> Result<(), StoreError>;
     fn export_note_markdown(
         &self,
         id: NoteId,
@@ -283,6 +295,7 @@ impl NoteStore for SqliteNoteStore {
              WHERE id = ?1 AND deleted = 0",
             params![id.0.to_string(), now_ms()],
         )?;
+        self.clear_ai_cache(id)?;
         Ok(())
     }
 
@@ -374,6 +387,55 @@ impl NoteStore for SqliteNoteStore {
 
     fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
         get_setting(&self.0, key)
+    }
+
+    fn save_ai_cache(
+        &mut self,
+        note_id: NoteId,
+        source_markdown: &str,
+        analysis: &ProactiveAnalysis,
+    ) -> Result<(), StoreError> {
+        let analysis_json = serde_json::to_string(analysis)?;
+        self.0.execute(
+            "INSERT INTO note_ai_cache (note_id, source_markdown, analysis_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(note_id) DO UPDATE SET
+                 source_markdown = excluded.source_markdown,
+                 analysis_json = excluded.analysis_json,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![note_id.0.to_string(), source_markdown, analysis_json, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    fn load_ai_cache(
+        &self,
+        note_id: NoteId,
+        expected_markdown: &str,
+    ) -> Result<Option<ProactiveAnalysis>, StoreError> {
+        let row: Option<(String, String)> = self
+            .0
+            .query_row(
+                "SELECT source_markdown, analysis_json FROM note_ai_cache WHERE note_id = ?1",
+                [note_id.0.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((source_markdown, analysis_json)) = row else {
+            return Ok(None);
+        };
+        if source_markdown != expected_markdown {
+            return Ok(None);
+        }
+        Ok(serde_json::from_str(&analysis_json).ok())
+    }
+
+    fn clear_ai_cache(&mut self, note_id: NoteId) -> Result<(), StoreError> {
+        self.0.execute(
+            "DELETE FROM note_ai_cache WHERE note_id = ?1",
+            [note_id.0.to_string()],
+        )?;
+        Ok(())
     }
 
     fn backup_database(&self, dest_path: &Path) -> Result<(), StoreError> {
