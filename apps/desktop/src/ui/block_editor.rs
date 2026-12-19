@@ -1,4 +1,7 @@
-use std::ops::Range;
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AnyElement, Bounds, Context, EntityInputHandler, Focusable, FontStyle, FontWeight,
@@ -9,7 +12,7 @@ use gpui_component::{
     RopeExt as _, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
-    input::{Backspace, Enter, Input, InputState},
+    input::{Backspace, Enter, Input, InputState, Redo, Undo},
     tooltip::Tooltip,
 };
 use notes_domain::{
@@ -164,6 +167,7 @@ pub(super) struct BlockEditorState {
     pub slash_menu: Option<SlashMenuState>,
     pub block_menu: Option<BlockId>,
     pub syncing_input: bool,
+    typing: Option<(BlockId, Instant)>,
 }
 
 impl BlockEditorState {
@@ -187,6 +191,7 @@ impl BlockEditorState {
             slash_menu: None,
             block_menu: None,
             syncing_input: false,
+            typing: None,
         }
     }
 
@@ -199,6 +204,7 @@ impl BlockEditorState {
         self.doc = doc;
         self.doc.ensure_non_empty();
         self.history.clear();
+        self.typing = None;
         self.selected_blocks.clear();
         self.selection_anchor = None;
         self.slash_menu = None;
@@ -269,6 +275,21 @@ fn is_list_block(block: &Block) -> bool {
             | BlockKind::NumberedList { .. }
             | BlockKind::Checklist { .. }
     )
+}
+
+fn record_block_typing(
+    doc: &BlockDocument,
+    history: &mut DocumentHistory,
+    typing: &mut Option<(BlockId, Instant)>,
+    block: BlockId,
+    now: Instant,
+) {
+    if typing.is_none_or(|(id, last)| {
+        id != block || now.duration_since(last) > Duration::from_millis(750)
+    }) {
+        history.push_before_edit(doc.clone());
+    }
+    *typing = Some((block, now));
 }
 
 type BlockAnnotation = (usize, AnnotationRow);
@@ -385,11 +406,14 @@ pub(super) fn detect_markdown_shortcut(text: &str) -> Option<(BlockConversion, S
     if let Some(rest) = text.strip_prefix("> ") {
         return Some((BlockConversion::Quote, rest.to_owned()));
     }
-    if let Some(rest) = text.strip_prefix("```")
-        && !rest.contains('\n')
-        && text.ends_with(' ')
+    if let Some(language) = text
+        .strip_prefix("```")
+        .and_then(|rest| rest.strip_suffix(' '))
+        && language
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
-        return Some((BlockConversion::Code, String::new()));
+        return Some((BlockConversion::Code, language.to_owned()));
     }
     None
 }
@@ -419,12 +443,14 @@ impl Editor {
     }
 
     pub(super) fn push_block_undo(&mut self) {
+        self.blocks.typing = None;
         self.blocks
             .history
             .push_before_edit(self.blocks.doc.clone());
     }
 
     pub(super) fn undo_blocks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.blocks.typing = None;
         let current = self.blocks.doc.clone();
         if let Some(prev) = self.blocks.history.undo(current) {
             self.blocks.doc = prev;
@@ -438,6 +464,7 @@ impl Editor {
     }
 
     pub(super) fn redo_blocks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.blocks.typing = None;
         let current = self.blocks.doc.clone();
         if let Some(next) = self.blocks.history.redo(current) {
             self.blocks.doc = next;
@@ -451,6 +478,7 @@ impl Editor {
     }
 
     pub(super) fn sync_focused_block_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_block_completion();
         let focused = self
             .blocks
             .focused_block
@@ -491,7 +519,13 @@ impl Editor {
         let Some(block) = self.blocks.doc.get(id) else {
             return;
         };
-        if !block.is_text_block() && !matches!(block.kind, BlockKind::Code { .. }) {
+        let text = block.plain_text();
+        let editable = block.is_text_block() || matches!(block.kind, BlockKind::Code { .. });
+        if self.blocks.focused_block != Some(id) {
+            self.blocks.typing = None;
+            self.clear_block_completion();
+        }
+        if !editable {
             self.blocks.focused_block = Some(id);
             self.blocks.selected_blocks = vec![id];
             self.blocks.selection_anchor = Some(id);
@@ -499,7 +533,6 @@ impl Editor {
             return;
         }
         self.annotations_dirty = true;
-        let text = block.plain_text();
         let target_offset = cursor_byte.unwrap_or(text.len()).min(text.len());
         if self.blocks.table_target.is_some() {
             self.commit_table_cell(window, cx);
@@ -566,11 +599,14 @@ impl Editor {
             .doc
             .get(block_id)
             .is_some_and(|b| matches!(b.kind, BlockKind::Paragraph { .. }))
-            && let Some((conversion, rest)) = detect_markdown_shortcut(&new_text)
+            && let Some((conversion, mut rest)) = detect_markdown_shortcut(&new_text)
         {
             self.push_block_undo();
             if let Some(block) = self.blocks.doc.get_mut(block_id) {
                 block.convert_to(conversion);
+                if let BlockKind::Code { language, .. } = &mut block.kind {
+                    *language = std::mem::take(&mut rest);
+                }
                 block.set_plain_text(&rest);
             }
             self.blocks.slash_menu = None;
@@ -585,6 +621,13 @@ impl Editor {
             return;
         }
 
+        record_block_typing(
+            &self.blocks.doc,
+            &mut self.blocks.history,
+            &mut self.blocks.typing,
+            block_id,
+            Instant::now(),
+        );
         // Update block text preserving marks
         let changed = self
             .blocks
@@ -634,6 +677,13 @@ impl Editor {
         }
     }
 
+    fn clear_block_completion(&mut self) {
+        self.links = None;
+        self.link_range = None;
+        self.mention_selected = 0;
+        self.blocks.slash_menu = None;
+    }
+
     fn update_block_mentions(&mut self, text: &str, cursor: usize) {
         if let Some(range) = super::mention_at(text, cursor) {
             let query = text.get(range.start + 1..range.end).unwrap_or_default();
@@ -654,12 +704,17 @@ impl Editor {
         candidate: notes_storage::NoteCandidate,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(range) = self.link_range.take() else {
-            return;
+            return false;
         };
         self.links = None;
         self.mention_selected = 0;
+        let input = self.blocks.active_input.read(cx);
+        if super::mention_at(input.value().as_ref(), input.cursor()) != Some(range.clone()) {
+            cx.notify();
+            return false;
+        }
         let replacement = format!("[{}](dendrite:{})", candidate.title, candidate.id.0);
         self.push_block_undo();
         self.blocks.active_input.update(cx, |input, cx| {
@@ -669,6 +724,7 @@ impl Editor {
             input.replace_text_in_range(Some(u16_range), &replacement, window, cx);
         });
         self.on_active_block_input_change(window, cx);
+        true
     }
 
     pub(super) fn execute_slash_command(
@@ -741,13 +797,16 @@ impl Editor {
             }
         }
         // 2. Mention popover selection
-        if let Some(links) = &self.links {
-            if let Some(candidate) = links.get(self.mention_selected).cloned() {
-                window.prevent_default();
-                cx.stop_propagation();
-                self.insert_block_mention(candidate, window, cx);
-                return;
-            }
+        if let Some(candidate) = self
+            .links
+            .as_ref()
+            .and_then(|links| links.get(self.mention_selected))
+            .cloned()
+            && self.insert_block_mention(candidate, window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
         }
         // 3. Split text block (Code blocks keep normal Enter newlines)
         let Some(block_id) = self.blocks.focused_block else {
@@ -777,6 +836,15 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .blocks
+            .table_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
         let cmd = mods.platform || mods.control;
@@ -2422,6 +2490,14 @@ impl Editor {
             .capture_action(cx.listener(|this, _: &Backspace, window, cx| {
                 this.handle_block_backspace(window, cx);
             }))
+            .capture_action(cx.listener(|this, _: &Undo, window, cx| {
+                cx.stop_propagation();
+                this.undo_blocks(window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &Redo, window, cx| {
+                cx.stop_propagation();
+                this.redo_blocks(window, cx);
+            }))
             .child(
                 Input::new(&self.blocks.active_input)
                     .appearance(false)
@@ -2491,6 +2567,11 @@ impl Editor {
                             return;
                         }
                         this.commit_table_cell(window, cx);
+                        this.blocks.selected_blocks.clear();
+                        this.blocks.selection_anchor = None;
+                        this.blocks.block_menu = None;
+                        this.blocks.typing = None;
+                        this.clear_block_completion();
                         this.blocks.table_target = Some(target);
                         this.blocks.table_input.update(cx, |input, cx| {
                             input.set_value(val.clone(), window, cx);
@@ -2544,6 +2625,11 @@ impl Editor {
                                 return;
                             }
                             this.commit_table_cell(window, cx);
+                            this.blocks.selected_blocks.clear();
+                            this.blocks.selection_anchor = None;
+                            this.blocks.block_menu = None;
+                            this.blocks.typing = None;
+                            this.clear_block_completion();
                             this.blocks.table_target = Some(target);
                             this.blocks.table_input.update(cx, |input, cx| {
                                 input.set_value(val.clone(), window, cx);
@@ -2981,6 +3067,32 @@ mod tests {
         assert_eq!(offsets[1], Some(text.len()));
         assert_ne!(offsets[0], offsets[1]);
         assert_eq!(line_end_offset(text, 4), None);
+    }
+
+    #[test]
+    fn undo_removes_a_typing_burst_before_the_structural_edit() {
+        let mut doc = BlockDocument::from_markdown("Alpha");
+        let mut history = DocumentHistory::default();
+        let mut typing = None;
+        history.push_before_edit(doc.clone());
+        let id = doc.insert_block_after(Some(doc.blocks[0].id), Block::paragraph(""));
+        let now = Instant::now();
+        for text in ["a", "ab"] {
+            record_block_typing(&doc, &mut history, &mut typing, id, now);
+            doc.get_mut(id).unwrap().set_plain_text(text);
+        }
+        let undone = history.undo(doc.clone()).unwrap();
+        assert_eq!(undone.get(id).unwrap().plain_text(), "");
+        assert_eq!(history.redo(undone).unwrap(), doc);
+    }
+
+    #[test]
+    fn code_shortcut_keeps_inline_spans_and_preserves_opening_fence_language() {
+        assert_eq!(detect_markdown_shortcut("```literal``` "), None);
+        assert_eq!(
+            detect_markdown_shortcut("```js "),
+            Some((BlockConversion::Code, "js".into())),
+        );
     }
 
     #[test]
