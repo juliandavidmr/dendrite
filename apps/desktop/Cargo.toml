@@ -16,6 +16,8 @@ serde_json.workspace = true
 notes-storage.workspace = true
 notes-runner = { workspace = true }
 notes-sync = { workspace = true }
+notes-context = { workspace = true }
+serde = { workspace = true }
 gpui = "=0.2.2"
 gpui-component = "=0.5.1"
 uuid = { workspace = true, features = ["v4"] }

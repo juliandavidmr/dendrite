@@ -3,7 +3,9 @@ mod ai_gate;
 mod block_editor;
 mod breadcrumbs;
 mod commands;
+mod context;
 mod context_menu;
+mod context_view;
 mod derived;
 #[cfg(test)]
 mod editor_tests;
@@ -170,6 +172,10 @@ pub struct Editor {
     palette_input: InputEntity,
     nav: navigation::NavHistory,
     trash_open: bool,
+    /// Local-tool context engine: entities, facts, claims, tool badges and the bell.
+    context: context::ContextState,
+    /// Horizontal padding of the writing surface, derived from the available width.
+    content_pad_x: f32,
     /// Focus target for the editor itself (block-selection mode, no note open).
     focus_handle: gpui::FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -340,6 +346,8 @@ impl Editor {
             palette_input,
             nav: navigation::NavHistory::default(),
             trash_open: false,
+            context: Default::default(),
+            content_pad_x: EDITOR_PAD_X,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -352,6 +360,14 @@ impl Editor {
                 window.refresh();
                 cx.notify();
             }));
+        editor
+            ._subscriptions
+            .push(cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.on_window_activated(window, cx);
+                }
+            }));
+        editor.init_context(window, cx);
         editor.reveal_active_ancestors();
         editor.load_editor(window, cx);
         editor.focus_note_start(window, cx);
@@ -615,9 +631,10 @@ impl Editor {
                 return;
             }
             let job_settings = settings.clone();
-            let (linked_candidates, linked_texts) = this
+            let (linked_candidates, linked_texts, note_context) = this
                 .update_in(cx, |editor, _, _| {
-                    editor.state.linked_candidates_with_texts()
+                    let (candidates, texts) = editor.state.linked_candidates_with_texts();
+                    (candidates, texts, editor.context_sidecar())
                 })
                 .unwrap_or_default();
             let result = executor
@@ -628,6 +645,7 @@ impl Editor {
                         Job::Analyze(None),
                         linked_candidates,
                         linked_texts,
+                        note_context,
                     )
                 })
                 .await;
@@ -855,6 +873,7 @@ impl Editor {
             }
         };
         let executor = cx.background_executor().clone();
+        let note_context = self.context_sidecar();
         self.job = Some(cx.spawn_in(window, async move |this, cx| {
             if matches!(job, Job::Revise { debounce: true, .. }) {
                 executor.timer(Duration::from_millis(600)).await;
@@ -862,7 +881,14 @@ impl Editor {
             let job_settings = settings.clone();
             let result = executor
                 .spawn(async move {
-                    run_job_with_candidates(job_settings, &note, job, extra_candidates, extra_texts)
+                    run_job_with_candidates(
+                        job_settings,
+                        &note,
+                        job,
+                        extra_candidates,
+                        extra_texts,
+                        note_context,
+                    )
                 })
                 .await;
             let _ = this.update_in(cx, |editor, _, cx| {
@@ -1035,6 +1061,7 @@ impl Editor {
     }
 
     fn center(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_context(window, cx);
         let note_present = self.state.note.is_some();
         let active_note_id = self.state.note.as_ref().map(|n| n.id);
         let active_note_nested = self
@@ -1112,6 +1139,8 @@ impl Editor {
             theme::ink_secondary()
         };
 
+        let tools_strip = self.render_tools_strip(cx);
+        let bell_button = self.render_bell_button(cx);
         // Clean borderless 48px integrated top bar (no Link note button, no Trash button)
         let top_bar = div()
             .id("editor-header")
@@ -1206,6 +1235,7 @@ impl Editor {
                             .items_center()
                             .gap_1p5()
                             .flex_shrink_0()
+                            .when_some(tools_strip, |right, strip| right.child(strip))
                             .when(ai_processing, |right| {
                                 right.child(
                                     div()
@@ -1268,6 +1298,7 @@ impl Editor {
                                         cx.notify();
                                     })),
                             )
+                            .child(bell_button)
                             .child(
                                 Button::new("note-actions-menu")
                                     .ghost()
@@ -1444,6 +1475,13 @@ impl Editor {
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let context_menu = self.render_context_menu(cx);
+        let drawer_w = if !self.show_settings && self.state.note.is_some() && self.views_panel {
+            theme::DRAWER_WIDTH
+        } else {
+            0.0
+        };
+        let tools_card = self.render_tools_card(drawer_w + 72.0, cx);
+        let bell_panel = self.render_bell_panel(drawer_w + 12.0, cx);
         let palette = self.render_palette(cx);
         let trash = self.render_trash(cx);
         let root = div()
@@ -1464,6 +1502,10 @@ impl Render for Editor {
                 if this.palette.is_some() {
                     cx.stop_propagation();
                     this.close_palette(window, cx);
+                } else if this.context.bell_open {
+                    cx.stop_propagation();
+                    this.context.bell_open = false;
+                    cx.notify();
                 } else if this.trash_open {
                     cx.stop_propagation();
                     this.trash_open = false;
@@ -1495,6 +1537,8 @@ impl Render for Editor {
                 !self.show_settings && self.state.note.is_some() && self.views_panel,
                 |root| root.child(self.derived(window, cx)),
             )
+            .when_some(tools_card, |root, card| root.child(card))
+            .when_some(bell_panel, |root, panel| root.child(panel))
             .when_some(context_menu, |root, menu| root.child(menu))
             .when_some(trash, |root, trash| root.child(trash))
             .when_some(palette, |root, palette| root.child(palette))
@@ -1620,12 +1664,13 @@ fn proactive_suggest_eligible(
 }
 
 #[cfg(test)]
+#[cfg(test)]
 fn run_job(
     config: notes_domain::AiRoutingConfig,
     note: &notes_domain::Note,
     job: Job,
 ) -> std::result::Result<JobResult, AiError> {
-    run_job_with_candidates(config, note, job, Vec::new(), HashMap::new())
+    run_job_with_candidates(config, note, job, Vec::new(), HashMap::new(), None)
 }
 
 fn run_job_with_candidates(
@@ -1634,8 +1679,9 @@ fn run_job_with_candidates(
     job: Job,
     extra_candidates: Vec<(NoteId, String)>,
     candidate_texts: HashMap<NoteId, String>,
+    note_context: Option<serde_json::Value>,
 ) -> std::result::Result<JobResult, AiError> {
-    let compiler = compiler(config);
+    let compiler = compiler(config).with_note_context(note_context);
     match job {
         Job::Analyze(selection) => {
             let mut analysis = compiler.analyze_note_with_candidates(

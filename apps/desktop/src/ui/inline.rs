@@ -337,7 +337,7 @@ impl Editor {
             div()
                 .id("canvas-suggestion-strip")
                 .flex_shrink_0()
-                .mx_4()
+                .mx(px(self.content_pad_x))
                 .my_2()
                 .px_3()
                 .py_2()

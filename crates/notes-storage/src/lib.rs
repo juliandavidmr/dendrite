@@ -1,3 +1,4 @@
+mod context;
 mod migrate;
 mod portability;
 mod replication;
@@ -17,6 +18,7 @@ use notes_domain::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+pub use context::StoredFacts;
 pub use replication::SyncSnapshot;
 pub use search::{NoteCandidate, NoteSearchHit};
 

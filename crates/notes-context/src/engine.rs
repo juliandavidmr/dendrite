@@ -1,0 +1,352 @@
+//! Resolving entities into facts through the provider chain (gh → curl fallback).
+//! Blocking: run on a background executor.
+
+use std::time::Duration;
+
+use crate::{
+    entity::PrRef,
+    exec::{Exec, display_command},
+    github::{self, PrFacts},
+    manifest::{self, ProviderManifest},
+    redact::redact,
+    tools::{ToolId, ToolInfo},
+    usage::ToolRun,
+};
+
+const GRAPHQL_BATCH: usize = 30;
+const REST_LIMIT: usize = 12;
+
+#[derive(Clone, Debug, Default)]
+pub struct FetchResult {
+    pub facts: Vec<PrFacts>,
+    pub runs: Vec<ToolRun>,
+    /// The preferred tool for these entities, when it was not ready (drives `?` pills and
+    /// install suggestions).
+    pub unavailable: Option<ToolId>,
+    /// Keys no provider could resolve.
+    pub unresolved: Vec<String>,
+}
+
+fn ready(tools: &[ToolInfo], id: ToolId) -> Option<&ToolInfo> {
+    tools.iter().find(|t| t.id == id && t.status.is_ready())
+}
+
+pub fn fetch_pull_requests(
+    exec: &dyn Exec,
+    tools: &[ToolInfo],
+    manifests: &[ProviderManifest],
+    prs: &[PrRef],
+    now_ms: i64,
+) -> FetchResult {
+    let mut result = FetchResult::default();
+    let mut pending: Vec<PrRef> = Vec::new();
+    for pr in prs {
+        if !pending.contains(pr) {
+            pending.push(pr.clone());
+        }
+    }
+    let chain = manifest::chain_for(manifests, "github_pr");
+    if let Some(primary) = chain.first()
+        && ready(tools, primary.tool).is_none()
+    {
+        result.unavailable = Some(primary.tool);
+    }
+    for provider in chain {
+        if pending.is_empty() {
+            break;
+        }
+        let Some(tool) = ready(tools, provider.tool) else {
+            continue;
+        };
+        let Some(path) = tool.path.as_deref() else {
+            continue;
+        };
+        let runs_before = result.runs.len();
+        let resolved = match provider.id.as_str() {
+            manifest::GITHUB_PR_GH => {
+                run_graphql(exec, path, provider, &pending, now_ms, &mut result.runs)
+            }
+            manifest::GITHUB_PR_REST => {
+                run_rest(exec, path, provider, &pending, now_ms, &mut result.runs)
+            }
+            _ => Vec::new(),
+        };
+        pending.retain(|pr| !resolved.iter().any(|f| f.key() == pr.key()));
+        let answered = !resolved.is_empty() || result.runs[runs_before..].iter().any(|r| r.ok);
+        result.facts.extend(resolved);
+        // A working provider is authoritative: what it couldn't resolve (an issue number, a
+        // private repo) won't resolve through a weaker fallback either.
+        if answered {
+            break;
+        }
+    }
+    result.unresolved = pending.iter().map(PrRef::key).collect();
+    result
+}
+
+fn run_graphql(
+    exec: &dyn Exec,
+    path: &std::path::Path,
+    provider: &ProviderManifest,
+    prs: &[PrRef],
+    now_ms: i64,
+    runs: &mut Vec<ToolRun>,
+) -> Vec<PrFacts> {
+    let mut facts = Vec::new();
+    for batch in prs.chunks(GRAPHQL_BATCH) {
+        let Some(args) = github::gh_graphql_args(batch) else {
+            continue;
+        };
+        let outcome = exec.run(path, &args, Duration::from_secs(20));
+        let (batch_facts, error) = match outcome {
+            // gh exits non-zero when some PRs don't resolve but still prints the rest.
+            Ok(out) => {
+                let parsed = github::parse_graphql(&out.stdout, batch);
+                let error = if out.timed_out {
+                    Some("timed out".to_owned())
+                } else if parsed.is_empty() {
+                    Some(
+                        first_line(&out.stderr)
+                            .unwrap_or("no data returned")
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
+                (parsed, error)
+            }
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        runs.push(ToolRun {
+            tool: provider.tool,
+            provider_id: provider.id.clone(),
+            purpose: provider.purpose.clone(),
+            command: format!(
+                "{} ({} PR{})",
+                display_command("gh", &args),
+                batch.len(),
+                if batch.len() == 1 { "" } else { "s" }
+            ),
+            entity_keys: batch.iter().map(PrRef::key).collect(),
+            at_ms: now_ms,
+            ok: error.is_none(),
+            error: error.map(|e| redact(&e)),
+        });
+        facts.extend(batch_facts);
+    }
+    facts
+}
+
+fn run_rest(
+    exec: &dyn Exec,
+    path: &std::path::Path,
+    provider: &ProviderManifest,
+    prs: &[PrRef],
+    now_ms: i64,
+    runs: &mut Vec<ToolRun>,
+) -> Vec<PrFacts> {
+    let allowed = provider.allow_hosts.iter().any(|h| h == "api.github.com");
+    if !allowed {
+        return Vec::new();
+    }
+    let targets: Vec<&PrRef> = prs.iter().take(REST_LIMIT).collect();
+    let outcomes: Vec<(Vec<String>, Option<PrFacts>, Option<String>)> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = targets
+                .iter()
+                .filter_map(|pr| {
+                    let args = github::curl_rest_args(pr)?;
+                    Some(scope.spawn(move || {
+                        let out = exec.run(path, &args, Duration::from_secs(10));
+                        match out {
+                            Ok(out) => {
+                                let parsed = github::parse_rest(&out.stdout, pr);
+                                let error = parsed.is_none().then(|| {
+                                    first_line(&out.stderr)
+                                        .or_else(|| first_line(&out.stdout))
+                                        .unwrap_or("request failed")
+                                        .to_owned()
+                                });
+                                (args, parsed, error)
+                            }
+                            Err(error) => (args, None, Some(error.to_string())),
+                        }
+                    }))
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+    let mut facts = Vec::new();
+    let mut keys = Vec::new();
+    let mut errors = Vec::new();
+    let mut command = String::new();
+    for (args, parsed, error) in outcomes {
+        if command.is_empty() {
+            command = display_command("curl", &args);
+        }
+        match parsed {
+            Some(f) => {
+                keys.push(f.key());
+                facts.push(f);
+            }
+            None => errors.extend(error),
+        }
+    }
+    if !command.is_empty() {
+        let attempted = targets.len();
+        runs.push(ToolRun {
+            tool: provider.tool,
+            provider_id: provider.id.clone(),
+            purpose: provider.purpose.clone(),
+            command: if attempted > 1 {
+                format!("{command} (+{} more)", attempted - 1)
+            } else {
+                command
+            },
+            entity_keys: targets.iter().map(|p| p.key()).collect(),
+            at_ms: now_ms,
+            ok: errors.is_empty(),
+            error: errors.first().map(|e| redact(e)),
+        });
+    }
+    facts
+}
+
+fn first_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|l| !l.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        manifest::builtin_providers,
+        tools::{ToolStatus, fake::FakeExec},
+    };
+
+    fn tool(id: ToolId, status: ToolStatus) -> ToolInfo {
+        ToolInfo {
+            id,
+            status,
+            path: Some(format!("/fake/{}", id.bin()).into()),
+        }
+    }
+
+    fn ready(id: ToolId) -> ToolInfo {
+        tool(
+            id,
+            ToolStatus::Ready {
+                version: "1.0.0".into(),
+            },
+        )
+    }
+
+    fn prs() -> Vec<PrRef> {
+        vec![
+            PrRef {
+                repo: "a/b".into(),
+                number: 1,
+            },
+            PrRef {
+                repo: "a/b".into(),
+                number: 2,
+            },
+        ]
+    }
+
+    const GQL: &str = r#"{"data":{"r0":{"p1":{"number":1,"title":"one","state":"OPEN","isDraft":false,"baseRefName":"main","headRefName":"f1"},"p2":{"number":2,"title":"two","state":"MERGED","isDraft":false,"baseRefName":"f1","headRefName":"f2"}}}}"#;
+
+    #[test]
+    fn uses_gh_when_ready() {
+        let mut exec = FakeExec::default();
+        exec.responses
+            .insert("gh api graphql".into(), FakeExec::ok(GQL));
+        let r = fetch_pull_requests(
+            &exec,
+            &[ready(ToolId::Gh), ready(ToolId::Curl)],
+            &builtin_providers(),
+            &prs(),
+            7,
+        );
+        assert_eq!(r.facts.len(), 2);
+        assert!(r.unavailable.is_none() && r.unresolved.is_empty());
+        assert_eq!(r.runs.len(), 1);
+        assert!(r.runs[0].ok);
+        assert!(
+            r.runs[0]
+                .command
+                .starts_with("gh api graphql -f query=… (2 PRs)")
+        );
+        assert!(
+            exec.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| c.starts_with("gh "))
+        );
+    }
+
+    #[test]
+    fn a_working_primary_is_not_second_guessed_by_the_fallback() {
+        let mut exec = FakeExec::default();
+        let one = r#"{"data":{"r0":{"p1":{"number":1,"title":"one","state":"OPEN","isDraft":false,"baseRefName":"main","headRefName":"f1"},"p2":null}}}"#;
+        exec.responses
+            .insert("gh api graphql".into(), FakeExec::ok(one));
+        let r = fetch_pull_requests(
+            &exec,
+            &[ready(ToolId::Gh), ready(ToolId::Curl)],
+            &builtin_providers(),
+            &prs(),
+            7,
+        );
+        assert_eq!(r.facts.len(), 1);
+        assert_eq!(r.unresolved, ["gh-pr:a/b#2"]);
+        assert!(
+            exec.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| !c.starts_with("curl"))
+        );
+    }
+
+    #[test]
+    fn falls_back_to_curl_and_reports_missing_gh() {
+        let mut exec = FakeExec::default();
+        exec.responses.insert(
+            "curl -sS --fail-with-body --max-time 8 --proto =https -H Accept: application/vnd.github+json -H User-Agent: dendrite-notes https://api.github.com/repos/a/b/pulls/1".into(),
+            FakeExec::ok(r#"{"number":1,"state":"open","base":{"ref":"main"},"head":{"ref":"f1"}}"#),
+        );
+        let r = fetch_pull_requests(
+            &exec,
+            &[tool(ToolId::Gh, ToolStatus::Missing), ready(ToolId::Curl)],
+            &builtin_providers(),
+            &prs(),
+            7,
+        );
+        assert_eq!(r.unavailable, Some(ToolId::Gh));
+        assert_eq!(r.facts.len(), 1);
+        assert_eq!(r.unresolved, ["gh-pr:a/b#2"]);
+        assert_eq!(r.runs.len(), 1);
+        assert!(!r.runs[0].ok, "one of two requests failed");
+    }
+
+    #[test]
+    fn falls_back_when_gh_fails_and_nothing_runs_without_tools() {
+        let mut exec = FakeExec::default();
+        exec.responses.insert(
+            "gh api graphql".into(),
+            FakeExec::fail("HTTP 401: Bad credentials ghp_abcdefghijklmnop1234"),
+        );
+        let r = fetch_pull_requests(&exec, &[ready(ToolId::Gh)], &builtin_providers(), &prs(), 7);
+        assert!(r.facts.is_empty());
+        assert_eq!(
+            r.runs[0].error.as_deref(),
+            Some("HTTP 401: Bad credentials [redacted]")
+        );
+        let none = fetch_pull_requests(&exec, &[], &builtin_providers(), &prs(), 7);
+        assert!(none.runs.is_empty());
+        assert_eq!(none.unavailable, Some(ToolId::Gh));
+        assert_eq!(none.unresolved.len(), 2);
+    }
+}

@@ -24,6 +24,21 @@ CREATE TABLE IF NOT EXISTS folders (
 CREATE INDEX IF NOT EXISTS folders_parent ON folders(parent_id, sort_order, name, id);
 ";
 
+/// Context engine caches: idempotent, so every schema version gets them without a bump.
+const CONTEXT_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS entity_facts (
+    entity_key TEXT PRIMARY KEY NOT NULL,
+    provider TEXT NOT NULL,
+    facts_json TEXT NOT NULL,
+    fetched_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY NOT NULL,
+    json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+";
+
 fn column_exists(tx: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
     let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
     let mut rows = stmt.query([])?;
@@ -123,6 +138,7 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), StoreError> 
         }
         version => return Err(StoreError::UnsupportedSchema(version)),
     }
+    tx.execute_batch(CONTEXT_SCHEMA)?;
     tx.commit()?;
     Ok(())
 }

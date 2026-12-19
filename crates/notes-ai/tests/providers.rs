@@ -234,6 +234,18 @@ fn desktop_cli_uses_literal_arguments_and_identifies_missing_binary() {
                     args.windows(2)
                         .any(|pair| pair == ["--output-format", "json"])
                 );
+                assert!(args.contains(&"--no-server".into()));
+                let settings = args
+                    .windows(2)
+                    .find(|pair| pair[0] == "--settings")
+                    .map(|pair| pair[1].clone())
+                    .expect("AGY runs with lockdown settings");
+                let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+                assert_eq!(settings["toolPermission"], "strict");
+                let deny = settings["permissions"]["deny"].as_array().unwrap();
+                for rule in ["command(*)", "write_file(*)", "read_file(*)", "mcp(*)"] {
+                    assert!(deny.iter().any(|value| value == rule), "missing {rule}");
+                }
             }
             if cli == DesktopCli::Codex {
                 assert!(args.contains(&"--ephemeral".into()));
@@ -1331,4 +1343,27 @@ fn process_runner_returns_immediately_for_claude_and_opencode_json_streams() {
             "{name} expected early return before sleep 5, took {elapsed:?}"
         );
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn agy_user_settings_replace_lockdown_settings() {
+    let runner = |_: &str, args: &[String]| {
+        assert_eq!(
+            args.iter()
+                .filter(|arg| arg.as_str() == "--settings")
+                .count(),
+            1
+        );
+        assert!(args.windows(2).any(|pair| pair == ["--settings", "{}"]));
+        Ok(r#"{"status":"SUCCESS","response":"answer"}"#.into())
+    };
+    let provider = DesktopCliProvider::new(
+        DesktopCli::Agy,
+        None,
+        vec!["--settings".into(), "{}".into()],
+        runner,
+    );
+    let request = request(TaskCategory::ViewCompilation);
+    assert_eq!(provider.complete(&request).unwrap().text, "answer");
 }

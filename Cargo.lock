@@ -3738,18 +3738,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "notes-context"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "notes-desktop"
 version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui-component",
  "notes-ai",
+ "notes-context",
  "notes-domain",
  "notes-eval",
  "notes-graph",
  "notes-runner",
  "notes-storage",
  "notes-sync",
+ "serde",
  "serde_json",
  "uuid",
 ]

@@ -815,3 +815,38 @@ fn trash_restores_notes_in_place_and_purge_erases_content() {
         Err(StoreError::NoteNotFound(_))
     ));
 }
+
+#[test]
+fn context_facts_and_notifications_round_trip() {
+    use notes_storage::StoredFacts;
+    let dir = std::env::temp_dir().join(format!("dendrite-context-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ctx.sqlite3");
+    let _ = std::fs::remove_file(&path);
+    let mut store = SqliteNoteStore::open(&path).unwrap();
+    let fact = |json: &str, at| StoredFacts {
+        entity_key: "gh-pr:a/b#1".into(),
+        provider: "github_pr".into(),
+        facts_json: json.into(),
+        fetched_at_ms: at,
+    };
+    store.save_entity_facts(&[fact("{}", 1)]).unwrap();
+    store.save_entity_facts(&[fact("{\"x\":1}", 2)]).unwrap();
+    let loaded = store
+        .load_entity_facts(&["gh-pr:a/b#1".into(), "gh-pr:a/b#2".into()])
+        .unwrap();
+    assert_eq!(loaded, [fact("{\"x\":1}", 2)]);
+
+    store.save_notification("a", "{\"v\":1}", 1).unwrap();
+    store.save_notification("b", "{\"v\":2}", 3).unwrap();
+    store.save_notification("a", "{\"v\":3}", 5).unwrap();
+    assert_eq!(
+        store.list_notifications(10).unwrap(),
+        ["{\"v\":3}", "{\"v\":2}"]
+    );
+    drop(store);
+    // Reopening an existing database keeps the tables (idempotent schema).
+    let store = SqliteNoteStore::open(&path).unwrap();
+    assert_eq!(store.list_notifications(1).unwrap(), ["{\"v\":3}"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

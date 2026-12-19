@@ -34,8 +34,6 @@ pub const RADIUS_LG: f32 = 12.0;
 pub const RADIUS_XL: f32 = 16.0;
 pub const RADIUS_PILL: f32 = 999.0;
 
-/// Notion-style reading column: 708px of text plus gutters (Obsidian's readable width ~700px).
-pub const READABLE_WIDTH: f32 = 720.0;
 /// Body text: 16px with a 1.5 line height (Notion and Obsidian defaults).
 pub const TEXT_BODY: f32 = 16.0;
 pub const LINE_HEIGHT_BODY: f32 = 24.0;

@@ -143,6 +143,162 @@ fn prepare_isolated_opencode_home() -> Option<(PathBuf, PathBuf, PathBuf, PathBu
     Some((home, config_home, config, data_home))
 }
 
+/// Session-only AGY settings that deny every built-in tool family and MCP call.
+/// `toolPermission = strict` plus explicit deny rules makes print mode fail each
+/// tool call with "Matches user-configured deny rule" instead of executing it.
+const AGY_LOCKDOWN_SETTINGS: &str = r#"{"toolPermission":"strict","permissions":{"allow":[],"ask":[],"deny":["command(*)","write_file(*)","read_file(*)","read_url(*)","search_web(*)","mcp(*)"]}}"#;
+
+/// Builds a minimal HOME for AGY so `~/.gemini` (MCP servers, skills, hooks,
+/// plugins, settings) is not loaded into the compiler run. AGY keeps its OAuth
+/// token in the macOS login keychain, which is resolved through
+/// `$HOME/Library/Keychains`, so only that directory is linked. Other platforms
+/// keep the real HOME (keyring location unverified) and rely on
+/// [`AGY_LOCKDOWN_SETTINGS`] alone.
+fn prepare_isolated_agy_home() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let real_keychains = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join("Library").join("Keychains"))
+            .filter(|p| p.is_dir())?;
+        let home = std::env::temp_dir().join(format!("dendrite-agy-home-{}", sanitized_user_tag()));
+        let library = home.join("Library");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&library)
+            .ok()?;
+        sync_symlink(&library.join("Keychains"), &real_keychains).ok()?;
+        Some(home)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Environment switches that keep Grok from importing Claude/Cursor skills,
+/// rules, agents, MCP servers and hooks, and from using its own write, web
+/// fetch, subagent and memory features. Unknown variables are ignored by older
+/// Grok builds, so these are safe to set unconditionally.
+const GROK_LOCKDOWN_ENV: &[(&str, &str)] = &[
+    ("GROK_CLAUDE_SKILLS_ENABLED", "0"),
+    ("GROK_CURSOR_SKILLS_ENABLED", "0"),
+    ("GROK_CLAUDE_MCPS_ENABLED", "0"),
+    ("GROK_CURSOR_MCPS_ENABLED", "0"),
+    ("GROK_CLAUDE_HOOKS_ENABLED", "0"),
+    ("GROK_CURSOR_HOOKS_ENABLED", "0"),
+    ("GROK_WEB_FETCH", "0"),
+    ("GROK_WRITE_FILE", "0"),
+    ("GROK_SUBAGENTS", "0"),
+    ("GROK_MEMORY", "0"),
+];
+
+const ISOLATED_GROK_CONFIG: &str = "[cli]\n\
+auto_update = false\n\
+\n\
+[permission]\n\
+rules = [{ action = \"deny\", tool = \"any\" }]\n\
+\n\
+[features]\n\
+web_fetch = false\n\
+write_file = false\n\
+lsp_tools = false\n\
+\n\
+[subagents]\n\
+enabled = false\n\
+\n\
+[memory]\n\
+enabled = false\n\
+\n\
+[compat.claude]\n\
+skills = false\n\
+rules = false\n\
+agents = false\n\
+mcps = false\n\
+hooks = false\n\
+\n\
+[compat.cursor]\n\
+skills = false\n\
+rules = false\n\
+agents = false\n\
+mcps = false\n\
+hooks = false\n";
+
+/// Entries of the real `GROK_HOME` that carry user customizations (config, MCP,
+/// skills, plugins, hooks, rules, memory) or per-run state and must not be
+/// linked into the isolated home. Everything else — notably the unpublished
+/// auth/credential files — is linked so the user's login keeps working.
+const GROK_HOME_EXCLUDED: &[&str] = &[
+    "config.toml",
+    "mcp_credentials.json",
+    "skills",
+    "plugins",
+    "hooks",
+    "hooks-paths",
+    "commands",
+    "agents",
+    "rules",
+    "AGENTS.md",
+    "memory",
+    "memories",
+    "sandbox.toml",
+    "trusted_folders.toml",
+    "sessions",
+    "logs",
+    "worktrees",
+];
+
+fn source_grok_home() -> Option<PathBuf> {
+    std::env::var_os("GROK_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".grok"))
+        })
+}
+
+/// Builds a `GROK_HOME` with a locked-down `config.toml` (deny every tool, no
+/// compat imports) while linking the real home's remaining entries for auth.
+fn prepare_isolated_grok_home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let isolated_dir =
+            std::env::temp_dir().join(format!("dendrite-grok-home-{}", sanitized_user_tag()));
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&isolated_dir)
+            .ok()?;
+        if let Some(source) = source_grok_home()
+            && source != isolated_dir
+            && let Ok(entries) = fs::read_dir(&source)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name
+                    .to_str()
+                    .is_some_and(|name| GROK_HOME_EXCLUDED.contains(&name))
+                {
+                    continue;
+                }
+                let _ = sync_symlink(&isolated_dir.join(&name), &entry.path());
+            }
+        }
+        write_if_changed(&isolated_dir.join("config.toml"), ISOLATED_GROK_CONFIG).ok()?;
+        Some(isolated_dir)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 fn prepare_isolated_codex_home() -> Option<PathBuf> {
     let source = source_codex_home();
     if let Some(config_path) = source.as_ref().map(|d| d.join("config.toml"))
@@ -490,6 +646,15 @@ impl CommandRunner for ProcessRunner {
                 command.env("CODEX_HOME", isolated_home);
             }
         }
+        if is_agy && let Some(isolated_home) = prepare_isolated_agy_home() {
+            command.env("HOME", isolated_home);
+        }
+        if is_grok {
+            command.envs(GROK_LOCKDOWN_ENV.iter().copied());
+            if let Some(isolated_home) = prepare_isolated_grok_home() {
+                command.env("GROK_HOME", isolated_home);
+            }
+        }
         if is_claude || is_grok || is_agy {
             command.current_dir(std::env::temp_dir());
         }
@@ -667,7 +832,7 @@ fn extra_args_set_codex_service_tier(extra_args: &[String]) -> bool {
     })
 }
 
-fn extra_args_set_claude_settings(extra_args: &[String]) -> bool {
+fn extra_args_set_settings(extra_args: &[String]) -> bool {
     extra_args
         .iter()
         .any(|arg| arg == "--settings" || arg.starts_with("--settings="))
@@ -729,9 +894,16 @@ impl<R> DesktopCliProvider<R> {
 impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
     fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
         let (program, flags): (&str, &[&str]) = match self.cli {
+            // `--no-server` keeps AGY from attaching to a shared server that was
+            // started with the user's real `~/.gemini` (MCP servers, hooks).
             DesktopCli::Agy => (
                 "agy",
-                &["--disable-slash-commands", "--output-format", "json"],
+                &[
+                    "--disable-slash-commands",
+                    "--no-server",
+                    "--output-format",
+                    "json",
+                ],
             ),
             DesktopCli::Claude => (
                 "claude",
@@ -776,13 +948,18 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
         };
         let support = cli_fast_mode_support(self.cli, self.model.as_deref());
         let codex_overridden = extra_args_set_codex_service_tier(&self.extra_args);
-        let claude_overridden = extra_args_set_claude_settings(&self.extra_args);
+        let settings_overridden = extra_args_set_settings(&self.extra_args);
         let system_prompt = request.system_with_hint();
         let prompt = format!("{system_prompt}\n\n{}", request.user_prompt);
         let build_args = |fast_override: Option<bool>| {
             let mut args: Vec<String> = flags.iter().map(|arg| (*arg).into()).collect();
             if self.cli == DesktopCli::Claude {
                 args.extend(["--system-prompt".into(), system_prompt.clone()]);
+            }
+            // A user-supplied `--settings` in extra args is trusted and replaces
+            // the lockdown, mirroring how Claude's fast-mode settings yield.
+            if self.cli == DesktopCli::Agy && !settings_overridden {
+                args.extend(["--settings".into(), AGY_LOCKDOWN_SETTINGS.into()]);
             }
             if let Some(fast_enabled) = fast_override {
                 match (self.cli, support) {
@@ -798,7 +975,7 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
                             args.extend(["-c".into(), r#"service_tier="default""#.into()]);
                         }
                     }
-                    (DesktopCli::Claude, FastModeSupport::Supported(_)) if !claude_overridden => {
+                    (DesktopCli::Claude, FastModeSupport::Supported(_)) if !settings_overridden => {
                         if fast_enabled {
                             args.extend(["--settings".into(), r#"{"fastMode":true}"#.into()]);
                         } else {
@@ -827,7 +1004,7 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
             && matches!(support, FastModeSupport::Supported(_))
             && match self.cli {
                 DesktopCli::Codex => !codex_overridden,
-                DesktopCli::Claude => !claude_overridden,
+                DesktopCli::Claude => !settings_overridden,
                 DesktopCli::Agy | DesktopCli::Grok | DesktopCli::OpenCode => false,
             };
         let invoke = |args: &[String]| -> io::Result<String> {

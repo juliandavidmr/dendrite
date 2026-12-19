@@ -533,3 +533,84 @@ fn shift_arrows_past_the_block_edge_select_whole_blocks(cx: &mut TestAppContext)
     let selected = editor.read_with(cx, |editor, _| editor.blocks.ordered_selection().len());
     assert_eq!(selected, 3);
 }
+
+fn stack_pr(number: u64, base: &str, head: &str) -> notes_context::PrFacts {
+    notes_context::PrFacts {
+        repo: "a/b".into(),
+        number,
+        title: format!("PR {number}"),
+        url: String::new(),
+        state: notes_context::PrState::Open,
+        is_draft: false,
+        base_ref: base.into(),
+        head_ref: head.into(),
+        review: None,
+        checks: notes_context::CheckState::Unknown,
+        mergeable: None,
+        is_cross_repo: false,
+        source: "test".into(),
+    }
+}
+
+#[gpui::test]
+fn stack_claim_reorders_pr_items_with_their_children_and_undoes(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(
+        cx,
+        &[
+            "# Train\nRepo: a/b\nPRs ordenados por stack:\n- #3 tip\n- #1 base\n  - base detail\n- #2 middle\nafter",
+        ],
+    );
+    let claim_id = editor.update_in(cx, |editor, window, cx| {
+        for facts in [
+            stack_pr(1, "main", "f1"),
+            stack_pr(2, "f1", "f2"),
+            stack_pr(3, "f2", "f3"),
+        ] {
+            editor
+                .context
+                .facts
+                .insert(facts.key(), (facts, notes_context::now_ms()));
+        }
+        editor.context.note = None;
+        editor.sync_context(window, cx);
+        let ctx = editor.context.note.as_ref().unwrap();
+        assert_eq!(
+            ctx.claims.len(),
+            1,
+            "stack claim detected from the intro sentence"
+        );
+        let claim = &ctx.claims[0];
+        let check = &ctx.checks[&claim.id];
+        assert!(!check.ordered);
+        assert_eq!(ctx.stacks["gh-pr:a/b#3"].position, 3);
+        assert!(editor.context_sidecar().unwrap()["claims"][0]["items"].is_array());
+        claim.id.clone()
+    });
+    let before = texts(&editor, cx);
+    editor.update_in(cx, |editor, window, cx| {
+        editor.reorder_by_stack(&claim_id, window, cx);
+    });
+    cx.run_until_parked();
+    let after = texts(&editor, cx);
+    let list: Vec<&str> = after
+        .iter()
+        .map(String::as_str)
+        .filter(|t| t.starts_with('#') || t.contains("detail"))
+        .collect();
+    // `#3, #1, #2` already leads with the tip, so the closest stack order is tip-first;
+    // the nested detail travels with its PR.
+    assert_eq!(
+        list,
+        ["#3 tip", "#2 middle", "#1 base", "base detail"],
+        "{after:?}"
+    );
+    assert_eq!(after.last().map(String::as_str), Some("after"));
+    editor.update_in(cx, |editor, window, cx| {
+        editor.sync_context(window, cx);
+        let ctx = editor.context.note.as_ref().unwrap();
+        assert!(ctx.checks.values().all(|c| c.ordered));
+    });
+    focus_block(&editor, cx, 0, 0);
+    cx.simulate_keystrokes("escape cmd-z");
+    assert_eq!(texts(&editor, cx), before);
+}

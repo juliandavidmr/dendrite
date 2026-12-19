@@ -2811,12 +2811,15 @@ impl Editor {
             Some(inline::LensMode::Collapsed) => self.render_collapsed_view(window, cx),
             Some(inline::LensMode::Floating) => self.render_floating_view(
                 editor_width,
-                (px(EDITOR_PAD_X), px(64.0), px(24.0)),
+                (px(self.content_pad_x), px(64.0), px(24.0)),
                 window,
                 cx,
             ),
             _ => None,
         };
+        // Fill the pane edge to edge with padding that scales with its width, so blocks never
+        // touch the borders on narrow windows and don't float in empty space on wide ones.
+        self.content_pad_x = content_pad_x(editor_width);
         let suggestion_strip = self.render_suggestion_strip(cx);
 
         div()
@@ -2838,14 +2841,13 @@ impl Editor {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.writing_scroll)
-                    .px(px(EDITOR_PAD_X))
-                    .py_4()
+                    .px(px(self.content_pad_x))
+                    .pt_4()
+                    .pb(px(96.))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .max_w(px(theme::READABLE_WIDTH))
-                            .mx_auto()
                             .flex()
                             .flex_col()
                             .children(block_elements)
@@ -3360,6 +3362,7 @@ impl Editor {
             window,
             cx,
         );
+        let context_pills = self.render_context_pills(block_id, cx);
         let remaining_pills = (!block.is_text_block() && !annotations.is_empty()).then(|| {
             div().flex().flex_wrap().gap_1().children(
                 annotations
@@ -3408,7 +3411,8 @@ impl Editor {
                             .gap_1()
                             .child(content)
                             .when_some(remaining_pills, |column, pills| column.child(pills)),
-                    ),
+                    )
+                    .when_some(context_pills, |row, pills| row.child(pills)),
             )
             .into_any_element()
     }
@@ -5200,6 +5204,12 @@ impl Render for DragPreview {
             .text_color(theme::ink())
             .child(self.label.clone())
     }
+}
+
+/// Horizontal padding of the writing surface for a pane `width` wide: ~4% of the width,
+/// never tighter than the block gutter needs nor looser than a comfortable margin.
+pub(super) fn content_pad_x(width: Pixels) -> f32 {
+    (f32::from(width) * 0.04).clamp(EDITOR_PAD_X - 6.0, 56.0)
 }
 
 #[cfg(test)]

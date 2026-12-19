@@ -1,0 +1,1087 @@
+//! Context engine state for the editor: tool detection, fact fetching, claims, the bell.
+//!
+//! Recognition is synchronous and cheap (runs whenever the document hash changes); tool
+//! detection and fact fetching run on the background executor and never block typing.
+
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui::{ClipboardItem, Context, Task, Window};
+use notes_context::{
+    BlockText, Claim, ClaimPredicate, EntityKind, EntityRef, Exec, Notification,
+    NotificationCenter, NotificationKind, PrFacts, PrRef, ProviderManifest, StackCheck, StackInfo,
+    SystemExec, ToolId, ToolInfo, ToolRun, ToolStatus, check_stack_order, compute_stacks,
+    detect_claims, detect_tools, fetch_pull_requests, infer_default_repo, now_ms, recognize,
+};
+use notes_domain::{Block, BlockId, BlockKind, NoteId};
+
+use super::Editor;
+
+const RUNS_PER_NOTE: usize = 40;
+const FETCH_DEBOUNCE: Duration = Duration::from_millis(700);
+const REDETECT_AFTER: Duration = Duration::from_secs(20);
+const SNOOZE_MS: i64 = 24 * 60 * 60 * 1000;
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// What the engine understood about the open note.
+pub(super) struct NoteContext {
+    pub note_id: NoteId,
+    hash: u64,
+    pub block_ids: Vec<BlockId>,
+    pub entities: Vec<EntityRef>,
+    pub claims: Vec<Claim>,
+    pub stacks: HashMap<String, StackInfo>,
+    /// claim id → order check, once every item has facts.
+    pub checks: HashMap<String, StackCheck>,
+}
+
+impl NoteContext {
+    pub fn block_index(&self, id: BlockId) -> Option<usize> {
+        self.block_ids.iter().position(|b| *b == id)
+    }
+
+    pub fn entity_for_block(&self, index: usize) -> Option<&EntityRef> {
+        self.entities.iter().find(|e| e.block == index)
+    }
+
+    pub fn pr_refs(&self) -> Vec<PrRef> {
+        self.entities
+            .iter()
+            .map(|e| match &e.kind {
+                EntityKind::GithubPr(pr) => pr.clone(),
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum InstallPhase {
+    Confirming,
+    Running,
+}
+
+#[derive(Default)]
+pub(super) struct ToolsCard {
+    pub strip_hovered: bool,
+    pub card_hovered: bool,
+    pub close_job: Option<Task<()>>,
+}
+
+impl ToolsCard {
+    pub fn open(&self) -> bool {
+        self.strip_hovered || self.card_hovered
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ContextState {
+    pub exec: Option<Arc<SystemExec>>,
+    pub manifests: Vec<ProviderManifest>,
+    pub tools: Vec<ToolInfo>,
+    tools_checked_at: Option<Instant>,
+    pub detecting: bool,
+    detect_job: Option<Task<()>>,
+    /// entity key → (facts, fetched at ms).
+    pub facts: HashMap<String, (PrFacts, i64)>,
+    pub runs: HashMap<NoteId, Vec<ToolRun>>,
+    pub note: Option<NoteContext>,
+    fetch_job: Option<Task<()>>,
+    pub fetching: bool,
+    /// Preferred tool that was unavailable on the last fetch.
+    pub unavailable: Option<ToolId>,
+    /// Keys the last fetch could not resolve (shown as `?`).
+    pub unresolved: HashSet<String>,
+    pub notifications: NotificationCenter,
+    pub bell_open: bool,
+    pub tools_card: ToolsCard,
+    /// note → claim id → confirmed/rejected.
+    pub decisions: HashMap<NoteId, HashMap<String, bool>>,
+    pub paused: HashSet<NoteId>,
+    pub install: HashMap<ToolId, InstallPhase>,
+    /// tool → (notes using it, note titles sample) across the library.
+    pub needed_by: HashMap<ToolId, Vec<String>>,
+    library_scanned: bool,
+    /// Ordered-ness of confirmed claims last time facts arrived (to notify on transitions).
+    last_order: HashMap<String, bool>,
+}
+
+/// Recognizer input for one block: plain text plus link targets.
+pub(super) fn block_text(block: &Block) -> BlockText {
+    let mut text = block.plain_text();
+    if let Some(runs) = block.runs() {
+        for run in runs {
+            if let Some(link) = &run.marks.link {
+                text.push(' ');
+                text.push_str(link);
+            }
+        }
+    }
+    let is_list = matches!(
+        block.kind,
+        BlockKind::BulletedList { .. }
+            | BlockKind::NumberedList { .. }
+            | BlockKind::Checklist { .. }
+    );
+    BlockText {
+        text,
+        is_list,
+        indent: block.indent(),
+    }
+}
+
+/// Line-based approximation used for library-wide scans of stored Markdown.
+fn markdown_blocks(markdown: &str) -> Vec<BlockText> {
+    markdown
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let indent = ((line.len() - trimmed.len()) / 2).min(6) as u8;
+            let is_list = trimmed.starts_with("- ")
+                || trimmed.starts_with("* ")
+                || trimmed
+                    .split_once(". ")
+                    .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            BlockText {
+                text: trimmed.to_owned(),
+                is_list,
+                indent,
+            }
+        })
+        .collect()
+}
+
+fn hash_blocks(blocks: &[Block], texts: &[BlockText]) -> u64 {
+    let mut h = DefaultHasher::new();
+    for (block, text) in blocks.iter().zip(texts) {
+        block.id.hash(&mut h);
+        text.text.hash(&mut h);
+        text.is_list.hash(&mut h);
+        text.indent.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn tool_status_notification(
+    tool: &ToolInfo,
+    needed_by: &[String],
+    manifests: &[ProviderManifest],
+    now: i64,
+) -> Option<Notification> {
+    let purposes: Vec<&str> = manifests
+        .iter()
+        .filter(|m| m.tool == tool.id && m.enabled)
+        .map(|m| m.purpose.as_str())
+        .collect();
+    let used = match needed_by.len() {
+        0 => return None,
+        1 => format!("Would be used in “{}”", needed_by[0]),
+        n => format!("Would be used in {n} notes"),
+    };
+    let purpose = purposes
+        .first()
+        .map(|p| format!(" to {}", lowercase_first(p)))
+        .unwrap_or_default();
+    let (id, kind, title) = match &tool.status {
+        ToolStatus::Ready { .. } => return None,
+        ToolStatus::Missing => (
+            format!("tool-missing:{}", tool.id),
+            NotificationKind::ToolMissing { tool: tool.id },
+            format!("{} is not installed", tool.id.label()),
+        ),
+        ToolStatus::NeedsAuth { .. } => (
+            format!("tool-auth:{}", tool.id),
+            NotificationKind::ToolNeedsAuth { tool: tool.id },
+            format!("{} is not signed in", tool.id.label()),
+        ),
+        ToolStatus::Outdated { found, min } => (
+            format!("tool-outdated:{}", tool.id),
+            NotificationKind::ToolOutdated {
+                tool: tool.id,
+                found: found.clone(),
+                min: min.clone(),
+            },
+            format!("{} {found} is too old (needs {min})", tool.id.label()),
+        ),
+    };
+    Some(Notification::new(
+        id,
+        kind,
+        title,
+        format!("{used}{purpose}."),
+        now,
+    ))
+}
+
+fn lowercase_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+fn tool_notification_ids(tool: ToolId) -> [String; 3] {
+    [
+        format!("tool-missing:{tool}"),
+        format!("tool-auth:{tool}"),
+        format!("tool-outdated:{tool}"),
+    ]
+}
+
+fn state_label(f: &PrFacts) -> &'static str {
+    match (f.state, f.is_draft) {
+        (notes_context::PrState::Merged, _) => "merged",
+        (notes_context::PrState::Closed, _) => "closed",
+        (_, true) => "draft",
+        _ => "open",
+    }
+}
+
+impl Editor {
+    pub(super) fn init_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (manifests, warning) = self.state.provider_manifests();
+        self.context.manifests = manifests;
+        if let Some(warning) = warning {
+            self.status.set_error(warning);
+        }
+        if let Ok((items, muted)) = self.state.load_notifications() {
+            self.context.notifications = NotificationCenter::new(items, muted);
+        }
+        self.context.decisions = self.state.load_claim_decisions().unwrap_or_default();
+        self.context.paused = self.state.load_paused_notes().unwrap_or_default();
+        // Tests inject tools and facts; they must never spawn the user's real CLIs.
+        if !cfg!(test) {
+            self.detect_tools(window, cx);
+        }
+    }
+
+    /// Resolves PATH (first time) and re-detects every tool in the background.
+    pub(super) fn detect_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context.detecting {
+            return;
+        }
+        self.context.detecting = true;
+        let existing = self.context.exec.clone();
+        let manifests = self.context.manifests.clone();
+        let executor = cx.background_executor().clone();
+        self.context.detect_job = Some(cx.spawn_in(window, async move |this, cx| {
+            let (exec, tools) = executor
+                .spawn(async move {
+                    let exec = existing.unwrap_or_else(|| Arc::new(SystemExec::discover()));
+                    let tools = detect_tools(exec.as_ref(), &manifests);
+                    (exec, tools)
+                })
+                .await;
+            let _ = this.update_in(cx, |editor, window, cx| {
+                editor.context.detecting = false;
+                editor.context.detect_job = None;
+                editor.context.exec = Some(exec);
+                editor.apply_tool_detection(tools, window, cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn apply_tool_detection(
+        &mut self,
+        tools: Vec<ToolInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let newly_ready: Vec<ToolId> = tools
+            .iter()
+            .filter(|t| t.status.is_ready())
+            .filter(|t| {
+                self.context
+                    .tools
+                    .iter()
+                    .any(|old| old.id == t.id && !old.status.is_ready())
+            })
+            .map(|t| t.id)
+            .collect();
+        self.context.tools = tools;
+        self.context.tools_checked_at = Some(Instant::now());
+        if !self.context.library_scanned {
+            self.context.library_scanned = true;
+            self.scan_library_for_tool_needs();
+        }
+        self.reconcile_tool_notifications();
+        if !newly_ready.is_empty() {
+            let names: Vec<&str> = newly_ready.iter().map(|t| t.bin()).collect();
+            self.status
+                .set_info(format!("{} ready · refreshing context", names.join(", ")));
+            // Facts fetched through a fallback (or not at all) are worth refreshing now.
+            self.context
+                .facts
+                .retain(|_, (f, _)| f.source == notes_context::manifest::GITHUB_PR_GH);
+            self.context.unresolved.clear();
+            self.schedule_context_fetch(window, cx, true);
+        } else {
+            self.schedule_context_fetch(window, cx, false);
+        }
+    }
+
+    /// Which tools the library's notes would use, so install suggestions only appear when
+    /// they would actually help.
+    fn scan_library_for_tool_needs(&mut self) {
+        let Ok(notes) = self.state.all_note_texts() else {
+            return;
+        };
+        let mut titles = Vec::new();
+        for (_, title, markdown) in notes {
+            let blocks = markdown_blocks(&markdown);
+            let default_repo = infer_default_repo(&blocks);
+            if !recognize(&blocks, default_repo.as_deref()).is_empty() {
+                titles.push(if title.trim().is_empty() {
+                    "Untitled".to_owned()
+                } else {
+                    title
+                });
+            }
+        }
+        self.record_need(&titles);
+    }
+
+    fn record_need(&mut self, titles: &[String]) {
+        let tools: Vec<ToolId> =
+            notes_context::manifest::chain_for(&self.context.manifests, "github_pr")
+                .iter()
+                .map(|m| m.tool)
+                .take(1)
+                .collect();
+        for tool in tools {
+            let entry = self.context.needed_by.entry(tool).or_default();
+            for title in titles {
+                if !entry.contains(title) {
+                    entry.push(title.clone());
+                }
+            }
+        }
+    }
+
+    fn reconcile_tool_notifications(&mut self) {
+        let now = now_ms();
+        let tools = self.context.tools.clone();
+        for tool in &tools {
+            let needed = self
+                .context
+                .needed_by
+                .get(&tool.id)
+                .cloned()
+                .unwrap_or_default();
+            let wanted = tool_status_notification(tool, &needed, &self.context.manifests, now);
+            let keep = wanted.as_ref().map(|n| n.id.clone());
+            for id in tool_notification_ids(tool.id) {
+                if Some(&id) != keep.as_ref()
+                    && let Some(resolved) = self.context.notifications.resolve(&id)
+                {
+                    let _ = self.state.save_notification(&resolved);
+                }
+            }
+            if let Some(notification) = wanted
+                && let Some(stored) = self.context.notifications.upsert(notification)
+            {
+                let _ = self.state.save_notification(&stored);
+            }
+        }
+    }
+
+    /// Re-detects after the user returns to the app, e.g. from installing a tool.
+    pub(super) fn on_window_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stale = self
+            .context
+            .tools_checked_at
+            .is_none_or(|at| at.elapsed() >= REDETECT_AFTER);
+        let any_needed_unready = self.context.tools.iter().any(|t| {
+            !t.status.is_ready()
+                && self
+                    .context
+                    .needed_by
+                    .get(&t.id)
+                    .is_some_and(|n| !n.is_empty())
+        });
+        if stale && any_needed_unready {
+            self.detect_tools(window, cx);
+        }
+    }
+
+    /// Recomputes entities and claims when the document changed; called every render, so it
+    /// returns immediately when nothing did.
+    pub(super) fn sync_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note_id) = self.state.note.as_ref().map(|n| n.id) else {
+            self.context.note = None;
+            return;
+        };
+        let texts: Vec<BlockText> = self.blocks.doc.blocks.iter().map(block_text).collect();
+        let hash = hash_blocks(&self.blocks.doc.blocks, &texts);
+        if self
+            .context
+            .note
+            .as_ref()
+            .is_some_and(|c| c.note_id == note_id && c.hash == hash)
+        {
+            return;
+        }
+        let note_changed = self
+            .context
+            .note
+            .as_ref()
+            .is_none_or(|c| c.note_id != note_id);
+        let default_repo = infer_default_repo(&texts);
+        let entities = recognize(&texts, default_repo.as_deref());
+        let claims = detect_claims(&texts, &entities);
+        let missing: Vec<String> = entities
+            .iter()
+            .map(|e| e.key.clone())
+            .filter(|k| !self.context.facts.contains_key(k))
+            .collect();
+        if !missing.is_empty()
+            && let Ok(cached) = self.state.load_pr_facts(&missing)
+        {
+            for (facts, at) in cached {
+                self.context.facts.insert(facts.key(), (facts, at));
+            }
+        }
+        if !entities.is_empty() {
+            let title = self
+                .state
+                .note
+                .as_ref()
+                .map(|n| n.title.clone())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Untitled".into());
+            let before = self.context.needed_by.values().map(Vec::len).sum::<usize>();
+            self.record_need(&[title]);
+            if self.context.needed_by.values().map(Vec::len).sum::<usize>() != before {
+                self.reconcile_tool_notifications();
+            }
+        }
+        self.context.note = Some(NoteContext {
+            note_id,
+            hash,
+            block_ids: self.blocks.doc.blocks.iter().map(|b| b.id).collect(),
+            entities,
+            claims,
+            stacks: HashMap::new(),
+            checks: HashMap::new(),
+        });
+        if note_changed {
+            self.context.unresolved.clear();
+            self.context.last_order.clear();
+        }
+        self.recompute_derived(false);
+        self.schedule_context_fetch(window, cx, false);
+    }
+
+    /// Stack positions and claim checks from the facts currently known.
+    fn recompute_derived(&mut self, notify_transitions: bool) {
+        let Some(ctx) = self.context.note.as_mut() else {
+            return;
+        };
+        let facts: Vec<PrFacts> = ctx
+            .entities
+            .iter()
+            .filter_map(|e| self.context.facts.get(&e.key).map(|(f, _)| f.clone()))
+            .collect();
+        ctx.stacks = compute_stacks(&facts);
+        ctx.checks = ctx
+            .claims
+            .iter()
+            .filter_map(|claim| {
+                check_stack_order(&claim.keys(), &ctx.stacks).map(|check| (claim.id.clone(), check))
+            })
+            .collect();
+        let decisions = self
+            .context
+            .decisions
+            .get(&ctx.note_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut transitions = Vec::new();
+        for (claim_id, check) in &ctx.checks {
+            if decisions.get(claim_id) != Some(&true) {
+                continue;
+            }
+            let was = self
+                .context
+                .last_order
+                .insert(claim_id.clone(), check.ordered);
+            if notify_transitions && was == Some(true) && !check.ordered {
+                transitions.push(claim_id.clone());
+            }
+        }
+        let note_id = ctx.note_id;
+        if !transitions.is_empty() {
+            let title = self
+                .state
+                .note
+                .as_ref()
+                .map(|n| n.title.clone())
+                .unwrap_or_default();
+            let mut n = Notification::new(
+                format!("stack-order:{}", note_id.0),
+                NotificationKind::StackOutOfOrder {
+                    note_id: note_id.0.to_string(),
+                    note_title: title.clone(),
+                },
+                "Stack list is out of order",
+                format!(
+                    "PRs in “{}” no longer follow their stack. Reorder from the list.",
+                    if title.is_empty() { "Untitled" } else { &title }
+                ),
+                now_ms(),
+            );
+            n.note_id = Some(note_id.0.to_string());
+            if let Some(stored) = self.context.notifications.upsert(n) {
+                let _ = self.state.save_notification(&stored);
+            }
+        }
+    }
+
+    fn ttl_ms(&self) -> i64 {
+        notes_context::manifest::find(
+            &self.context.manifests,
+            notes_context::manifest::GITHUB_PR_GH,
+        )
+        .map_or(300, |m| m.ttl_secs) as i64
+            * 1000
+    }
+
+    /// Fetches facts for entities that are missing or older than their TTL.
+    pub(super) fn schedule_context_fetch(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        force: bool,
+    ) {
+        let (Some(exec), Some(ctx)) = (self.context.exec.clone(), self.context.note.as_ref())
+        else {
+            return;
+        };
+        if self.context.paused.contains(&ctx.note_id) || self.context.fetch_job.is_some() && !force
+        {
+            return;
+        }
+        let now = now_ms();
+        let ttl = self.ttl_ms();
+        let prs: Vec<PrRef> = ctx
+            .pr_refs()
+            .into_iter()
+            .filter(|pr| {
+                force
+                    || self
+                        .context
+                        .facts
+                        .get(&pr.key())
+                        .is_none_or(|(_, at)| now - at >= ttl)
+            })
+            .filter(|pr| force || !self.context.unresolved.contains(&pr.key()))
+            .collect();
+        if prs.is_empty() {
+            return;
+        }
+        let note_id = ctx.note_id;
+        let tools = self.context.tools.clone();
+        let manifests = self.context.manifests.clone();
+        let executor = cx.background_executor().clone();
+        self.context.fetching = true;
+        self.context.fetch_job = Some(cx.spawn_in(window, async move |this, cx| {
+            executor.timer(FETCH_DEBOUNCE).await;
+            let result = executor
+                .spawn(async move {
+                    let exec: &dyn Exec = exec.as_ref();
+                    fetch_pull_requests(exec, &tools, &manifests, &prs, now_ms())
+                })
+                .await;
+            let _ = this.update_in(cx, |editor, _, cx| {
+                editor.context.fetch_job = None;
+                editor.context.fetching = false;
+                editor.apply_fetch(note_id, result);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn apply_fetch(&mut self, note_id: NoteId, result: notes_context::FetchResult) {
+        let now = now_ms();
+        let mut changed_states = Vec::new();
+        for facts in &result.facts {
+            let key = facts.key();
+            if let Some((old, _)) = self.context.facts.get(&key)
+                && old.state != facts.state
+            {
+                changed_states.push((
+                    key.clone(),
+                    state_label(old),
+                    state_label(facts),
+                    facts.title.clone(),
+                ));
+            }
+            self.context.facts.insert(key, (facts.clone(), now));
+        }
+        if let Err(error) = self.state.save_pr_facts(&result.facts, now) {
+            self.status.set_error(format!("Context cache: {error}"));
+        }
+        let runs = self.context.runs.entry(note_id).or_default();
+        runs.extend(result.runs);
+        if runs.len() > RUNS_PER_NOTE {
+            let excess = runs.len() - RUNS_PER_NOTE;
+            runs.drain(..excess);
+        }
+        self.context.unavailable = result.unavailable;
+        self.context.unresolved.extend(result.unresolved);
+        for (key, from, to, title) in changed_states {
+            let mut n = Notification::new(
+                format!("pr-state:{key}"),
+                NotificationKind::PrStateChanged {
+                    note_id: note_id.0.to_string(),
+                    entity_key: key.clone(),
+                    from: from.into(),
+                    to: to.into(),
+                },
+                format!("{} was {to}", key.trim_start_matches("gh-pr:")),
+                if title.is_empty() {
+                    format!("Was {from}.")
+                } else {
+                    format!("“{title}” · was {from}.")
+                },
+                now,
+            );
+            n.note_id = Some(note_id.0.to_string());
+            if let Some(stored) = self.context.notifications.upsert(n) {
+                let _ = self.state.save_notification(&stored);
+            }
+        }
+        if self
+            .context
+            .note
+            .as_ref()
+            .is_some_and(|c| c.note_id == note_id)
+        {
+            self.recompute_derived(true);
+        }
+    }
+
+    /// Model-facing summary of entities, facts and claims for the open note.
+    pub(super) fn context_sidecar(&self) -> Option<serde_json::Value> {
+        let ctx = self.context.note.as_ref()?;
+        let facts: HashMap<String, PrFacts> = ctx
+            .entities
+            .iter()
+            .filter_map(|e| {
+                self.context
+                    .facts
+                    .get(&e.key)
+                    .map(|(f, _)| (e.key.clone(), f.clone()))
+            })
+            .collect();
+        let decisions = self
+            .context
+            .decisions
+            .get(&ctx.note_id)
+            .cloned()
+            .unwrap_or_default();
+        notes_context::sidecar::build_sidecar(
+            &ctx.entities,
+            &facts,
+            &ctx.stacks,
+            &ctx.claims,
+            &decisions,
+        )
+    }
+
+    pub(super) fn claim_decision(&self, claim_id: &str) -> Option<bool> {
+        let ctx = self.context.note.as_ref()?;
+        self.context
+            .decisions
+            .get(&ctx.note_id)?
+            .get(claim_id)
+            .copied()
+    }
+
+    pub(super) fn decide_claim(
+        &mut self,
+        claim_id: String,
+        confirmed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(note_id) = self.context.note.as_ref().map(|c| c.note_id) else {
+            return;
+        };
+        self.context
+            .decisions
+            .entry(note_id)
+            .or_default()
+            .insert(claim_id, confirmed);
+        if let Err(error) = self.state.save_claim_decisions(&self.context.decisions) {
+            self.status.set_error(error.to_string());
+        }
+        self.recompute_derived(false);
+        cx.notify();
+    }
+
+    /// Rewrites the list so its PR items follow stack order. Children travel with their item;
+    /// other blocks in the list keep their slots. Undoable like any block edit.
+    pub(super) fn reorder_by_stack(
+        &mut self,
+        claim_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ctx) = self.context.note.as_ref() else {
+            return;
+        };
+        let (Some(claim), Some(check)) = (
+            ctx.claims.iter().find(|c| c.id == claim_id),
+            ctx.checks.get(claim_id),
+        ) else {
+            return;
+        };
+        if check.ordered
+            || ctx.block_ids
+                != self
+                    .blocks
+                    .doc
+                    .blocks
+                    .iter()
+                    .map(|b| b.id)
+                    .collect::<Vec<_>>()
+        {
+            return;
+        }
+        let region = claim.list_start..claim.list_end;
+        let mut segments: Vec<(Option<String>, Vec<Block>)> = Vec::new();
+        let mut idx = region.start;
+        while idx < region.end {
+            if let Some(item) = claim.items.iter().find(|i| i.blocks.first() == Some(&idx)) {
+                let blocks = item
+                    .blocks
+                    .iter()
+                    .map(|&b| self.blocks.doc.blocks[b].clone())
+                    .collect();
+                segments.push((Some(item.entity_key.clone()), blocks));
+                idx += item.blocks.len();
+            } else {
+                segments.push((None, vec![self.blocks.doc.blocks[idx].clone()]));
+                idx += 1;
+            }
+        }
+        let reordered: Vec<Block> =
+            notes_context::stack::reorder_segments(&segments, &check.target)
+                .into_iter()
+                .flatten()
+                .collect();
+        self.push_block_undo();
+        self.blocks.doc.blocks.splice(region, reordered);
+        self.commit_block_document(window, cx);
+        self.status.set_info("Reordered by stack · ⌘Z to undo");
+    }
+
+    pub(super) fn refresh_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context.fetch_job = None;
+        self.context.unresolved.clear();
+        self.schedule_context_fetch(window, cx, true);
+    }
+
+    pub(super) fn toggle_context_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note_id) = self.context.note.as_ref().map(|c| c.note_id) else {
+            return;
+        };
+        if !self.context.paused.remove(&note_id) {
+            self.context.paused.insert(note_id);
+            self.context.fetch_job = None;
+            self.context.fetching = false;
+        }
+        if let Err(error) = self.state.save_paused_notes(&self.context.paused) {
+            self.status.set_error(error.to_string());
+        }
+        self.schedule_context_fetch(window, cx, false);
+        cx.notify();
+    }
+
+    /// Selects the blocks a purpose used and moves focus to the first one.
+    pub(super) fn reveal_entities(
+        &mut self,
+        keys: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ctx) = self.context.note.as_ref() else {
+            return;
+        };
+        let ids: Vec<BlockId> = ctx
+            .entities
+            .iter()
+            .filter(|e| keys.contains(&e.key))
+            .filter_map(|e| ctx.block_ids.get(e.block).copied())
+            .collect();
+        let Some(&first) = ids.first() else {
+            return;
+        };
+        self.focus_block(first, Some(0), window, cx);
+        window.focus(&self.blocks.selection_focus);
+        self.blocks.selected_blocks = ids;
+        self.blocks.selection_anchor = Some(first);
+        cx.notify();
+    }
+
+    // ---- Bell actions -------------------------------------------------------------------
+
+    fn persist_notification(&mut self, stored: Option<Notification>) {
+        if let Some(n) = stored
+            && let Err(error) = self.state.save_notification(&n)
+        {
+            self.status.set_error(error.to_string());
+        }
+    }
+
+    pub(super) fn toggle_bell(&mut self, cx: &mut Context<Self>) {
+        self.context.bell_open = !self.context.bell_open;
+        if self.context.bell_open {
+            for n in self.context.notifications.mark_all_read(now_ms()) {
+                let _ = self.state.save_notification(&n);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn dismiss_notification(&mut self, id: &str, cx: &mut Context<Self>) {
+        let stored = self.context.notifications.resolve(id);
+        self.persist_notification(stored);
+        cx.notify();
+    }
+
+    pub(super) fn snooze_notification(&mut self, id: &str, cx: &mut Context<Self>) {
+        let stored = self.context.notifications.snooze(id, now_ms() + SNOOZE_MS);
+        self.persist_notification(stored);
+        cx.notify();
+    }
+
+    pub(super) fn mute_notification(&mut self, id: &str, cx: &mut Context<Self>) {
+        let stored = self.context.notifications.mute(id);
+        self.persist_notification(stored);
+        if let Err(error) = self
+            .state
+            .save_muted_notifications(self.context.notifications.muted())
+        {
+            self.status.set_error(error.to_string());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn install_hint(&self, tool: ToolId) -> Option<&notes_context::manifest::Install> {
+        self.context
+            .manifests
+            .iter()
+            .find(|m| m.tool == tool && (m.install.brew.is_some() || m.install.docs.is_some()))
+            .map(|m| &m.install)
+    }
+
+    pub(super) fn install_command(&self, tool: ToolId) -> Option<String> {
+        let brew = self.install_hint(tool)?.brew.clone()?;
+        Some(format!("brew install {brew}"))
+    }
+
+    pub(super) fn brew_available(&self) -> bool {
+        self.context
+            .exec
+            .as_ref()
+            .is_some_and(|e| e.which("brew").is_some())
+    }
+
+    pub(super) fn open_tool_docs(&mut self, tool: ToolId, cx: &mut Context<Self>) {
+        if let Some(docs) = self.install_hint(tool).and_then(|i| i.docs.clone()) {
+            cx.open_url(&docs);
+        }
+    }
+
+    /// Two-step install: the first click shows the exact command, the second runs it.
+    pub(super) fn install_tool(
+        &mut self,
+        tool: ToolId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.context.install.get(&tool) {
+            Some(InstallPhase::Running) => return,
+            None => {
+                self.context.install.insert(tool, InstallPhase::Confirming);
+                cx.notify();
+                return;
+            }
+            Some(InstallPhase::Confirming) => {}
+        }
+        let (Some(exec), Some(formula)) = (
+            self.context.exec.clone(),
+            self.install_hint(tool).and_then(|i| i.brew.clone()),
+        ) else {
+            return;
+        };
+        if !formula
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '@' | '/' | '.'))
+        {
+            self.status.set_error(format!(
+                "Refusing to install unexpected formula “{formula}”"
+            ));
+            return;
+        }
+        let Some(brew) = exec.which("brew") else {
+            self.status
+                .set_error("Homebrew is not installed: copy the command or open the docs");
+            self.context.install.remove(&tool);
+            return;
+        };
+        self.context.install.insert(tool, InstallPhase::Running);
+        self.status
+            .set_info(format!("Installing {}…", tool.label()));
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let out = executor
+                .spawn(
+                    async move { exec.run(&brew, &["install".into(), formula], INSTALL_TIMEOUT) },
+                )
+                .await;
+            let _ = this.update_in(cx, |editor, window, cx| {
+                editor.context.install.remove(&tool);
+                match out {
+                    Ok(out) if out.success() => {
+                        editor
+                            .status
+                            .set_info(format!("Installed {}", tool.label()));
+                    }
+                    Ok(out) => {
+                        let detail = out
+                            .stderr
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("brew failed");
+                        editor.status.set_error(format!(
+                            "Install failed: {}",
+                            notes_context::redact::redact(detail)
+                        ));
+                    }
+                    Err(error) => editor.status.set_error(format!("Install failed: {error}")),
+                }
+                editor.detect_tools(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Interactive sign-in can't run headless: open it in Terminal (macOS) or copy it.
+    pub(super) fn open_tool_login(&mut self, tool: ToolId, cx: &mut Context<Self>) {
+        let Some(login) = self
+            .context
+            .manifests
+            .iter()
+            .find(|m| m.tool == tool && m.install.login.is_some())
+            .and_then(|m| m.install.login.clone())
+        else {
+            return;
+        };
+        let command = login.join(" ");
+        let safe = command
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '/'));
+        if cfg!(target_os = "macos")
+            && safe
+            && let Some(exec) = self.context.exec.clone()
+            && let Some(osascript) = exec.which("osascript")
+        {
+            let script = format!(
+                "tell application \"Terminal\"\nactivate\ndo script \"{command}\"\nend tell"
+            );
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = exec.run(&osascript, &["-e".into(), script], Duration::from_secs(10));
+                })
+                .detach();
+            self.status
+                .set_info(format!("Finish “{command}” in Terminal, then come back"));
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+            self.status
+                .set_info(format!("Copied “{command}”: run it in a terminal"));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_notification_note(
+        &mut self,
+        note_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(uuid) = uuid::Uuid::parse_str(note_id) {
+            self.context.bell_open = false;
+            self.navigate_to(NoteId(uuid), true, window, cx);
+        }
+    }
+}
+
+/// `ClaimPredicate` label for chips.
+pub(super) fn claim_label(predicate: ClaimPredicate) -> &'static str {
+    match predicate {
+        ClaimPredicate::OrderedByStack => "List ordered by stack",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_text_includes_link_targets_and_list_shape() {
+        let mut block = Block::bulleted("Fix auth", 1);
+        if let Some(runs) = block.runs_mut() {
+            runs[0].marks.link = Some("https://github.com/a/b/pull/5".into());
+        }
+        let text = block_text(&block);
+        assert!(text.is_list);
+        assert_eq!(text.indent, 1);
+        assert_eq!(recognize(&[text], None)[0].key, "gh-pr:a/b#5");
+    }
+
+    #[test]
+    fn markdown_scan_spots_pr_lists() {
+        let blocks = markdown_blocks("Repo: a/b\n\n- #1 base\n  - child\n1. #2 next");
+        assert!(blocks[2].is_list && blocks[3].indent == 1 && blocks[4].is_list);
+        let repo = infer_default_repo(&blocks);
+        assert_eq!(recognize(&blocks, repo.as_deref()).len(), 2);
+    }
+
+    #[test]
+    fn tool_notifications_need_a_note_that_uses_the_tool() {
+        let manifests = notes_context::builtin_providers();
+        let gh = ToolInfo {
+            id: ToolId::Gh,
+            status: ToolStatus::Missing,
+            path: None,
+        };
+        assert!(tool_status_notification(&gh, &[], &manifests, 1).is_none());
+        let n =
+            tool_status_notification(&gh, &["Sprint".into(), "Q3".into()], &manifests, 1).unwrap();
+        assert_eq!(n.id, "tool-missing:gh");
+        assert_eq!(n.title, "GitHub CLI (gh) is not installed");
+        assert!(
+            n.body
+                .starts_with("Would be used in 2 notes to read pull request state")
+        );
+        let ready = ToolInfo {
+            status: ToolStatus::Ready {
+                version: "2.6".into(),
+            },
+            ..gh
+        };
+        assert!(tool_status_notification(&ready, &["x".into()], &manifests, 1).is_none());
+    }
+}
