@@ -162,6 +162,7 @@ pub struct Editor {
     context_menu: Option<ContextMenuState>,
     sidebar: bool,
     views_panel: bool,
+    exact_number: Option<inline::ExactNumberEdit>,
     inspecting: bool,
     show_settings: bool,
     annotations_dirty: bool,
@@ -273,6 +274,7 @@ impl Editor {
             context_menu: None,
             sidebar: true,
             views_panel: false,
+            exact_number: None,
             inspecting: false,
             show_settings: false,
             annotations_dirty: true,
@@ -355,6 +357,7 @@ impl Editor {
         self.cancel_suggest_job();
         self.code_output.clear();
         self.selection = None;
+        self.exact_number = None;
         self.ai_suggestions.clear();
         self.ai_inline_calcs.clear();
         self.ai_calc_snapshots = InlineCalcSnapshot::default();
@@ -591,6 +594,7 @@ impl Editor {
         if note.markdown == text.as_ref() {
             return;
         }
+        self.exact_number = None;
         let preserve_ai = self.suppress_ai_reset;
         self.discard_live_changes();
         self.doc_cache = None;
@@ -1603,6 +1607,9 @@ impl Editor {
         } else {
             self.selection_tools(&self.input, window, cx)
         };
+        if let Some(prompt) = self.exact_number_prompt(cx) {
+            root = root.child(prompt);
+        }
         if let Some(tools) = selection_tools {
             root = root.child(tools);
         }

@@ -40,6 +40,7 @@ impl Editor {
     ) -> impl IntoElement {
         let has_view = self.state.view.is_some();
         let scenario = self.is_scenario();
+        let scenario_summary = self.scenario_summary();
         let placement = self.effective_lens_mode();
         let docked_view = if placement == Some(inline::LensMode::Drawer) {
             Some(self.live_evaluated())
@@ -308,7 +309,7 @@ impl Editor {
                                         .when(scenario, |row| {
                                             row.child(
                                                 Button::new("docked-commit-preview")
-                                                    .label("Commit")
+                                                    .label("Apply")
                                                     .ghost()
                                                     .xsmall()
                                                     .compact()
@@ -346,6 +347,7 @@ impl Editor {
                                             )
                                         }),
                                 )
+                                .when_some(scenario_summary, |view, summary| view.child(summary))
                                 .child(content),
                         )
                     })

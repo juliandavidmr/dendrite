@@ -12,7 +12,7 @@ Runner: `cargo test --locked --offline -p notes-desktop`; GPUI runtime shaders a
 ## Tasks
 
 - [x] T1 · S1 · inline · cd6dfde · Missing-method RED; recipe evaluation, source isolation and reopen test GREEN; RDD medium/under_budget.
-- [ ] T2 · S2 · inline · pending · Markdown presentation and editing actions.
+- [x] T2 · S2 · inline · bf2185c · Parser/selection RED and GREEN; RDD medium/under_budget. Native render check pending.
 - [ ] T3 · S3 · inline · pending · Direct numeric input and clear scenario confirmation.
 - [ ] T4 · S4 · inline · pending · Outline and result provenance navigation.
 
