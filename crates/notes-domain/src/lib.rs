@@ -385,6 +385,7 @@ impl fmt::Debug for ProviderConfig {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DesktopCli {
+    Agy,
     Claude,
     Codex,
     Grok,

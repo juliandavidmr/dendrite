@@ -297,6 +297,33 @@ fn extract_opencode_json_output(raw: &str) -> io::Result<String> {
     }
 }
 
+fn extract_agy_json_output(raw: &str) -> io::Result<String> {
+    let trimmed = raw.trim();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && value.is_object()
+    {
+        let status = value.get("status").and_then(|v| v.as_str());
+        if status == Some("SUCCESS")
+            && let Some(text) = value.get("response").and_then(|v| v.as_str())
+        {
+            return Ok(text.to_owned());
+        }
+        if status.is_some_and(|s| s != "SUCCESS") {
+            let message = value["error"]
+                .as_str()
+                .or_else(|| value["error"]["message"].as_str())
+                .or_else(|| value["message"].as_str())
+                .or_else(|| value["response"].as_str())
+                .unwrap_or("AGY run failed");
+            return Err(io::Error::other(message.to_owned()));
+        }
+        if let Some(text) = value.get("response").and_then(|v| v.as_str()) {
+            return Ok(text.to_owned());
+        }
+    }
+    Ok(raw.to_owned())
+}
+
 fn extract_codex_json_output(raw: &str) -> io::Result<String> {
     let mut saw_event = false;
     let mut last_message: Option<String> = None;
@@ -389,6 +416,7 @@ impl ProcessRunner {
 
 impl CommandRunner for ProcessRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<String> {
+        let is_agy = is_program_name(program, "agy");
         let is_codex = is_program_name(program, "codex");
         let is_claude = is_program_name(program, "claude");
         let is_opencode = is_program_name(program, "opencode");
@@ -405,7 +433,7 @@ impl CommandRunner for ProcessRunner {
                 command.env("CODEX_HOME", isolated_home);
             }
         }
-        if is_claude || is_grok {
+        if is_claude || is_grok || is_agy {
             command.current_dir(std::env::temp_dir());
         }
         let streaming_cli: Option<&'static str> = if is_codex && args.iter().any(|arg| arg == "--json")
@@ -512,6 +540,19 @@ impl CommandRunner for ProcessRunner {
                 .and_then(|handle| handle.join().ok())
                 .unwrap_or_default();
             if !status.success() {
+                if stderr.iter().all(u8::is_ascii_whitespace)
+                    && let Ok(raw_stdout) = std::str::from_utf8(&stdout)
+                {
+                    let extracted = match cli_name {
+                        "codex" => extract_codex_json_output(raw_stdout),
+                        "claude" => extract_claude_json_output(raw_stdout),
+                        "opencode" => extract_opencode_json_output(raw_stdout),
+                        _ => Ok(String::new()),
+                    };
+                    if let Err(err) = extracted {
+                        return Err(format_cli_failure(status, err.to_string().as_bytes()));
+                    }
+                }
                 return Err(format_cli_failure(status, &stderr));
             }
             return String::from_utf8(stdout).map_err(io::Error::other);
@@ -545,6 +586,13 @@ impl CommandRunner for ProcessRunner {
             .unwrap_or_default();
 
         if !status.success() {
+            if is_agy
+                && stderr.iter().all(u8::is_ascii_whitespace)
+                && let Ok(raw_stdout) = std::str::from_utf8(&stdout)
+                && let Err(err) = extract_agy_json_output(raw_stdout)
+            {
+                return Err(format_cli_failure(status, err.to_string().as_bytes()));
+            }
             return Err(format_cli_failure(status, &stderr));
         }
         String::from_utf8(stdout).map_err(io::Error::other)
@@ -621,6 +669,7 @@ impl<R> DesktopCliProvider<R> {
 impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
     fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
         let (program, flags): (&str, &[&str]) = match self.cli {
+            DesktopCli::Agy => ("agy", &["--disable-slash-commands", "--output-format", "json"]),
             DesktopCli::Claude => (
                 "claude",
                 &[
@@ -702,6 +751,8 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
             args.extend(self.extra_args.iter().cloned());
             if self.cli == DesktopCli::Grok {
                 args.push(format!("--single={prompt}"));
+            } else if self.cli == DesktopCli::Agy {
+                args.extend(["-p".into(), prompt.clone()]);
             } else if self.cli == DesktopCli::Claude {
                 args.extend(["--".into(), request.user_prompt.clone()]);
             } else {
@@ -714,11 +765,12 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
             && match self.cli {
                 DesktopCli::Codex => !codex_overridden,
                 DesktopCli::Claude => !claude_overridden,
-                DesktopCli::Grok | DesktopCli::OpenCode => false,
+                DesktopCli::Agy | DesktopCli::Grok | DesktopCli::OpenCode => false,
             };
         let invoke = |args: &[String]| -> io::Result<String> {
             let output = self.runner.run(program, args)?;
             match self.cli {
+                DesktopCli::Agy => extract_agy_json_output(&output),
                 DesktopCli::Codex => extract_codex_json_output(&output),
                 DesktopCli::Claude => extract_claude_json_output(&output),
                 DesktopCli::OpenCode => extract_opencode_json_output(&output),
@@ -745,7 +797,15 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
 
 #[cfg(test)]
 mod tests {
-    use super::has_custom_codex_config;
+    use super::{extract_codex_json_output, has_custom_codex_config};
+
+    #[test]
+    fn codex_json_output_surfaces_turn_failed_error() {
+        let raw = r#"{"type":"thread.started","thread_id":"t1"}
+{"type":"turn.failed","error":{"message":"You’ve hit your usage limit."}}"#;
+        let err = extract_codex_json_output(raw).unwrap_err();
+        assert!(err.to_string().contains("usage limit"));
+    }
 
     #[test]
     fn custom_codex_config_detection_preserves_non_default_providers_and_keyring() {

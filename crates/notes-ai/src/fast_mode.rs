@@ -237,6 +237,9 @@ pub fn cli_fast_mode_support(cli: DesktopCli, model: Option<&str>) -> FastModeSu
             }
             Some(_) => FastModeSupport::Unsupported("This model does not support Claude fast mode"),
         },
+        DesktopCli::Agy => FastModeSupport::Unsupported(
+            "AGY CLI speed is controlled by the selected model variant and reasoning effort",
+        ),
         DesktopCli::Grok => FastModeSupport::Unsupported(
             "Grok CLI manages fast mode via your plan or ~/.grok/config.toml",
         ),

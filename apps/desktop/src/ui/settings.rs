@@ -36,7 +36,7 @@ enum Kind {
     Cli(DesktopCli),
 }
 
-const PROVIDERS: [(Kind, &str); 10] = [
+const PROVIDERS: [(Kind, &str); 11] = [
     (Kind::Fallback, "Fallback"),
     (Kind::Cloud(CloudProviderKind::OpenAi), "OpenAI"),
     (Kind::Cloud(CloudProviderKind::Anthropic), "Anthropic"),
@@ -46,6 +46,7 @@ const PROVIDERS: [(Kind, &str); 10] = [
         "Compatible",
     ),
     (Kind::Ollama, "Ollama"),
+    (Kind::Cli(DesktopCli::Agy), "AGY CLI"),
     (Kind::Cli(DesktopCli::Claude), "Claude CLI"),
     (Kind::Cli(DesktopCli::Codex), "Codex CLI"),
     (Kind::Cli(DesktopCli::Grok), "Grok CLI"),
@@ -94,7 +95,7 @@ impl ReasoningEffort {
                 "-c".into(),
                 format!("model_reasoning_effort=\"{level}\""),
             ],
-            DesktopCli::Grok => vec!["--effort".into(), level.into()],
+            DesktopCli::Agy | DesktopCli::Grok => vec!["--effort".into(), level.into()],
             DesktopCli::Claude | DesktopCli::OpenCode => Vec::new(),
         }
     }
@@ -118,7 +119,7 @@ impl ReasoningEffort {
                 }
                 Self::Default
             }
-            DesktopCli::Grok => {
+            DesktopCli::Agy | DesktopCli::Grok => {
                 for pair in extra_args.windows(2) {
                     if pair[0] == "--effort"
                         && let Some(effort) = parse_level(&pair[1])
@@ -178,6 +179,32 @@ fn preset_models(kind: Kind) -> &'static [&'static str] {
             "deepseek-r1:8b",
             "gemma3:12b",
             "gpt-oss:20b",
+        ],
+        Kind::Cli(DesktopCli::Agy) => &[
+            "default",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-high",
+            "gemini-4-carbon-low",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
+            "gemini-helium-medium",
+            "gemini-helium-low",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-low",
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator",
+            "claude-opus-5-5-low",
+            "claude-opus-5-5-medium",
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-low",
+            "claude-sonnet-5-5-medium",
+            "claude-sonnet-5-5-high",
         ],
         Kind::Cli(DesktopCli::Claude) => &[
             "default",
@@ -920,7 +947,7 @@ impl Editor {
                     .when(
                         matches!(
                             form.provider,
-                            Kind::Cli(DesktopCli::Codex | DesktopCli::Grok)
+                            Kind::Cli(DesktopCli::Agy | DesktopCli::Codex | DesktopCli::Grok)
                         ),
                         |section| {
                             section.child(labeled_select("Reasoning effort", &form.effort_select))

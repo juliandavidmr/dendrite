@@ -218,6 +218,7 @@ fn router_uses_each_operation_override_or_the_default() {
 fn desktop_cli_uses_literal_arguments_and_identifies_missing_binary() {
     use std::io;
     for (cli, binary, first) in [
+        (DesktopCli::Agy, "agy", Some("--disable-slash-commands")),
         (DesktopCli::Claude, "claude", Some("-p")),
         (DesktopCli::Codex, "codex", Some("exec")),
         (DesktopCli::OpenCode, "opencode", Some("run")),
@@ -227,6 +228,12 @@ fn desktop_cli_uses_literal_arguments_and_identifies_missing_binary() {
             assert_eq!(program, binary);
             if let Some(first) = first {
                 assert_eq!(args[0], first);
+            }
+            if cli == DesktopCli::Agy {
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--output-format", "json"])
+                );
             }
             if cli == DesktopCli::Codex {
                 assert!(args.contains(&"--ephemeral".into()));
@@ -265,11 +272,17 @@ fn desktop_cli_uses_literal_arguments_and_identifies_missing_binary() {
             let prompt = args.last().unwrap();
             if cli == DesktopCli::Grok {
                 assert!(prompt.starts_with("--single=system"));
+            } else if cli == DesktopCli::Agy {
+                assert_eq!(args[args.len() - 2], "-p");
             } else {
                 assert_eq!(args[args.len() - 2], "--");
             }
             assert!(prompt.ends_with("$(printf unsafe)"));
-            Ok("answer".into())
+            if cli == DesktopCli::Agy {
+                Ok(r#"{"status":"SUCCESS","response":"answer"}"#.into())
+            } else {
+                Ok("answer".into())
+            }
         };
         let mut request = request(TaskCategory::ViewCompilation);
         request.user_prompt = "$(printf unsafe)".into();
