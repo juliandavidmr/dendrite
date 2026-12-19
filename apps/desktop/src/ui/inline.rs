@@ -1,10 +1,11 @@
 use gpui::{
-    AnyElement, Bounds, Context, EntityInputHandler, MouseButton, Pixels, SharedString, Window,
-    div, prelude::*, px,
+    AnyElement, Bounds, Context, EntityInputHandler, Focusable, KeyDownEvent, MouseButton, Pixels,
+    SharedString, Window, div, prelude::*, px,
 };
 use gpui_component::{
     Disableable, RopeExt, Sizable, StyledExt,
     button::{Button, ButtonVariants},
+    input::Input,
 };
 
 use notes_domain::{ExtractionRule, SourceBinding, ViewPrimitive, ViewSpec};
@@ -49,39 +50,39 @@ pub(super) fn default_lens_mode(primitive: &ViewPrimitive) -> LensMode {
 }
 
 pub(super) fn resolve_anchor_line(spec: &ViewSpec, markdown: &str, model: &DocumentModel) -> usize {
-    let lines: Vec<&str> = markdown.lines().collect();
-    if lines.is_empty() {
-        return 0;
-    }
-    let last_idx = lines.len() - 1;
-    if let Some(line) = spec.anchor_line
-        && line <= last_idx
-    {
-        return line;
-    }
-
-    let mut matched_max_line: Option<usize> = None;
-    collect_bound_lines(&spec.primitive, model, &mut matched_max_line);
-    if let Some(line) = matched_max_line {
-        return line.min(last_idx);
-    }
-
-    if spec
-        .extraction_rules
-        .iter()
-        .any(|rule| matches!(rule, ExtractionRule::TableRows { .. }))
-        && let Some(line) = model.table_cells.iter().map(|c| c.line).max()
-    {
-        return line.min(last_idx);
-    }
-
-    lines
-        .iter()
-        .rposition(|line| !line.trim().is_empty())
-        .unwrap_or(0)
+    source_row(spec, markdown.lines().count(), model).unwrap_or_else(|| {
+        markdown
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .last()
+            .map_or(0, |(line, _)| line)
+    })
 }
 
-fn collect_bound_lines(primitive: &ViewPrimitive, model: &DocumentModel, max_line: &mut Option<usize>) {
+fn source_row(spec: &ViewSpec, lines: usize, model: &DocumentModel) -> Option<usize> {
+    let last_idx = lines.checked_sub(1)?;
+    if let Some(line) = spec.anchor_line.filter(|line| *line <= last_idx) {
+        return Some(line);
+    }
+    let mut bound = None;
+    collect_bound_lines(&spec.primitive, model, &mut bound);
+    if bound.is_none()
+        && spec
+            .extraction_rules
+            .iter()
+            .any(|rule| matches!(rule, ExtractionRule::TableRows { .. }))
+    {
+        bound = model.table_cells.iter().map(|cell| cell.line).max();
+    }
+    bound.map(|line| line.min(last_idx))
+}
+
+fn collect_bound_lines(
+    primitive: &ViewPrimitive,
+    model: &DocumentModel,
+    max_line: &mut Option<usize>,
+) {
     let mut record = |line: usize| {
         *max_line = Some(max_line.map_or(line, |prev| prev.max(line)));
     };
@@ -139,12 +140,65 @@ fn format_step_label(step: f64, format: bindings::NumberFormat) -> String {
     }
 }
 
+pub(super) struct ExactNumberEdit {
+    key: String,
+    label: String,
+    field: InputEntity,
+    return_to: InputEntity,
+}
+
+fn exact_number(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if !text
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b',' | b'+' | b'-'))
+    {
+        return None;
+    }
+    let value: f64 = text.replace(',', ".").parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
+fn metric_changes(
+    before: &notes_eval::EvaluatedView,
+    after: &notes_eval::EvaluatedView,
+    rows: &mut Vec<String>,
+) {
+    use notes_eval::EvaluatedView;
+    match (before, after) {
+        (
+            EvaluatedView::Metric {
+                label,
+                value: old,
+                unit,
+            },
+            EvaluatedView::Metric { value: new, .. },
+        ) if old != new => {
+            let unit = unit.as_deref().map_or(String::new(), |u| format!(" {u}"));
+            rows.push(format!(
+                "{label}: {} → {}{unit}",
+                crate::app_state::scalar(old),
+                crate::app_state::scalar(new)
+            ));
+        }
+        (
+            EvaluatedView::Stack { children: old, .. },
+            EvaluatedView::Stack { children: new, .. },
+        ) => {
+            for (old, new) in old.iter().zip(new) {
+                metric_changes(old, new, rows);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Editor {
     pub(super) fn effective_lens_mode(&self) -> Option<LensMode> {
-        self.state
-            .view
-            .as_ref()
-            .map(|spec| self.lens_mode.unwrap_or_else(|| default_lens_mode(&spec.primitive)))
+        self.state.view.as_ref().map(|spec| {
+            self.lens_mode
+                .unwrap_or_else(|| default_lens_mode(&spec.primitive))
+        })
     }
 
     pub(super) fn set_lens_mode(&mut self, mode: LensMode) {
@@ -169,8 +223,18 @@ impl Editor {
         }
     }
 
+    pub(super) fn view_source_button(&mut self, cx: &mut Context<Self>) -> Option<Button> {
+        let spec = self.state.view.clone()?;
+        let lines = self.state.note.as_ref()?.markdown.lines().count();
+        let model = self.live_model()?;
+        let row = source_row(&spec, lines, &model.0)?;
+        Some(small_button("view-source", "Go to source").on_click(
+            cx.listener(move |this, _, window, cx| this.jump_to_note_row(row, window, cx)),
+        ))
+    }
+
     fn render_lens_header(
-        &self,
+        &mut self,
         title: String,
         mode: LensMode,
         scenario: bool,
@@ -205,18 +269,19 @@ impl Editor {
                     })
                     .child(if scenario { "What if" } else { "Live" }),
             )
+            .when_some(self.view_source_button(cx), |row, button| row.child(button))
             .when(scenario, |row| {
                 row.child(
-                    small_button("commit-preview", "Commit")
+                    small_button("commit-preview", "Apply")
                         .tooltip("Apply the preview to this note")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.commit_scenario(window, cx);
                         })),
                 )
                 .child(
-                    small_button("discard-preview", "Discard").on_click(cx.listener(
-                        |this, _, window, cx| this.discard_scenario(window, cx),
-                    )),
+                    small_button("discard-preview", "Discard").on_click(
+                        cx.listener(|this, _, window, cx| this.discard_scenario(window, cx)),
+                    ),
                 )
             })
             .when(!scenario, |row| {
@@ -295,10 +360,7 @@ impl Editor {
             )
     }
 
-    pub(super) fn render_suggestion_strip(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(super) fn render_suggestion_strip(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.state.view.is_some() {
             return None;
         }
@@ -451,7 +513,8 @@ impl Editor {
             .rounded(px(theme::RADIUS_LG))
             .bg(theme::surface_subtle())
             .shadow(theme::shadow_chip())
-            .child(self.render_lens_header(title, LensMode::Embedded, scenario, cx));
+            .child(self.render_lens_header(title, LensMode::Embedded, scenario, cx))
+            .when_some(self.scenario_summary(), |card, changes| card.child(changes));
 
         match self.live_evaluated() {
             Err(error) => {
@@ -502,7 +565,8 @@ impl Editor {
             .border_color(theme::tint_warm_border())
             .rounded(px(theme::RADIUS_MD))
             .bg(theme::surface_subtle())
-            .child(self.render_lens_header(title, LensMode::Collapsed, scenario, cx));
+            .child(self.render_lens_header(title, LensMode::Collapsed, scenario, cx))
+            .when_some(self.scenario_summary(), |card, changes| card.child(changes));
         if let Some(summary) = summary_text {
             strip = strip.child(
                 div()
@@ -560,7 +624,8 @@ impl Editor {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(self.render_lens_header(title, LensMode::Floating, scenario, cx));
+            .child(self.render_lens_header(title, LensMode::Floating, scenario, cx))
+            .when_some(self.scenario_summary(), |card, changes| card.child(changes));
 
         match self.live_evaluated() {
             Err(error) => {
@@ -590,6 +655,101 @@ impl Editor {
         Some(popover.into_any_element())
     }
 
+    pub(super) fn scenario_summary(&mut self) -> Option<AnyElement> {
+        if !self.is_scenario() {
+            return None;
+        }
+        let mut applied = self
+            .what_if_diffs()
+            .iter()
+            .map(live::WhatIfDiff::summary)
+            .collect::<Vec<_>>();
+        applied.extend(self.scenario_control_changes());
+        let mut metrics = Vec::new();
+        if !applied.is_empty()
+            && let Some(note) = &self.state.note
+            && let Ok(before) =
+                self.state
+                    .evaluated_with_bindings(&note.markdown, Default::default(), None)
+            && let Ok(after) = self.live_evaluated()
+        {
+            metric_changes(&before, &after, &mut metrics);
+        }
+        Some(
+            div()
+                .id("what-if-changes")
+                .px_3()
+                .pb_2()
+                .max_h(px(112.))
+                .overflow_y_scroll()
+                .text_xs()
+                .text_color(theme::ink_secondary())
+                .child(if applied.is_empty() {
+                    "No changes to apply"
+                } else {
+                    "Will apply"
+                })
+                .children(applied.into_iter().map(|change| div().child(change)))
+                .when(!metrics.is_empty(), |body| {
+                    body.child(div().mt_1().child("Result preview"))
+                })
+                .children(metrics.into_iter().map(|change| div().child(change)))
+                .into_any_element(),
+        )
+    }
+
+    fn finish_exact_number(&mut self, apply: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.exact_number.take() else {
+            return;
+        };
+        if apply {
+            let Some(value) = exact_number(edit.field.read(cx).value().as_ref()) else {
+                self.exact_number = Some(edit);
+                self.status = "Enter a finite number without grouping separators.".into();
+                cx.notify();
+                return;
+            };
+            self.status = "".into();
+            self.change_binding_number(edit.key, value, window, cx);
+        }
+        edit.return_to
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn exact_number_prompt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let edit = self.exact_number.as_ref()?;
+        Some(
+            div()
+                .id("exact-number-prompt")
+                .mx_4()
+                .mb_1()
+                .p_2()
+                .bg(theme::surface_subtle())
+                .rounded(px(theme::RADIUS_MD))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "escape") {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.finish_exact_number(event.keystroke.key == "enter", window, cx);
+                    }
+                }))
+                .child(div().text_sm().child(edit.label.clone()))
+                .child(div().w(px(112.)).child(Input::new(&edit.field).small()))
+                .child(small_button("apply-exact-number", "Set value").on_click(
+                    cx.listener(|this, _, window, cx| this.finish_exact_number(true, window, cx)),
+                ))
+                .child(small_button("cancel-exact-number", "Cancel").on_click(
+                    cx.listener(|this, _, window, cx| this.finish_exact_number(false, window, cx)),
+                ))
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn render_numeric_overlay_for_input(
         &mut self,
         target_input: &InputEntity,
@@ -599,11 +759,17 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.links.is_some() || self.inspected_annotation.is_some() {
+        if self.links.is_some()
+            || self.inspected_annotation.is_some()
+            || self.exact_number.is_some()
+        {
             return None;
         }
 
         let input = target_input.read(cx);
+        if !input.focus_handle(cx).is_focused(window) {
+            return None;
+        }
         let rope = input.text();
         let caret = input.cursor();
         let local_row = rope.offset_to_point(caret).row;
@@ -653,6 +819,10 @@ impl Editor {
         let step_label = format_step_label(step, binding.format);
         let token_owned = token_str.to_owned();
         let refocus = target_input.clone();
+        let return_to = refocus.clone();
+        let key = binding.key.clone();
+        let label = binding.label.clone();
+        let step_tip = format!("Set an exact value · Step {step_label}");
 
         Some(
             div()
@@ -692,6 +862,26 @@ impl Editor {
                             }))
                     },
                 ))
+                .when(left + px(100.) < editor_width, |row| {
+                    row.child(
+                        small_button("edit-exact-number", "Edit")
+                            .tooltip(step_tip)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let field = super::field("Number", window, cx);
+                                field.update(cx, |input, cx| {
+                                    input.set_value(value.to_string(), window, cx);
+                                    input.focus(window, cx);
+                                });
+                                this.exact_number = Some(ExactNumberEdit {
+                                    key: key.clone(),
+                                    label: format!("{label} · Step {step_label}"),
+                                    field,
+                                    return_to: return_to.clone(),
+                                });
+                                cx.notify();
+                            })),
+                    )
+                })
                 .into_any_element(),
         )
     }
@@ -700,15 +890,24 @@ impl Editor {
         &mut self,
         target_input: &InputEntity,
         line_offset: usize,
-        line_count: usize,
+        has_numeric_overlay: bool,
         annotations: &[PositionedAnnotation],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let input = target_input.read(cx);
+        let rope = input.text();
+        let line_count = rope.offset_to_point(rope.len()).row + 1;
+        let active =
+            has_numeric_overlay.then(|| rope.offset_to_point(input.cursor()).row + line_offset);
         let diffs: Vec<live::WhatIfDiff> = self
             .what_if_diffs()
             .into_iter()
-            .filter(|diff| diff.line >= line_offset && diff.line < line_offset + line_count)
+            .filter(|diff| {
+                diff.line >= line_offset
+                    && diff.line < line_offset + line_count
+                    && Some(diff.line) != active
+            })
             .collect();
         if diffs.is_empty() {
             return None;
@@ -730,7 +929,7 @@ impl Editor {
                                 .trim_end_matches(['\r', '\n'])
                                 .len();
                             let utf16 = rope.offset_to_offset_utf16(line_start + trimmed_end);
-                            (utf16, format!("→ {}", diff.new_token))
+                            (utf16, format!("{} → {}", diff.old_token, diff.new_token))
                         })
                         .collect()
                 };
@@ -768,26 +967,31 @@ impl Editor {
                 .absolute()
                 .inset_0()
                 .overflow_hidden()
-                .children(pills.into_iter().enumerate().map(|(idx, (left, top, label))| {
-                    div()
-                        .id(("what-if-diff-pill", idx))
-                        .absolute()
-                        .left(left)
-                        .top(top)
-                        .h(px(19.))
-                        .px(px(6.))
-                        .rounded(px(theme::RADIUS_SM))
-                        .bg(theme::tint_warm())
-                        .border_1()
-                        .border_color(theme::claude_warm().opacity(0.4))
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.))
-                        .font_medium()
-                        .text_color(theme::claude_warm())
-                        .whitespace_nowrap()
-                        .child(label)
-                }))
+                .children(
+                    pills
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, (left, top, label))| {
+                            div()
+                                .id(("what-if-diff-pill", idx))
+                                .absolute()
+                                .left(left)
+                                .top(top)
+                                .h(px(19.))
+                                .px(px(6.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::tint_warm())
+                                .border_1()
+                                .border_color(theme::claude_warm().opacity(0.4))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .font_medium()
+                                .text_color(theme::claude_warm())
+                                .whitespace_nowrap()
+                                .child(label)
+                        }),
+                )
                 .into_any_element(),
         )
     }
@@ -802,6 +1006,15 @@ mod tests {
     use notes_domain::{ChartKind, Expr, LayoutDirection, NoteId, ViewPrimitive, ViewSpecId};
 
     use super::*;
+
+    #[test]
+    fn exact_values_accept_decimal_separators_and_reject_ambiguous_input() {
+        assert_eq!(exact_number("12.5"), Some(12.5));
+        assert_eq!(exact_number(" -12,5 "), Some(-12.5));
+        assert_eq!(exact_number("1,234.5"), None);
+        assert_eq!(exact_number("NaN"), None);
+        assert_eq!(exact_number("1e4"), None);
+    }
 
     #[test]
     fn contextual_placement_keeps_simulators_embedded_and_dense_views_in_drawer() {

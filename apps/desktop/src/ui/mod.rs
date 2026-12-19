@@ -7,6 +7,7 @@ mod live;
 mod settings;
 mod sidebar;
 pub mod theme;
+mod writing;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -23,7 +24,7 @@ use gpui::{
 use gpui_component::{
     InteractiveElementExt as _, RopeExt as _, Sizable, StyledExt,
     button::{Button, ButtonVariants},
-    input::{Input, InputEvent, InputState},
+    input::{Enter, Input, InputEvent, InputState},
     tooltip::Tooltip,
 };
 use notes_ai::{AiError, CompileOutcome};
@@ -43,7 +44,7 @@ use sidebar::FolderDraftMode;
 
 type InputEntity = Entity<InputState>;
 
-const EDITOR_PAD_X: f32 = 20.0;
+const EDITOR_PAD_X: f32 = 26.0;
 const EDITOR_PAD_Y: f32 = 8.0;
 const ANNOTATION_GAP_X: f32 = 12.0;
 const ANALYSIS_HISTORY_LIMIT: usize = 8;
@@ -74,6 +75,7 @@ struct EditorDocCache {
     drifted: bool,
     local_suggestions: Vec<Suggestion>,
     code_blocks: Vec<CodeBlock>,
+    headings: Vec<writing::Heading>,
 }
 
 struct SplitCanvas {
@@ -161,6 +163,9 @@ pub struct Editor {
     sidebar: bool,
     sidebar_width: f32,
     views_panel: bool,
+    exact_number: Option<inline::ExactNumberEdit>,
+    outline_open: bool,
+    writing_scroll: gpui::ScrollHandle,
     inspecting: bool,
     show_settings: bool,
     annotations_dirty: bool,
@@ -273,6 +278,9 @@ impl Editor {
             sidebar: true,
             sidebar_width: theme::SIDEBAR_WIDTH,
             views_panel: false,
+            exact_number: None,
+            outline_open: false,
+            writing_scroll: gpui::ScrollHandle::new(),
             inspecting: false,
             show_settings: false,
             annotations_dirty: true,
@@ -352,6 +360,9 @@ impl Editor {
         self.cancel_suggest_job();
         self.code_output.clear();
         self.selection = None;
+        self.exact_number = None;
+        self.outline_open = false;
+        self.writing_scroll = gpui::ScrollHandle::new();
         self.ai_suggestions.clear();
         self.ai_inline_calcs.clear();
         self.ai_calc_snapshots = InlineCalcSnapshot::default();
@@ -588,6 +599,7 @@ impl Editor {
         if note.markdown == text.as_ref() {
             return;
         }
+        self.exact_number = None;
         let preserve_ai = self.suppress_ai_reset;
         self.discard_live_changes();
         self.doc_cache = None;
@@ -947,6 +959,7 @@ impl Editor {
                 drifted,
                 local_suggestions,
                 code_blocks,
+                headings: writing::headings(&note.markdown),
             });
         }
     }
@@ -1550,6 +1563,7 @@ impl Editor {
                         left,
                         top,
                         pill.kind,
+                        target_line,
                         pill.expression.clone(),
                         pill.display.clone(),
                         pill.is_error,
@@ -1578,6 +1592,21 @@ impl Editor {
 
         let status_banner = status_is_error(&self.status).then(|| self.status.clone());
         let split_info = self.sync_split_canvas(window, cx);
+        let selection_tools = if let Some(split) = &self.split_canvas {
+            self.selection_tools(&split.top, window, cx)
+                .or_else(|| self.selection_tools(&split.bottom, window, cx))
+        } else {
+            self.selection_tools(&self.input, window, cx)
+        };
+        if let Some(outline) = self.note_outline(cx) {
+            root = root.child(outline);
+        }
+        if let Some(prompt) = self.exact_number_prompt(cx) {
+            root = root.child(prompt);
+        }
+        if let Some(tools) = selection_tools {
+            root = root.child(tools);
+        }
         let floating_anchor = if self.effective_lens_mode() == Some(inline::LensMode::Floating) {
             let spec = self.state.view.clone();
             let md = self.state.note.as_ref().map(|n| n.markdown.clone());
@@ -1646,25 +1675,23 @@ impl Editor {
             let top_diffs = self.render_what_if_diff_pills(
                 &top_entity,
                 0,
-                anchor_line + 1,
+                top_micro.is_some(),
                 &top_positioned,
                 window,
                 cx,
             );
-            let bottom_line_count = bottom_entity
-                .read(cx)
-                .text()
-                .offset_to_point(bottom_entity.read(cx).text().len())
-                .row
-                + 1;
             let bottom_diffs = self.render_what_if_diff_pills(
                 &bottom_entity,
                 anchor_line + 1,
-                bottom_line_count,
+                bottom_micro.is_some(),
                 &bottom_positioned,
                 window,
                 cx,
             );
+            let top_marks = self.writing_marks(&top_entity, 0, window, cx);
+            let bottom_marks = self.writing_marks(&bottom_entity, anchor_line + 1, window, cx);
+            let top_for_enter = top_entity.clone();
+            let bottom_for_enter = bottom_entity.clone();
             let top_for_key = top_entity.clone();
             let bottom_for_key = bottom_entity.clone();
             let top_for_key2 = top_entity.clone();
@@ -1675,6 +1702,7 @@ impl Editor {
                 .min_h_0()
                 .w_full()
                 .overflow_y_scroll()
+                .track_scroll(&self.writing_scroll)
                 .flex()
                 .flex_col()
                 .child(
@@ -1683,6 +1711,9 @@ impl Editor {
                         .relative()
                         .w_full()
                         .flex_shrink_0()
+                        .capture_action(cx.listener(move |this, event: &Enter, window, cx| {
+                            this.continue_list(&top_for_enter, 0, event, window, cx);
+                        }))
                         .capture_key_down(cx.listener(
                             move |_, event: &KeyDownEvent, window, cx| {
                                 if event.keystroke.key == "down" {
@@ -1714,8 +1745,11 @@ impl Editor {
                                 .px(px(EDITOR_PAD_X))
                                 .py(px(EDITOR_PAD_Y)),
                         )
+                        .on_key_up(cx.listener(|_, _, _, cx| cx.notify()))
+                        .on_mouse_up(MouseButton::Left, cx.listener(|_, _, _, cx| cx.notify()))
+                        .child(top_marks)
                         .when(!top_positioned.is_empty(), |wrap| {
-                            wrap.child(render_static_annotation_pills(top_positioned))
+                            wrap.child(render_split_annotation_pills(top_positioned, cx))
                         })
                         .when_some(top_diffs, |wrap, pills| wrap.child(pills))
                         .when_some(top_micro, |wrap, overlay| wrap.child(overlay)),
@@ -1729,6 +1763,9 @@ impl Editor {
                     .relative()
                     .w_full()
                     .flex_shrink_0()
+                    .capture_action(cx.listener(move |this, event: &Enter, window, cx| {
+                        this.continue_list(&bottom_for_enter, anchor_line + 1, event, window, cx);
+                    }))
                     .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "up" {
                             let at_first = {
@@ -1759,20 +1796,17 @@ impl Editor {
                             .px(px(EDITOR_PAD_X))
                             .py(px(EDITOR_PAD_Y)),
                     )
+                    .on_key_up(cx.listener(|_, _, _, cx| cx.notify()))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|_, _, _, cx| cx.notify()))
+                    .child(bottom_marks)
                     .when(!bottom_positioned.is_empty(), |wrap| {
-                        wrap.child(render_static_annotation_pills(bottom_positioned))
+                        wrap.child(render_split_annotation_pills(bottom_positioned, cx))
                     })
                     .when_some(bottom_diffs, |wrap, pills| wrap.child(pills))
                     .when_some(bottom_micro, |wrap, overlay| wrap.child(overlay)),
             )
         } else {
             let input_entity = self.input.clone();
-            let line_count = input_entity
-                .read(cx)
-                .text()
-                .offset_to_point(input_entity.read(cx).text().len())
-                .row
-                + 1;
             let micro = self.render_numeric_overlay_for_input(
                 &input_entity,
                 0,
@@ -1784,12 +1818,13 @@ impl Editor {
             let diff_pills = self.render_what_if_diff_pills(
                 &input_entity,
                 0,
-                line_count,
+                micro.is_some(),
                 &positioned_annotations,
                 window,
                 cx,
             );
             let suggestion_strip = self.render_suggestion_strip(cx);
+            let marks = self.writing_marks(&input_entity, 0, window, cx);
             // Keep a short document's card or suggestion strip directly after its
             // last non-empty line, even when the note ends with a trailing newline.
             let content_height = (embedded_card.is_some() || suggestion_strip.is_some())
@@ -1811,6 +1846,11 @@ impl Editor {
                     })
                 })
                 .flatten();
+            let empty_note = self
+                .state
+                .note
+                .as_ref()
+                .is_some_and(|note| note.markdown.is_empty());
             let mut single = div()
                 .id("writing-canvas")
                 .flex_1()
@@ -1825,9 +1865,13 @@ impl Editor {
                         .relative()
                         .flex_1()
                         .when_some(content_height, |editor, h| editor.max_h(h))
+                        .when(empty_note, |editor| editor.max_h(px(44.)))
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
+                        .capture_action(cx.listener(move |this, event: &Enter, window, cx| {
+                            this.continue_list(&input_entity, 0, event, window, cx);
+                        }))
                         .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             let Some(links) = this.links.as_ref() else {
                                 return;
@@ -1911,6 +1955,7 @@ impl Editor {
                                 .px(px(EDITOR_PAD_X))
                                 .py(px(EDITOR_PAD_Y)),
                         )
+                        .child(marks)
                         .when(!positioned_annotations.is_empty(), |editor_wrap| {
                             let inspected_line = self.inspected_annotation;
                             editor_wrap.child(
@@ -2011,6 +2056,7 @@ impl Editor {
                                             left,
                                             top,
                                             kind,
+                                            source_row,
                                             expression,
                                             display,
                                             is_error,
@@ -2051,6 +2097,12 @@ impl Editor {
                                                                         ),
                                                                     ),
                                                             )
+                                                            .child(Button::new("formula-source")
+                                                                .label("Go to source")
+                                                                .ghost().xsmall()
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                    this.jump_to_note_row(source_row, window, cx);
+                                                                })))
                                                             .child(
                                                                 Button::new(
                                                                     "close-formula-inspector",
@@ -2237,6 +2289,25 @@ impl Editor {
                         }),
                 );
 
+            if empty_note {
+                single = single.child(
+                    div().absolute().top(px(40.)).left(px(EDITOR_PAD_X)).child(
+                        Button::new("try-recipe-example")
+                            .label("Try an interactive note")
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.flush_editor(cx) {
+                                    let result = this.state.create_recipe_example();
+                                    report(&mut this.status, result, "");
+                                    this.load_editor(window, cx);
+                                    this.cancel_suggest_job();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                );
+            }
             if let Some(card) = embedded_card {
                 single = single.child(card);
             } else if let Some(strip) = suggestion_strip {
@@ -2648,7 +2719,10 @@ fn position_annotations_in_input(
     })
 }
 
-fn render_static_annotation_pills(pills: Vec<PositionedAnnotation>) -> impl IntoElement {
+fn render_split_annotation_pills(
+    pills: Vec<PositionedAnnotation>,
+    cx: &mut Context<Editor>,
+) -> impl IntoElement {
     div()
         .absolute()
         .inset_0()
@@ -2673,8 +2747,16 @@ fn render_static_annotation_pills(pills: Vec<PositionedAnnotation>) -> impl Into
                     theme::tint_warm_border(),
                 )
             };
+            let row = pill.line;
             div()
                 .id(("split-ann-pill", idx))
+                .when(!pill.is_loading, |pill| {
+                    pill.cursor_pointer()
+                        .tooltip(move |window, cx| Tooltip::new("Go to source").build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.jump_to_note_row(row, window, cx)
+                        }))
+                })
                 .absolute()
                 .left(pill.left)
                 .top(pill.top)

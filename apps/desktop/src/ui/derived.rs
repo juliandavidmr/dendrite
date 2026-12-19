@@ -40,6 +40,8 @@ impl Editor {
     ) -> impl IntoElement {
         let has_view = self.state.view.is_some();
         let scenario = self.is_scenario();
+        let scenario_summary = self.scenario_summary();
+        let view_source = self.view_source_button(cx);
         let placement = self.effective_lens_mode();
         let docked_view = if placement == Some(inline::LensMode::Drawer) {
             Some(self.live_evaluated())
@@ -305,10 +307,11 @@ impl Editor {
                                                     "Live"
                                                 }),
                                         )
+                                        .when_some(view_source, |row, button| row.child(button))
                                         .when(scenario, |row| {
                                             row.child(
                                                 Button::new("docked-commit-preview")
-                                                    .label("Commit")
+                                                    .label("Apply")
                                                     .ghost()
                                                     .xsmall()
                                                     .compact()
@@ -346,6 +349,7 @@ impl Editor {
                                             )
                                         }),
                                 )
+                                .when_some(scenario_summary, |view, summary| view.child(summary))
                                 .child(content),
                         )
                     })
@@ -1097,9 +1101,8 @@ impl Editor {
                             }))
                             .into_any_element()
                     }
-                    (ControlInput::TextInput { placeholder }, ControlValue::Text(value)) => {
-                        self.text_control(key, placeholder, value, id, bind.clone(), false, window, cx)
-                    }
+                    (ControlInput::TextInput { placeholder }, ControlValue::Text(value)) => self
+                        .text_control(key, placeholder, value, id, bind.clone(), false, window, cx),
                     (ControlInput::Select { options }, ControlValue::Text(value)) => {
                         let sel_label = label.clone();
                         let sel_bind = bind.clone();

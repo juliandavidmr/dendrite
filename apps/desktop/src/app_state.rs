@@ -421,9 +421,60 @@ impl Desktop {
         folder_id: Option<FolderId>,
         parent_note_id: Option<NoteId>,
     ) -> Result<NoteId> {
+        self.create_with_content("Untitled", "", folder_id, parent_note_id)
+    }
+
+    pub fn create_recipe_example(&mut self) -> Result<NoteId> {
+        use notes_domain::{Expr, ExtractionRule};
+
+        let markdown = "# Pizza dough
+
+Place the cursor on Servings and use the numeric controls. Try What if to preview a change.
+
+Servings: 4
+Flour per serving: 125
+
+- [ ] Mix the dough
+";
+        let id = self.create_with_content("Pizza dough", markdown, None, None)?;
+        let ingredient = |field: &str| {
+            Box::new(Expr::Field {
+                target: Box::new(Expr::Var("recipe".into())),
+                field: field.into(),
+            })
+        };
+        self.install(ViewSpec {
+            id: ViewSpecId(uuid::Uuid::new_v4()),
+            source_note: id,
+            label: "Recipe total".into(),
+            pinned: true,
+            referenced_notes: vec![],
+            extraction_rules: vec![ExtractionRule::KeyValueNumbers {
+                pattern: String::new(),
+                output_var: "recipe".into(),
+            }],
+            drift_signature: String::new(),
+            anchor_line: Some(5),
+            primitive: ViewPrimitive::Metric {
+                label: "Total flour".into(),
+                value: Expr::Mul(ingredient("Servings"), ingredient("Flour per serving")),
+                unit: Some("g".into()),
+            },
+            controls_state: Default::default(),
+        })?;
+        Ok(id)
+    }
+
+    fn create_with_content(
+        &mut self,
+        title: &str,
+        markdown: &str,
+        folder_id: Option<FolderId>,
+        parent_note_id: Option<NoteId>,
+    ) -> Result<NoteId> {
         let note = self
             .store
-            .create_note_in("Untitled", "", folder_id, parent_note_id)?;
+            .create_note_in(title, markdown, folder_id, parent_note_id)?;
         let id = note.id;
         self.update_header(&note);
         self.open(id)?;

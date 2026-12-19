@@ -34,8 +34,15 @@ impl LiveState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct WhatIfDiff {
     pub line: usize,
+    label: String,
     pub old_token: String,
     pub new_token: String,
+}
+
+impl WhatIfDiff {
+    pub(super) fn summary(&self) -> String {
+        format!("{}: {} → {}", self.label, self.old_token, self.new_token)
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -222,6 +229,39 @@ impl Editor {
             return Vec::new();
         };
         compute_what_if_diffs(&preview.source, updated_md)
+    }
+
+    pub(super) fn scenario_control_changes(&self) -> Vec<String> {
+        let Some(preview) = self
+            .live
+            .scenario
+            .as_ref()
+            .filter(|p| p.current(&self.state))
+        else {
+            return Vec::new();
+        };
+        let Some(view) = &self.state.view else {
+            return Vec::new();
+        };
+        let display = |value: &ControlValue| match value {
+            ControlValue::Text(s) => s.clone(),
+            ControlValue::Number(n) => n.to_string(),
+            ControlValue::Bool(b) => if *b { "On" } else { "Off" }.into(),
+        };
+        preview
+            .controls
+            .iter()
+            .filter_map(|(id, value)| {
+                let old = view.controls_state.get(id);
+                (old != Some(value)).then(|| {
+                    format!(
+                        "{id}: {} → {}",
+                        old.map(display).unwrap_or_else(|| "Default".into()),
+                        display(value)
+                    )
+                })
+            })
+            .collect()
     }
 
     pub(super) fn is_scenario(&self) -> bool {
@@ -528,9 +568,14 @@ fn compute_what_if_diffs(source: &str, updated: &str) -> Vec<WhatIfDiff> {
             let old_tok = &source[old_input.range.clone()];
             let new_tok = &updated[new_input.range.clone()];
             if old_tok != new_tok {
-                let prefix = old_input.format.currency.map(String::from).unwrap_or_default();
+                let prefix = old_input
+                    .format
+                    .currency
+                    .map(String::from)
+                    .unwrap_or_default();
                 diffs.push(WhatIfDiff {
                     line: old_input.line,
+                    label: old_input.label.clone(),
                     old_token: format!("{prefix}{old_tok}"),
                     new_token: format!("{prefix}{new_tok}"),
                 });
@@ -543,6 +588,7 @@ fn compute_what_if_diffs(source: &str, updated: &str) -> Vec<WhatIfDiff> {
         {
             diffs.push(WhatIfDiff {
                 line: old_cell.line,
+                label: format!("{} / {}", old_cell.row_key, old_cell.column_key),
                 old_token: old_cell.text.clone(),
                 new_token: new_cell.text.clone(),
             });
@@ -554,6 +600,7 @@ fn compute_what_if_diffs(source: &str, updated: &str) -> Vec<WhatIfDiff> {
         {
             diffs.push(WhatIfDiff {
                 line: old_item.line,
+                label: old_item.text.clone(),
                 old_token: if old_item.checked { "[x]" } else { "[ ]" }.to_owned(),
                 new_token: if new_item.checked { "[x]" } else { "[ ]" }.to_owned(),
             });
@@ -655,7 +702,10 @@ mod tests {
         assert_eq!(step_number(1.2, -1.0, "1.2"), Some(0.2));
         assert_eq!(step_number(0.1, 0.2, "0.1"), Some(0.3));
         assert_eq!(step_number(0.65, -0.05, "0.65"), Some(0.6));
-        assert_eq!(step_number(820_000.0, -10_000.0, "820.000"), Some(810_000.0));
+        assert_eq!(
+            step_number(820_000.0, -10_000.0, "820.000"),
+            Some(810_000.0)
+        );
         let zero = step_number(-1.0, 1.0, "-1").unwrap();
         assert_eq!(zero, 0.0);
         assert!(!zero.is_sign_negative());
@@ -681,6 +731,7 @@ mod tests {
         let updated = "- Arriendo: $750.000\n| Infra | 5000 |\n- [x] Ship\n";
         let diffs = compute_what_if_diffs(source, updated);
         assert_eq!(diffs.len(), 2); // Table has no separator row here so only input + checklist
+        assert_eq!(diffs[0].summary(), "Arriendo: $820.000 → $750.000");
         assert_eq!(diffs[0].old_token, "$820.000");
         assert_eq!(diffs[0].new_token, "$750.000");
         assert_eq!(diffs[1].old_token, "[ ]");
