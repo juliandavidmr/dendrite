@@ -1816,6 +1816,10 @@ impl Render for Editor {
     }
 }
 
+fn rotation_turn(value: f32) -> gpui::Percentage {
+    percentage(value.rem_euclid(1.0))
+}
+
 fn ai_loader_emblem() -> impl IntoElement {
     div()
         .relative()
@@ -1834,7 +1838,7 @@ fn ai_loader_emblem() -> impl IntoElement {
                     Animation::new(Duration::from_millis(2400)).repeat(),
                     |icon, delta| {
                         let angle = delta + 0.06 * (delta * std::f32::consts::TAU).sin();
-                        icon.with_transformation(Transformation::rotate(percentage(angle)))
+                        icon.with_transformation(Transformation::rotate(rotation_turn(angle)))
                     },
                 ),
             ),
@@ -1854,7 +1858,7 @@ fn ai_loader_emblem() -> impl IntoElement {
                         let breath = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
                         let scale = 0.90 + 0.14 * breath;
                         icon.with_transformation(
-                            Transformation::rotate(percentage(1.0 - delta))
+                            Transformation::rotate(rotation_turn(1.0 - delta))
                                 .with_scaling(size(scale, scale)),
                         )
                     },
@@ -1877,7 +1881,7 @@ fn ai_loader_emblem() -> impl IntoElement {
                             let echo = 0.5 + 0.5 * (delta * std::f32::consts::TAU).cos();
                             let scale = 0.65 + 0.38 * echo;
                             icon.with_transformation(
-                                Transformation::rotate(percentage(0.125 - delta * 0.25))
+                                Transformation::rotate(rotation_turn(0.125 - delta * 0.25))
                                     .with_scaling(size(scale, scale)),
                             )
                         },
@@ -1908,7 +1912,7 @@ fn ai_loader_emblem() -> impl IntoElement {
                             let breath = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
                             let scale = 0.76 + 0.30 * breath;
                             icon.with_transformation(
-                                Transformation::rotate(percentage(delta * 0.5))
+                                Transformation::rotate(rotation_turn(delta * 0.5))
                                     .with_scaling(size(scale, scale)),
                             )
                         },
