@@ -622,7 +622,21 @@ impl Desktop {
 
     fn evaluate(&self, spec: &ViewSpec) -> Result<EvaluatedView> {
         let note = self.note.as_ref().ok_or("No note selected")?;
-        self.evaluate_text(spec, &note.markdown, BTreeMap::new())
+        self.evaluate_text(spec, &note.markdown, BTreeMap::new(), None)
+    }
+
+    pub(crate) fn evaluated_with_bindings(
+        &self,
+        markdown: &str,
+        controls: BTreeMap<String, ControlValue>,
+        bindings: Option<&bindings::Inputs>,
+    ) -> Result<EvaluatedView> {
+        self.evaluate_text(
+            self.view.as_ref().ok_or("No active Derived View")?,
+            markdown,
+            controls,
+            bindings,
+        )
     }
 
     pub fn evaluated_preview(
@@ -630,11 +644,7 @@ impl Desktop {
         markdown: &str,
         controls: BTreeMap<String, ControlValue>,
     ) -> Result<EvaluatedView> {
-        self.evaluate_text(
-            self.view.as_ref().ok_or("No active Derived View")?,
-            markdown,
-            controls,
-        )
+        self.evaluated_with_bindings(markdown, controls, None)
     }
 
     fn evaluate_text(
@@ -642,13 +652,21 @@ impl Desktop {
         spec: &ViewSpec,
         markdown: &str,
         controls: BTreeMap<String, ControlValue>,
+        cached_bindings: Option<&bindings::Inputs>,
     ) -> Result<EvaluatedView> {
         let note = self.note.as_ref().ok_or("No note selected")?;
         let mut ctx = EvalContext {
             controls,
             ..EvalContext::default()
         };
-        bound_controls(&spec.primitive, markdown, &mut None, &mut ctx.controls);
+        let mut discovered = None;
+        bound_controls(
+            &spec.primitive,
+            markdown,
+            cached_bindings,
+            &mut discovered,
+            &mut ctx.controls,
+        );
         ctx.note_texts.insert(note.id, markdown.to_owned());
         for &id in &spec.referenced_notes {
             if let Some(note) = self.store.get(id)? {
@@ -725,6 +743,16 @@ impl Desktop {
             return Err("The View Spec must name this note and have a label".into());
         }
         Ok(view)
+    }
+
+    pub fn has_unflushed_controls(&self) -> bool {
+        let Some(view) = self.view.as_ref().filter(|view| view.pinned) else {
+            return false;
+        };
+        self.pinned
+            .iter()
+            .find(|pinned| pinned.id == view.id)
+            .is_some_and(|stored| stored.controls_state != view.controls_state)
     }
 
     pub fn flush_controls(&mut self) -> Result<()> {
@@ -804,17 +832,21 @@ impl Desktop {
 fn bound_controls(
     primitive: &ViewPrimitive,
     markdown: &str,
-    inputs: &mut Option<bindings::Inputs>,
+    cached: Option<&bindings::Inputs>,
+    discovered: &mut Option<bindings::Inputs>,
     controls: &mut BTreeMap<String, ControlValue>,
 ) {
     match primitive {
         ViewPrimitive::Stack { children, .. } => {
             for child in children {
-                bound_controls(child, markdown, inputs, controls);
+                bound_controls(child, markdown, cached, discovered, controls);
             }
         }
         ViewPrimitive::Slider { id, label, .. } => {
-            let inputs = inputs.get_or_insert_with(|| bindings::discover(markdown));
+            let inputs = match cached {
+                Some(inputs) => inputs,
+                None => discovered.get_or_insert_with(|| bindings::discover(markdown)),
+            };
             if let Some(input) = bindings::match_slider(inputs, id, label) {
                 controls.insert(id.clone(), ControlValue::Number(input.value));
             }

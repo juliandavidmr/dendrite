@@ -117,8 +117,9 @@ pub struct Editor {
     settings: settings::Settings,
     controls: derived::Controls,
     live: live::LiveState,
-    collapsed: bool,
-    hidden_view: bool,
+    view_visibility: inline::ViewVisibility,
+    view_placement_override: Option<inline::ViewPlacement>,
+    syncing_controls: bool,
     selection: Option<Range<usize>>,
     links: Option<Vec<NoteCandidate>>,
     link_range: Option<Range<usize>>,
@@ -221,8 +222,9 @@ impl Editor {
             settings,
             controls: Default::default(),
             live: Default::default(),
-            collapsed: false,
-            hidden_view: false,
+            view_visibility: inline::ViewVisibility::Expanded,
+            view_placement_override: None,
+            syncing_controls: false,
             selection: None,
             links: None,
             link_range: None,
@@ -293,10 +295,23 @@ impl Editor {
         }
     }
 
+    pub(super) fn activate_view_ui(&mut self) {
+        self.inspecting = false;
+        self.controls.clear();
+        self.discard_live_changes();
+        self.view_visibility = inline::ViewVisibility::Expanded;
+        self.view_placement_override = None;
+        self.views_panel = matches!(
+            self.effective_view_placement(),
+            Some(inline::ViewPlacement::Drawer)
+        );
+        self.annotations_dirty = true;
+    }
+
     fn load_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.discard_live_changes();
-        self.collapsed = false;
-        self.hidden_view = false;
+        self.view_visibility = inline::ViewVisibility::Expanded;
+        self.view_placement_override = None;
         self.cancel_save_job();
         self.dirty_save = false;
         self.cancel_job();
@@ -707,14 +722,10 @@ impl Editor {
                 }
                 match result {
                     Ok(JobResult::View(view)) => {
-                        if report(&mut editor.status, editor.state.install(*view), "").is_some() {
-                            editor.inspecting = false;
-                            editor.controls.clear();
-                            editor.discard_live_changes();
-                            editor.hidden_view = false;
-                            editor.collapsed = false;
-                            editor.views_panel = false;
-                            editor.annotations_dirty = true;
+                        if !editor.is_scenario()
+                            && report(&mut editor.status, editor.state.install(*view), "").is_some()
+                        {
+                            editor.activate_view_ui();
                         }
                     }
                     Ok(JobResult::Choice(choice)) => {
@@ -1781,21 +1792,25 @@ impl Render for Editor {
                 }
             }))
             .when(self.sidebar, |root| root.child(self.sidebar(window, cx)))
-            .capture_any_mouse_up(cx.listener(|_, event: &gpui::MouseUpEvent, window, cx| {
-                if event.button == MouseButton::Left {
+            .capture_any_mouse_up(cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                if event.button == MouseButton::Left
+                    && (this.live.has_pending_slider() || this.state.has_unflushed_controls())
+                {
                     cx.defer_in(window, Self::finish_slider);
                 }
             }))
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|_, _, window, cx| {
-                    cx.defer_in(window, Self::finish_slider);
+                cx.listener(|this, _, window, cx| {
+                    if this.live.has_pending_slider() || this.state.has_unflushed_controls() {
+                        cx.defer_in(window, Self::finish_slider);
+                    }
                 }),
             )
             .child(self.center(window, cx))
             .when(
                 !self.show_settings && self.state.note.is_some() && self.views_panel,
-                |root| root.child(self.derived(cx)),
+                |root| root.child(self.derived(window, cx)),
             )
             .when_some(context_menu, |root, menu| root.child(menu))
     }

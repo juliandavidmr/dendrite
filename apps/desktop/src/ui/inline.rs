@@ -7,16 +7,81 @@ use gpui_component::{
     button::{Button, ButtonVariants},
 };
 
-use super::{EDITOR_PAD_X, EDITOR_PAD_Y, Editor, PositionedAnnotation, derived, theme};
+use notes_domain::{ViewPrimitive, ViewSpec};
+
+use super::{EDITOR_PAD_X, EDITOR_PAD_Y, Editor, PositionedAnnotation, derived, live, theme};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ViewPlacement {
+    Inline,
+    Drawer,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ViewVisibility {
+    #[default]
+    Expanded,
+    Collapsed,
+    Hidden,
+}
+
+pub(super) fn default_placement(spec: &ViewSpec) -> ViewPlacement {
+    fn inspect(primitive: &ViewPrimitive) -> (bool, usize) {
+        match primitive {
+            ViewPrimitive::Table { .. }
+            | ViewPrimitive::SimpleChart { .. }
+            | ViewPrimitive::GroupedList { .. } => (true, 1),
+            ViewPrimitive::Stack { children, .. } => {
+                children.iter().fold((false, 0), |(dense, count), child| {
+                    let (child_dense, child_count) = inspect(child);
+                    (dense || child_dense, count + child_count)
+                })
+            }
+            _ => (false, 1),
+        }
+    }
+
+    let (dense, leaf_count) = inspect(&spec.primitive);
+    if dense || leaf_count >= 5 {
+        ViewPlacement::Drawer
+    } else {
+        ViewPlacement::Inline
+    }
+}
 
 impl Editor {
+    pub(super) fn effective_view_placement(&self) -> Option<ViewPlacement> {
+        self.state.view.as_ref().map(|spec| {
+            self.view_placement_override
+                .unwrap_or_else(|| default_placement(spec))
+        })
+    }
+
+    pub(super) fn set_view_placement(&mut self, placement: ViewPlacement) {
+        self.view_placement_override = Some(placement);
+        self.controls.clear();
+        self.annotations_dirty = true;
+        match placement {
+            ViewPlacement::Inline => {
+                self.view_visibility = ViewVisibility::Expanded;
+                self.views_panel = false;
+            }
+            ViewPlacement::Drawer => {
+                self.views_panel = true;
+            }
+        }
+    }
+
     pub(super) fn render_inline_view(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.effective_view_placement() != Some(ViewPlacement::Inline) {
+            return None;
+        }
         let title = self.state.view.as_ref()?.label.clone();
-        if self.hidden_view {
+        if self.view_visibility == ViewVisibility::Hidden {
             return Some(
                 div()
                     .flex_shrink_0()
@@ -26,7 +91,7 @@ impl Editor {
                         small_button("restore-live-view", "Show view")
                             .tooltip(title)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.hidden_view = false;
+                                this.view_visibility = ViewVisibility::Expanded;
                                 cx.notify();
                             })),
                     )
@@ -35,6 +100,7 @@ impl Editor {
         }
 
         let scenario = self.is_scenario();
+        let collapsed = self.view_visibility == ViewVisibility::Collapsed;
         let mut card =
             div()
                 .id("live-view")
@@ -94,13 +160,23 @@ impl Editor {
                             )
                         })
                         .child(
+                            small_button("dock-live-view", "Dock")
+                                .tooltip("Move this view to the side panel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_view_placement(ViewPlacement::Drawer);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
                             small_button(
                                 "toggle-live-view",
-                                if self.collapsed { "Expand" } else { "Collapse" },
+                                if collapsed { "Expand" } else { "Collapse" },
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.collapsed = !this.collapsed;
-                                if this.collapsed {
+                                if this.view_visibility == ViewVisibility::Collapsed {
+                                    this.view_visibility = ViewVisibility::Expanded;
+                                } else {
+                                    this.view_visibility = ViewVisibility::Collapsed;
                                     this.controls.clear();
                                 }
                                 cx.notify();
@@ -110,7 +186,7 @@ impl Editor {
                             small_button("hide-live-view", "Hide")
                                 .disabled(scenario)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.hidden_view = true;
+                                    this.view_visibility = ViewVisibility::Hidden;
                                     this.controls.clear();
                                     cx.notify();
                                 })),
@@ -118,7 +194,7 @@ impl Editor {
                 );
 
         let evaluated = self.live_evaluated();
-        match (self.collapsed, evaluated) {
+        match (collapsed, evaluated) {
             (_, Err(error)) => {
                 self.controls.clear();
                 card = card.child(
@@ -218,18 +294,29 @@ impl Editor {
                             .px_0()
                             .tooltip(format!("{id} {label} by 1"))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(binding) =
-                                    this.live_bindings().iter().find(|item| item.key == key)
-                                {
-                                    let committed = binding.value;
-                                    let value = this.live_number(&key, committed);
-                                    this.change_number(
-                                        None,
-                                        key.clone(),
-                                        value + delta,
-                                        window,
-                                        cx,
-                                    );
+                                let binding = this
+                                    .live_bindings()
+                                    .iter()
+                                    .find(|item| item.key == key)
+                                    .cloned();
+                                if let Some(binding) = binding {
+                                    let source_token = this
+                                        .state
+                                        .note
+                                        .as_ref()
+                                        .and_then(|note| note.markdown.get(binding.range.clone()))
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    let value = this.live_number(&key, binding.value);
+                                    if let Some(next) = live::step_number(value, delta, &source_token)
+                                    {
+                                        this.change_number(
+                                            live::NumberTarget::Binding(key.clone()),
+                                            next,
+                                            window,
+                                            cx,
+                                        );
+                                    }
                                 }
                                 this.input.update(cx, |input, cx| input.focus(window, cx));
                             }))
@@ -242,4 +329,66 @@ impl Editor {
 
 fn small_button(id: &'static str, label: &'static str) -> Button {
     Button::new(id).label(label).ghost().xsmall().compact()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use notes_domain::{
+        ChartKind, DriftSignature, Expr, LayoutDirection, NoteId, ViewPrimitive, ViewSpec,
+        ViewSpecId,
+    };
+
+    use super::*;
+
+    fn spec_with(primitive: ViewPrimitive) -> ViewSpec {
+        ViewSpec {
+            id: ViewSpecId::new(),
+            source_note: NoteId::new(),
+            referenced_notes: vec![],
+            label: "Test".into(),
+            extraction_rules: vec![],
+            primitive,
+            controls_state: BTreeMap::new(),
+            drift_signature: DriftSignature {
+                headings: vec![],
+                list_shape: None,
+                field_keys: vec![],
+            },
+            pinned: false,
+        }
+    }
+
+    #[test]
+    fn contextual_placement_keeps_compact_views_inline_and_dense_views_in_drawer() {
+        let compact = spec_with(ViewPrimitive::Stack {
+            direction: LayoutDirection::Vertical,
+            children: vec![
+                ViewPrimitive::Metric {
+                    label: "Total".into(),
+                    value: Expr::Number(42.0),
+                    unit: None,
+                },
+                ViewPrimitive::Slider {
+                    id: "rate".into(),
+                    label: "Rate".into(),
+                    min: 0.0,
+                    max: 100.0,
+                    step: 1.0,
+                    default_value: 10.0,
+                },
+            ],
+        });
+        assert_eq!(default_placement(&compact), ViewPlacement::Inline);
+
+        let chart = spec_with(ViewPrimitive::SimpleChart {
+            kind: ChartKind::Bar,
+            title: "Spend".into(),
+            x_field: "name".into(),
+            y_field: "amount".into(),
+            data: Expr::Var("items".into()),
+        });
+        assert_eq!(default_placement(&chart), ViewPlacement::Drawer);
+    }
 }

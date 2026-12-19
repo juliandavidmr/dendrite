@@ -14,7 +14,7 @@ use gpui_component::{
 use notes_domain::{ButtonAction, ChartKind, ControlValue, LayoutDirection};
 use notes_eval::{ControlInput, EvaluatedView};
 
-use super::{Editor, InputEntity, Job, field, icons, report, theme};
+use super::{Editor, InputEntity, Job, field, icons, inline, live, report, theme};
 use crate::app_state::scalar;
 
 type Dropdown = SelectState<SearchableVec<SharedString>>;
@@ -33,9 +33,30 @@ impl Controls {
 }
 
 impl Editor {
-    pub(super) fn derived(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn derived(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let has_view = self.state.view.is_some();
         let scenario = self.is_scenario();
+        let placement = self.effective_view_placement();
+        let docked_view = if placement == Some(inline::ViewPlacement::Drawer) {
+            Some(self.live_evaluated())
+        } else {
+            None
+        };
+        let docked_content = docked_view.map(|evaluated| match evaluated {
+            Ok(view) => self.primitive(view, "root", window, cx),
+            Err(error) => {
+                self.controls.clear();
+                div()
+                    .text_xs()
+                    .text_color(theme::danger())
+                    .child(format!("Cannot evaluate view: {error}"))
+                    .into_any_element()
+            }
+        });
         let header_title = self
             .state
             .view
@@ -177,6 +198,26 @@ impl Editor {
                                         })),
                                 )
                                 .child(
+                                    Button::new("toggle-view-placement")
+                                        .label(if placement == Some(inline::ViewPlacement::Drawer) {
+                                            "Inline"
+                                        } else {
+                                            "Dock"
+                                        })
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let next =
+                                                if placement == Some(inline::ViewPlacement::Drawer) {
+                                                    inline::ViewPlacement::Inline
+                                                } else {
+                                                    inline::ViewPlacement::Drawer
+                                                };
+                                            this.set_view_placement(next);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
                                     Button::new("dismiss")
                                         .label("Clear view")
                                         .disabled(scenario)
@@ -186,6 +227,8 @@ impl Editor {
                                             this.cancel_job();
                                             this.inspecting = false;
                                             this.controls.clear();
+                                            this.discard_live_changes();
+                                            this.view_placement_override = None;
                                             report(&mut this.status, this.state.dismiss(), "");
                                             cx.notify();
                                         })),
@@ -205,6 +248,78 @@ impl Editor {
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .when_some(docked_content, |body, content| {
+                        body.child(
+                            div()
+                                .id("docked-live-view")
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_xs()
+                                                .text_color(if scenario {
+                                                    theme::claude_warm()
+                                                } else {
+                                                    theme::ink_muted()
+                                                })
+                                                .child(if scenario {
+                                                    "What if preview"
+                                                } else {
+                                                    "Live"
+                                                }),
+                                        )
+                                        .when(scenario, |row| {
+                                            row.child(
+                                                Button::new("docked-commit-preview")
+                                                    .label("Commit")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .compact()
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.commit_scenario(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("docked-discard-preview")
+                                                    .label("Discard")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .compact()
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.discard_scenario(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(!scenario, |row| {
+                                            row.child(
+                                                Button::new("docked-start-preview")
+                                                    .label("What if")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .compact()
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.toggle_scenario(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                                .child(content),
+                        )
+                    })
                     .when_some(choice, |body, (mention, options)| {
                         body.child(
                             div()
@@ -400,6 +515,7 @@ impl Editor {
                                                                     .is_some()
                                                                     {
                                                                         this.controls.clear();
+                                                                        this.live.invalidate_eval();
                                                                     }
                                                                     cx.notify();
                                                                 },
@@ -438,16 +554,14 @@ impl Editor {
                                         .xsmall()
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.cancel_job();
-                                            this.controls.clear();
-                                            this.inspecting = false;
                                             if report(
                                                 &mut this.status,
                                                 this.state.show_pinned(id),
                                                 "",
-                                            ).is_some() {
-                                                this.hidden_view = false;
-                                                this.collapsed = false;
-                                                this.views_panel = false;
+                                            )
+                                            .is_some()
+                                            {
+                                                this.activate_view_ui();
                                             }
                                             this.schedule_drift(window, cx);
                                             cx.notify();
@@ -463,15 +577,14 @@ impl Editor {
                                         .xsmall()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.cancel_job();
-                                            this.controls.clear();
-                                            this.inspecting = false;
                                             if report(
                                                 &mut this.status,
                                                 this.state.install(suggestion.view.clone()),
                                                 "",
-                                            ).is_some() {
-                                                this.collapsed = false;
-                                                this.hidden_view = false;
+                                            )
+                                            .is_some()
+                                            {
+                                                this.activate_view_ui();
                                             }
                                             cx.notify();
                                         }));
@@ -1009,16 +1122,21 @@ impl Editor {
                                         &state,
                                         window,
                                         move |this, _, event: &SliderEvent, window, cx| {
+                                            if this.syncing_controls {
+                                                return;
+                                            }
                                             let SliderEvent::Change(value) = event;
-                                            if let Some(value) = super::live::slider_number(
+                                            if let Some(value) = live::slider_number(
                                                 value.start(),
                                                 original.0,
                                                 original.1,
                                                 original.2,
                                             ) {
                                                 this.change_number(
-                                                    Some(id.clone()),
-                                                    binding_label.clone(),
+                                                    live::NumberTarget::Slider {
+                                                        id: id.clone(),
+                                                        label: binding_label.clone(),
+                                                    },
                                                     value,
                                                     window,
                                                     cx,
@@ -1029,7 +1147,9 @@ impl Editor {
                                     (state, subscription)
                                 });
                             if state.read(cx).value().start() != initial {
+                                self.syncing_controls = true;
                                 state.update(cx, |state, cx| state.set_value(initial, window, cx));
+                                self.syncing_controls = false;
                             }
                             div()
                                 .flex()

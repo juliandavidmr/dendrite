@@ -15,6 +15,32 @@ pub(super) struct LiveState {
     scenario: Option<Preview>,
     slider: Option<Preview>,
     binding_cache: BindingCache,
+    eval_cache: Option<EvalCache>,
+}
+
+impl LiveState {
+    pub(super) fn invalidate_eval(&mut self) {
+        self.eval_cache = None;
+    }
+
+    pub(super) fn has_pending_slider(&self) -> bool {
+        self.slider.is_some()
+    }
+}
+
+pub(super) enum NumberTarget {
+    Slider { id: String, label: String },
+    Binding(String),
+}
+
+struct EvalCache {
+    note: NoteId,
+    view: ViewSpecId,
+    markdown: String,
+    preview_controls: BTreeMap<String, ControlValue>,
+    view_controls: BTreeMap<String, ControlValue>,
+    filters: BTreeMap<String, String>,
+    result: std::result::Result<EvaluatedView, String>,
 }
 
 #[derive(Default)]
@@ -82,13 +108,46 @@ impl Editor {
             .filter(|preview| preview.current(&self.state))
     }
 
-    pub(super) fn live_evaluated(&self) -> Result<EvaluatedView> {
-        match self.live_preview() {
-            Some(preview) => self
-                .state
-                .evaluated_preview(preview.markdown(), preview.controls.clone()),
-            None => self.state.evaluated(),
+    pub(super) fn live_evaluated(&mut self) -> std::result::Result<EvaluatedView, String> {
+        let Some(note) = self.state.note.as_ref() else {
+            return Err("No note selected".into());
+        };
+        let Some(view) = self.state.view.as_ref() else {
+            return Err("No active Derived View".into());
+        };
+        let (markdown, preview_controls, use_binding_cache) = match self.live_preview() {
+            Some(preview) => (
+                preview.markdown().to_owned(),
+                preview.controls.clone(),
+                preview.markdown.is_none(),
+            ),
+            None => (note.markdown.clone(), BTreeMap::new(), true),
+        };
+        if let Some(cached) = self.live.eval_cache.as_ref()
+            && cached.note == note.id
+            && cached.view == view.id
+            && cached.markdown == markdown
+            && cached.preview_controls == preview_controls
+            && cached.view_controls == view.controls_state
+            && cached.filters == self.state.filters
+        {
+            return cached.result.clone();
         }
+        let bindings = use_binding_cache.then(|| self.live.binding_cache.get(&markdown));
+        let result = self
+            .state
+            .evaluated_with_bindings(&markdown, preview_controls.clone(), bindings)
+            .map_err(|error| error.to_string());
+        self.live.eval_cache = Some(EvalCache {
+            note: note.id,
+            view: view.id,
+            markdown,
+            preview_controls,
+            view_controls: view.controls_state.clone(),
+            filters: self.state.filters.clone(),
+            result: result.clone(),
+        });
+        result
     }
 
     pub(super) fn live_bindings(&mut self) -> &[NumericBinding] {
@@ -115,6 +174,7 @@ impl Editor {
         if self.is_scenario() {
             self.discard_scenario(window, cx);
         } else {
+            self.cancel_job();
             self.finish_slider(window, cx);
             self.live.scenario = Preview::new(&self.state);
             cx.notify();
@@ -123,18 +183,19 @@ impl Editor {
 
     pub(super) fn discard_scenario(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.live.scenario = None;
+        self.live.invalidate_eval();
         cx.notify();
     }
 
     pub(super) fn discard_live_changes(&mut self) {
         self.live.slider = None;
         self.live.scenario = None;
+        self.live.invalidate_eval();
     }
 
     pub(super) fn change_number(
         &mut self,
-        id: Option<String>,
-        label: String,
+        target: NumberTarget,
         value: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -145,6 +206,7 @@ impl Editor {
         if !value.is_finite() || note.markdown != self.input.read(cx).value().as_ref() {
             return;
         }
+        let value = normalize_zero(value);
         if !self.is_scenario() {
             self.live.scenario = None;
         }
@@ -157,9 +219,11 @@ impl Editor {
             self.live.slider = None;
         }
         let bindings = self.live.binding_cache.get(&note.markdown);
-        let binding = match &id {
-            Some(id) => bindings::match_slider(bindings, id, &label),
-            None => bindings.iter().find(|input| input.key == label),
+        let (binding, slider_id) = match target {
+            NumberTarget::Slider { id, label } => {
+                (bindings::match_slider(bindings, &id, &label), Some(id))
+            }
+            NumberTarget::Binding(key) => (bindings.iter().find(|input| input.key == key), None),
         };
         if let Some(binding) = binding {
             let draft = self.live.scenario.as_mut().unwrap_or_else(|| {
@@ -170,10 +234,10 @@ impl Editor {
             let result = draft.set_number(bindings, binding.key.clone(), value);
             if let Err(error) = result {
                 self.status = error.to_string().into();
-            } else if id.is_none() && self.live.scenario.is_none() {
+            } else if slider_id.is_none() && self.live.scenario.is_none() {
                 self.finish_slider(window, cx);
             }
-        } else if let Some(id) = id {
+        } else if let Some(id) = slider_id {
             let value = ControlValue::Number(value);
             if let Some(preview) = &mut self.live.scenario {
                 preview.controls.insert(id, value);
@@ -181,6 +245,7 @@ impl Editor {
                 self.status = error.to_string().into();
             }
         }
+        self.live.invalidate_eval();
         cx.notify();
     }
 
@@ -199,13 +264,22 @@ impl Editor {
 
     pub(super) fn commit_scenario(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(preview) = self.live.scenario.take() {
-            let result = self.apply_preview(&preview, window, cx).and_then(|()| {
-                for (id, value) in preview.controls {
-                    self.state.stage_control(id, value)?;
+            match self.apply_preview(&preview, window, cx) {
+                Ok(()) => {
+                    let result = (|| -> Result<()> {
+                        for (id, value) in preview.controls {
+                            self.state.stage_control(id, value)?;
+                        }
+                        self.state.flush_controls()
+                    })();
+                    self.live.invalidate_eval();
+                    report(&mut self.status, result, "What-if changes committed");
                 }
-                self.state.flush_controls()
-            });
-            report(&mut self.status, result, "What-if changes committed");
+                Err(error) => {
+                    self.live.scenario = Some(preview);
+                    self.status = error.to_string().into();
+                }
+            }
             cx.notify();
         }
     }
@@ -245,6 +319,30 @@ impl BindingCache {
     }
 }
 
+fn normalize_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+pub(super) fn step_number(current: f64, delta: f64, source_token: &str) -> Option<f64> {
+    if !current.is_finite() || !delta.is_finite() {
+        return None;
+    }
+    let precision = source_token
+        .split_once('.')
+        .map_or(0, |(_, digits)| digits.len())
+        .max(
+            current
+                .to_string()
+                .split_once('.')
+                .map_or(0, |(_, digits)| digits.len()),
+        )
+        .min(6);
+    let number = format!("{:.precision$}", current + delta)
+        .parse::<f64>()
+        .ok()?;
+    number.is_finite().then(|| normalize_zero(number))
+}
+
 pub(super) fn slider_number(value: f32, min: f64, max: f64, step: f64) -> Option<f64> {
     if !value.is_finite()
         || ![min, max, step].into_iter().all(f64::is_finite)
@@ -260,7 +358,9 @@ pub(super) fn slider_number(value: f32, min: f64, max: f64, step: f64) -> Option
         .split_once('.')
         .map_or(0, |(_, digits)| digits.len());
     let number = format!("{snapped:.precision$}").parse::<f64>().ok()?;
-    number.is_finite().then(|| number.clamp(min, max))
+    number
+        .is_finite()
+        .then(|| normalize_zero(number.clamp(min, max)))
 }
 
 fn changed_text<'a>(old: &str, new: &'a str) -> Option<(Range<usize>, &'a str)> {
@@ -292,6 +392,17 @@ mod tests {
         assert_eq!(slider_number(7.0 * 0.1_f32, 0.0, 1.0, 0.1), Some(0.7));
         assert_eq!(slider_number(0.1, 0.15, 1.0, 0.1), Some(0.15));
         assert_eq!(slider_number(f32::NAN, 0.0, 1.0, 0.1), None);
+        let zero = slider_number(-0.0_f32, -10.0, 10.0, 1.0).unwrap();
+        assert!(!zero.is_sign_negative());
+    }
+
+    #[test]
+    fn step_number_avoids_float_drift_and_negative_zero() {
+        assert_eq!(step_number(1.2, -1.0, "1.2"), Some(0.2));
+        assert_eq!(step_number(0.1, 0.2, "0.1"), Some(0.3));
+        let zero = step_number(-1.0, 1.0, "-1").unwrap();
+        assert_eq!(zero, 0.0);
+        assert!(!zero.is_sign_negative());
     }
 
     #[test]

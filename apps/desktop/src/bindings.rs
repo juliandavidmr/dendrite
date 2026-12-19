@@ -191,7 +191,12 @@ pub(crate) fn match_slider<'a>(
     candidates.next().is_none().then_some(input)
 }
 
+fn normalize_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
 fn format_like(token: &str, value: f64) -> String {
+    let value = normalize_zero(value);
     let negative = value.is_sign_negative();
     let sign = if negative {
         "-"
@@ -232,7 +237,8 @@ pub(crate) fn apply(source: &str, edits: &[(&NumericBinding, f64)]) -> Option<St
     ordered.sort_unstable_by_key(|(input, _)| input.range.start);
     let mut end = 0;
     let mut updated = String::with_capacity(source.len());
-    for &(input, value) in &ordered {
+    for &(input, raw_value) in &ordered {
+        let value = normalize_zero(raw_value);
         if !value.is_finite()
             || input.range.start < end
             || by_key.get(input.key.as_str()) != Some(&input)
@@ -241,7 +247,7 @@ pub(crate) fn apply(source: &str, edits: &[(&NumericBinding, f64)]) -> Option<St
         }
         updated.push_str(&source[end..input.range.start]);
         let token = &source[input.range.clone()];
-        if value.to_bits() == input.value.to_bits() {
+        if value.to_bits() == normalize_zero(input.value).to_bits() {
             updated.push_str(token);
         } else {
             updated.push_str(&format_like(token, value));
@@ -260,7 +266,9 @@ pub(crate) fn apply(source: &str, edits: &[(&NumericBinding, f64)]) -> Option<St
         .all(|(input, value)| {
             by_key
                 .get(input.key.as_str())
-                .is_some_and(|result| result.to_bits() == value.to_bits())
+                .is_some_and(|result| {
+                    normalize_zero(*result).to_bits() == normalize_zero(*value).to_bits()
+                })
         })
         .then_some(updated)
 }
@@ -321,5 +329,9 @@ mod tests {
         assert!(apply("a = 1.25\nB= 15\n", &[(second, 20.0)]).is_none());
         assert!(apply("a = 1.25\nB: 15\nB: 14\n", &[(second, 20.0)]).is_none());
         assert_eq!(apply(source, &[(first, 1.25)]).as_deref(), Some(source));
+        assert_eq!(
+            apply(source, &[(second, -0.0)]).as_deref(),
+            Some("a = 1.25\nB: 0\n")
+        );
     }
 }
