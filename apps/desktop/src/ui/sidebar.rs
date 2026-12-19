@@ -530,12 +530,12 @@ impl Editor {
                         div()
                             .id("sidebar-root-drop-header")
                             .mx_2()
-                            .mb_0p5()
-                            .px_2()
-                            .py_1()
+                            .mb_1()
+                            .h(px(8.))
+                            .border_t_1()
+                            .border_color(theme::border_sidebar())
                             .rounded(px(theme::RADIUS_SM))
                             .border_1()
-                            .border_color(theme::sidebar_bg().opacity(0.0))
                             .flex()
                             .items_center()
                             .justify_end()
@@ -547,20 +547,7 @@ impl Editor {
                             })
                             .on_drop(cx.listener(|this, item: &DragItem, _, cx| {
                                 this.drop_to_root(item.clone(), cx);
-                            }))
-                            .child(
-                                Button::new("sidebar-new-root-note")
-                                    .ghost()
-                                    .small()
-                                    .compact()
-                                    .size(px(24.))
-                                    .px_0()
-                                    .tooltip("New note at root")
-                                    .child(icons::icon_sized(icons::PLUS, 14., theme::ink_muted()))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.create_note_in(None, None, window, cx);
-                                    })),
-                            ),
+                            })),
                     )
                     // Scrollable single-line tree
                     .child(
@@ -671,70 +658,77 @@ impl Editor {
                                 )
                             })
                             // Active routing summary: model · tool · reasoning (+ fast mode bolt).
-                            // Wraps to at most 2 lines; the tooltip always exposes the full text.
-                            .child({
-                                let routing_full = routing_status.clone();
+                            // The tooltip exposes the full text when the summary is truncated.
+                            .child(
                                 div()
-                                    .id("sidebar-routing-status")
-                                    .cursor_pointer()
-                                    .rounded(px(theme::RADIUS_MD))
-                                    .hover(|row| row.bg(theme::sidebar_hover()))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if !this.show_settings {
-                                            this.toggle_settings(window, cx);
-                                        }
-                                    }))
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
-                                    .px_1p5()
-                                    .text_size(px(11.))
-                                    .text_color(theme::ink_muted())
-                                    .tooltip(move |window, cx| {
-                                        let text = routing_full.clone();
-                                        Tooltip::element(move |_, _| {
-                                            div()
-                                                .max_w(px(320.))
-                                                .text_size(px(12.))
-                                                .text_color(theme::ink())
-                                                .child(text.clone())
-                                        })
-                                        .build(window, cx)
-                                    })
-                                    .when(fast_mode, |row| {
-                                        row.child(icons::icon_sized(
-                                            icons::ZAP,
-                                            12.0,
-                                            theme::ink_secondary(),
-                                        ))
+                                    .child({
+                                        let routing_full = routing_status.clone();
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .id("sidebar-routing-status")
+                                            .cursor_pointer()
+                                            .rounded(px(theme::RADIUS_MD))
+                                            .hover(|row| row.bg(theme::sidebar_hover()))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if !this.show_settings {
+                                                    this.toggle_settings(window, cx);
+                                                }
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .px_1p5()
+                                            .text_size(px(11.))
+                                            .text_color(theme::ink_muted())
+                                            .tooltip(move |window, cx| {
+                                                let text = routing_full.clone();
+                                                Tooltip::element(move |_, _| {
+                                                    div()
+                                                        .max_w(px(320.))
+                                                        .text_size(px(12.))
+                                                        .text_color(theme::ink())
+                                                        .child(text.clone())
+                                                })
+                                                .build(window, cx)
+                                            })
+                                            .when(fast_mode, |row| {
+                                                row.child(icons::icon_sized(
+                                                    icons::ZAP,
+                                                    12.0,
+                                                    theme::ink_secondary(),
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .line_clamp(1)
+                                                    .child(routing_status),
+                                            )
                                     })
                                     .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .line_clamp(2)
-                                            .child(routing_status),
-                                    )
-                            })
-                            .child(
-                                Button::new("settings")
-                                    .ghost()
-                                    .small()
-                                    .compact()
-                                    .size(px(28.))
-                                    .px_0()
-                                    .rounded(px(theme::RADIUS_MD))
-                                    .tooltip("Settings")
-                                    .child(icons::icon_sized(
-                                        icons::SETTINGS,
-                                        14.5,
-                                        theme::ink_muted(),
-                                    ))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_settings(window, cx)
-                                    })),
+                                        Button::new("settings")
+                                            .ghost()
+                                            .small()
+                                            .compact()
+                                            .size(px(28.))
+                                            .px_0()
+                                            .rounded(px(theme::RADIUS_MD))
+                                            .tooltip("Settings")
+                                            .child(icons::icon_sized(
+                                                icons::SETTINGS,
+                                                14.5,
+                                                theme::ink_muted(),
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_settings(window, cx)
+                                            })),
+                                    ),
                             ),
                     ),
             )

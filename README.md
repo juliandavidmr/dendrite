@@ -1,24 +1,48 @@
 # Dendrite
 
-Dendrite is a local-first notebook for Markdown, inline calculations, linked notes, and reactive views. Notes stay in SQLite and can be exported as plain Markdown. Derived views are temporary unless you pin them.
+**A local-first notebook that turns your notes into interactive tools.** Write in Markdown, work with calculations, link ideas, and create views from your notes—without leaving your writing behind.
 
-## Quick start
+## Screenshot
 
-From the repository root, run:
+<!-- Add a screenshot here, for example: ![Dendrite desktop app](docs/screenshot.png) -->
 
-```sh
-cargo run --locked -p notes-desktop -- ./dendrite.sqlite3
+## Features
+
+1. **Local-first notes** — Keep your notes in a local SQLite database and export them as plain Markdown.
+2. **Inline calculations** — See calculations alongside your writing as you work.
+3. **Linked notes** — Use `@` to find and reference another note.
+4. **Interactive views** — Ask Dendrite to create a table, chart, checklist, or summary from a note.
+5. **Live numeric controls** — Adjust a named number in your note and see linked views update.
+6. **What-if scenarios** — Preview numeric changes before deciding whether to commit them.
+7. **Manual code blocks** — Run supported JavaScript and, with explicit opt-in, Bash blocks when you choose.
+8. **Encrypted file sync** — Transfer encrypted bundles between devices and merge them manually.
+
+## Examples
+
+### Plan a trip
+
+Write a note like this:
+
+```text
+Nights: 5
+Price: $120.00
 ```
 
-- **Code blocks:** Use **Run** next to a fenced `js`, `javascript`, `bash`, or `sh` block. Editing, opening, and AI actions never run blocks. JavaScript uses a restricted interpreter. Bash is off by default and runs with your account permissions if you enable **Allow Desktop Bash Execution** in Settings.
-- **Encrypted file sync:** In Settings, enter the same randomly generated 32-byte key (64 hex digits) on each device. Use **Export Encrypted Sync Bundle** to save a bundle and **Import & Merge Sync Bundle** to merge it into another database. Transfer the key separately and only import from trusted peers. Sync uses last-writer-wins at the note, pinned-view, and edge-list level; it does not merge text line by line. There is no account, relay, or automatic transfer. Bundles include sync history (including earlier versions and deletions), and files are limited to 16 MiB.
+Place the caret on a number's line and use **−** or **+** to adjust it. Ask Dendrite to create a view of the plan; linked controls can update the source number. Switch to **What if** to explore changes without writing them to the note, then **Commit** or **Discard** the scenario.
 
-## Live views on desktop
+### Turn a list into a view
 
-Write a named number such as `Nights: 5` or `Price: $120.00`. Place the caret on its line to adjust it with **−** or **+**. Use **Ask Dendrite** to create a view or open a pinned one. The card appears below the text. **Collapse** keeps a live summary; **Hide** leaves a **Show view** button.
+Write a checklist or a set of expenses, then use **Ask Dendrite** to request a checklist, table, chart, or summary. Views are temporary by default; pin one if you want to keep it. Creating a view requires a configured AI provider.
 
-- **Live**: a slider linked to a unique number updates the original text on release. Typing a new number updates the view. Formulas, duplicate names, and code blocks are not writable inputs. Unlinked sliders only affect the view.
-- **What if**: preview numeric changes without writing to the note. **Commit** applies the scenario; **Discard** drops it. Editing the source or leaving the note cancels the preview. **Apply** in the management panel is different: it appends a snapshot of the results.
+## Download
+
+Download an installer from [GitHub Releases](https://github.com/juliandavidmr/Dendrite/releases) when the next release is published:
+
+- **macOS:** `.dmg` for Apple Silicon or Intel.
+- **Windows:** `.exe` or `.msi`.
+- **Linux:** `.deb` or `.AppImage`.
+
+Installers are initially unsigned, so macOS Gatekeeper or Windows SmartScreen may show a warning. `SHA256SUMS.txt` is provided with release assets for checking downloads.
 
 ## Architecture
 
@@ -38,7 +62,7 @@ cargo run --locked --release -p notes-graph --example dirty_invalidation
 cargo run --locked --release -p notes-storage --example fts5_search
 ```
 
-## Releases & Packaging
+## For maintainers: releases & packaging
 
 Dendrite uses manual SemVer releases via `.github/workflows/release.yml`:
 
@@ -55,3 +79,38 @@ When launched without a CLI database path, the installed desktop app stores its 
 Passing an explicit database path (`notes-desktop ./dendrite.sqlite3`) overrides the default location. Release installers are initially unsigned, so macOS Gatekeeper and Windows SmartScreen may show warnings until code-signing certificates and notarization secrets are configured.
 
 See [Product decisions](docs/discovery.md), [Stack comparison](docs/stack-comparison.md), and the [Glossary](GLOSSARY.md).
+
+## How to use
+
+1. Install Dendrite from a release and open it, or run it from the repository with Rust installed:
+
+   ```sh
+   cargo run --locked -p notes-desktop -- ./dendrite.sqlite3
+   ```
+
+2. Create a note and write in Markdown. Type `@` to link another note, or add named numbers to adjust them in place.
+3. Configure an AI provider in **Settings**, then use **Ask Dendrite** to create a view. Pin a view to keep it; use **What if** to preview changes without modifying your note.
+4. Export your notes as Markdown when you need a portable copy.
+
+**Code execution:** Use **Run** next to a fenced `js`, `javascript`, `bash`, or `sh` block. Editing, opening, and AI actions never run blocks. JavaScript uses a restricted interpreter. Bash is disabled by default and runs with your account permissions if you enable **Allow Desktop Bash Execution** in Settings.
+
+**Sync between devices:** In Settings, enter the same randomly generated 32-byte key (64 hex digits) on each device. Export an encrypted sync bundle, transfer it and the key separately, then import and merge the bundle on the other device. Only import from trusted peers. Sync uses last-writer-wins at the note, pinned-view, and edge-list level; it does not merge text line by line. There is no account, relay, or automatic transfer. Bundles include sync history, including earlier versions and deletions, and are limited to 16 MiB.
+
+## Supported AI providers
+
+Configure a provider in **Settings**. Desktop CLI integrations require the corresponding CLI to be installed and authenticated; cloud providers require their own credentials, and Ollama must be enabled explicitly.
+
+| Provider | Connection | Fast mode |
+| --- | --- | --- |
+| OpenAI | Cloud API | Priority tier for supported models |
+| Anthropic | Cloud API | Fast mode for supported models |
+| Gemini | Cloud API | Priority tier for supported models |
+| OpenAI-compatible APIs, including xAI | Cloud API | Applied only to supported models on recognized OpenAI or xAI endpoints |
+| Ollama | Local endpoint | Reduces or disables thinking for supported models |
+| Codex | Desktop CLI | Fast tier for supported models |
+| Claude | Desktop CLI | Fast mode for supported models |
+| OpenCode | Desktop CLI | Managed through its model variants or configuration |
+| Grok | Desktop CLI | Managed through its plan or configuration |
+| AGY | Desktop CLI | Managed through model variant and reasoning effort |
+
+**Fast mode is enabled by default** and can be disabled in Settings. Dendrite applies provider-specific speed settings only where it recognizes support; Settings shows whether they apply to the selected provider and model. Priority or fast service may incur different provider charges, and reduced thinking can affect response quality. Unsupported providers and models do not receive a Dendrite fast-mode setting.
