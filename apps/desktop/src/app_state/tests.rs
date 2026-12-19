@@ -795,6 +795,7 @@ fn ai_section_sum_moves_from_the_label_to_its_last_addend() {
     let rows = merged_annotations(md, &calcs, &snap, false);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].line, 3, "lands on 'Monitoreo: 35'");
+    assert!(rows[0].is_section_total);
     assert_eq!(rows[0].anchor_byte, md.find("Monitoreo: 35").unwrap() + 13);
 
     // A label separated from its list by a blank line still finds it.
@@ -807,7 +808,9 @@ fn ai_section_sum_moves_from_the_label_to_its_last_addend() {
     let md = "Total 120 + 15\nServidor: 120";
     let calcs = vec![calc(0, "120 + 15")];
     let snap = capture_line_snapshots(md, &calcs);
-    assert_eq!(merged_annotations(md, &calcs, &snap, false)[0].line, 0);
+    let rows = merged_annotations(md, &calcs, &snap, false);
+    assert_eq!(rows[0].line, 0);
+    assert!(!rows[0].is_section_total);
 }
 
 #[test]
@@ -823,4 +826,35 @@ fn titles_and_previews_drop_inline_markdown_marks() {
         preview_from_markdown("T\n- **uno** y [dos](x)"),
         "uno y dos"
     );
+}
+
+#[test]
+fn ai_result_stays_on_a_line_that_ends_in_equals() {
+    let md = "total = 3060\ntravelers = 2\n\nPer person: half of it =\nBought 2 JR Passes at $350 each.\nTotal:";
+    let calcs = vec![CompiledInlineCalc {
+        line: 3,
+        kind: InlineCalcKind::Equality,
+        formula: "total / travelers".into(),
+        display: "1530".into(),
+        value: Some(1530.0),
+        extraction_rules: vec![],
+        expr: None,
+    }];
+    let snap = capture_line_snapshots(md, &calcs);
+    let rows: Vec<_> = merged_annotations(md, &calcs, &snap, false)
+        .into_iter()
+        .filter(|row| row.is_ai)
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].line, 3);
+    assert!(!rows[0].is_section_total);
+}
+
+#[test]
+fn literal_assignments_get_no_pill() {
+    let md = "nights = 6\ntravelers = 2\nhotel = 140 * nights\nbudget = $500";
+    let rows = merged_annotations(md, &[], &InlineCalcSnapshot::default(), false);
+    let lines: Vec<_> = rows.iter().map(|row| row.line).collect();
+    assert_eq!(lines, vec![2]);
+    assert_eq!(rows[0].display, "840");
 }

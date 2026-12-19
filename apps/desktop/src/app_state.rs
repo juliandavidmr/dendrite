@@ -1316,6 +1316,9 @@ pub struct AnnotationRow {
     /// Computed by the AI rather than the local evaluator (checked by the merge tests).
     #[cfg_attr(not(test), allow(dead_code))]
     pub is_ai: bool,
+    /// A section sum moved from the label introducing the list to its last addend; it reads
+    /// "Σ 170" there, since "Monitoreo: 35 = 170" would claim the addend is the total.
+    pub is_section_total: bool,
     pub is_loading: bool,
 }
 
@@ -1351,6 +1354,7 @@ pub fn annotations(text: &str) -> Vec<AnnotationRow> {
                 is_error: annotation.error.is_some(),
                 ends_with_equals,
                 is_ai: false,
+                is_section_total: false,
                 is_loading: false,
             })
         })
@@ -1411,7 +1415,34 @@ pub fn merged_annotations(
     snapshot: &InlineCalcSnapshot,
     ai_pending: bool,
 ) -> Vec<AnnotationRow> {
-    merge_ai_annotations(text, annotations(text), ai_calcs, snapshot, ai_pending)
+    without_literal_values(merge_ai_annotations(
+        text,
+        annotations(text),
+        ai_calcs,
+        snapshot,
+        ai_pending,
+    ))
+}
+
+/// Drops pills that only repeat a number already written on the line ("nights = 6" → "= 6").
+/// They still cover their line, so the AI cannot fill it with the same value.
+fn without_literal_values(mut rows: Vec<AnnotationRow>) -> Vec<AnnotationRow> {
+    rows.retain(|row| {
+        !(matches!(row.kind, InlineCalcKind::Equality)
+            && !row.ends_with_equals
+            && !row.is_error
+            && is_literal_value(&row.expression))
+    });
+    rows
+}
+
+fn is_literal_value(expression: &str) -> bool {
+    let trimmed = expression.trim();
+    let unsigned = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    unsigned.contains(|c: char| c.is_ascii_digit())
+        && unsigned
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '$' | '€' | '£' | '%'))
 }
 
 pub fn block_annotations(
@@ -1433,7 +1464,13 @@ pub fn block_annotations(
             Some(row)
         })
         .collect();
-    merge_ai_annotations(&note.markdown, rows, ai_calcs, snapshot, ai_pending)
+    without_literal_values(merge_ai_annotations(
+        &note.markdown,
+        rows,
+        ai_calcs,
+        snapshot,
+        ai_pending,
+    ))
 }
 
 fn merge_ai_annotations(
@@ -1508,14 +1545,15 @@ fn merge_ai_annotations(
             None if ai_pending => ("Updating…".to_owned(), true),
             None => continue,
         };
-        let (line, trimmed_line, span) = match section_result_line(text, &current, calc) {
-            Some(line) if covered.contains(&line) => continue,
-            Some(line) => {
-                let span = current[line].clone();
-                (line, text[span.clone()].trim_end(), span)
-            }
-            None => (calc.line, trimmed_line, span.clone()),
-        };
+        let (line, trimmed_line, span, is_section_total) =
+            match section_result_line(text, &current, calc) {
+                Some(line) if covered.contains(&line) => continue,
+                Some(line) => {
+                    let span = current[line].clone();
+                    (line, text[span.clone()].trim_end(), span, true)
+                }
+                None => (calc.line, trimmed_line, span.clone(), false),
+            };
         let anchor_byte = span.start + trimmed_line.len();
         let ends_with_equals = trimmed_line.ends_with('=') || line_ends_with_prompt(trimmed_line);
         covered.insert(line);
@@ -1528,6 +1566,7 @@ fn merge_ai_annotations(
             is_error: false,
             ends_with_equals,
             is_ai: true,
+            is_section_total,
             is_loading,
         });
     }
@@ -1544,9 +1583,11 @@ fn section_result_line(
     calc: &CompiledInlineCalc,
 ) -> Option<usize> {
     let line_at = |index: usize| text[spans[index].clone()].trim();
+    // A line ending in "=" asks for its own result ("Per person: total / travelers =").
     if !matches!(calc.kind, InlineCalcKind::Equality)
         || calc.line >= spans.len()
         || line_at(calc.line).contains(|c: char| c.is_ascii_digit())
+        || line_at(calc.line).ends_with('=')
     {
         return None;
     }

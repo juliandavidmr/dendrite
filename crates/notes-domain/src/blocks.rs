@@ -2085,6 +2085,12 @@ pub fn autoformat_inline(runs: &[TextRun], cursor: usize) -> Option<(Vec<TextRun
     None
 }
 
+/// Emphasised text may not start or end with whitespace (CommonMark flanking), so arithmetic
+/// such as `55 * nights * travelers` keeps its asterisks instead of turning italic.
+fn is_flanked(inner: &str) -> bool {
+    !inner.starts_with(char::is_whitespace) && !inner.ends_with(char::is_whitespace)
+}
+
 pub fn parse_inline_markdown(input: &str) -> Vec<TextRun> {
     let mut runs = Vec::new();
     let bytes = input.as_bytes();
@@ -2127,6 +2133,7 @@ pub fn parse_inline_markdown(input: &str) -> Vec<TextRun> {
         if input[idx..].starts_with("**")
             && let Some(end_rel) = input[idx + 2..].find("**")
             && end_rel > 0
+            && is_flanked(&input[idx + 2..idx + 2 + end_rel])
         {
             flush_plain(&mut runs, plain_start, idx);
             let mut marks = TextMarks::default();
@@ -2184,6 +2191,7 @@ pub fn parse_inline_markdown(input: &str) -> Vec<TextRun> {
             && !input[idx..].starts_with("**")
             && let Some(end_rel) = input[idx + 1..].find('*')
             && end_rel > 0
+            && is_flanked(&input[idx + 1..idx + 1 + end_rel])
         {
             flush_plain(&mut runs, plain_start, idx);
             let mut marks = TextMarks::default();
@@ -2518,6 +2526,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn spaced_asterisks_stay_literal_arithmetic() {
+        let runs = parse_inline_markdown("food = 55 * nights * travelers");
+        assert_eq!(runs_plain_text(&runs), "food = 55 * nights * travelers");
+        assert!(runs.iter().all(|run| !run.marks.italic));
+        let runs = parse_inline_markdown("a ** b ** c and *real* **bold**");
+        assert_eq!(runs_plain_text(&runs), "a ** b ** c and real bold");
+        assert!(runs.iter().any(|run| run.marks.italic && run.text == "real"));
+        assert!(runs.iter().any(|run| run.marks.bold && run.text == "bold"));
+    }
 
     #[test]
     fn leading_empty_blocks_keep_calculation_line_aligned() {

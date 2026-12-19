@@ -201,3 +201,13 @@ fn deeply_nested_input_is_rejected_instead_of_overflowing_the_stack() {
     // Reasonable nesting keeps working.
     assert_eq!(annotate("((((2 + 3)))) * 2 =")[0].value, Some(10.0));
 }
+
+#[test]
+fn labelled_formula_over_note_variables_gets_its_result() {
+    let note = "total = 3060\ntravelers = 2\nPer person: total / travelers =";
+    let rows = notes_eval::annotate(note);
+    let last = rows.last().unwrap();
+    assert_eq!(last.line, 2);
+    assert_eq!(last.expression, "total / travelers");
+    assert_eq!(last.display, "1530");
+}

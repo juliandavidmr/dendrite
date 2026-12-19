@@ -35,6 +35,26 @@ pub(super) struct DragBlocks {
     pub label: SharedString,
 }
 
+/// A left-button drag that started on a block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PointerDrag {
+    /// Block the press started on.
+    pub origin: BlockId,
+    /// The drag left `origin`: it now selects whole blocks instead of text.
+    pub blocks: bool,
+    /// Text selection dragged on `origin` while it is not being edited: (anchor, head) byte
+    /// offsets. Painted on the static text and handed to the input on release.
+    pub text: Option<(usize, usize)>,
+}
+
+impl PointerDrag {
+    /// Non-empty text range being drag-selected on `block`.
+    pub(super) fn text_selection(&self, block: BlockId) -> Option<Range<usize>> {
+        let (anchor, head) = self.text.filter(|_| self.origin == block && !self.blocks)?;
+        (anchor != head).then(|| anchor.min(head)..anchor.max(head))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SlashCommand {
     pub id: &'static str,
@@ -452,6 +472,9 @@ pub(super) struct BlockEditorState {
     typing: Option<(BlockId, Instant)>,
     /// A mouse button is held inside the editor (e.g. drag-selecting text).
     pub pointer_down: bool,
+    /// Left-button press that started on a block row, tracked to turn a drag that leaves the
+    /// block into a block selection (Notion).
+    pub pointer_drag: Option<PointerDrag>,
     /// Text selection the format bar is waiting on, and since when it is stable.
     format_bar_pending: RefCell<Option<(BlockId, Range<usize>, Instant)>>,
     format_bar_wake: Cell<bool>,
@@ -518,6 +541,7 @@ impl BlockEditorState {
             syncing_input: false,
             typing: None,
             pointer_down: false,
+            pointer_drag: None,
             format_bar_pending: RefCell::new(None),
             format_bar_wake: Cell::new(false),
             text_layouts: RefCell::new(std::collections::HashMap::new()),
@@ -757,6 +781,7 @@ fn styled_text_for_runs(
     placeholder: &str,
     default_bold: bool,
     default_italic: bool,
+    selection: Option<Range<usize>>,
 ) -> StyledText {
     let mut full = String::new();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
@@ -831,7 +856,49 @@ fn styled_text_for_runs(
             .with_highlights([(0..placeholder.len(), style)]);
     }
 
+    let highlights = match selection.filter(|sel| sel.start < sel.end && sel.end <= full.len()) {
+        Some(sel) => overlay_background(highlights, sel, theme::tint_warm()),
+        None => highlights,
+    };
     StyledText::new(full).with_highlights(highlights)
+}
+
+/// Adds `background` over `range` to sorted, non-overlapping highlights, splitting the ones
+/// it crosses and filling the gaps, so the result stays sorted and non-overlapping.
+fn overlay_background(
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    range: Range<usize>,
+    background: gpui::Hsla,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let selected = |style: HighlightStyle| HighlightStyle {
+        background_color: Some(background),
+        ..style
+    };
+    let mut out = Vec::with_capacity(highlights.len() + 3);
+    let mut covered = range.start;
+    for (span, style) in highlights {
+        let gap_end = span.start.min(range.end);
+        if gap_end > covered {
+            out.push((covered..gap_end, selected(HighlightStyle::default())));
+        }
+        let inside = span.start.max(range.start)..span.end.min(range.end);
+        if inside.start < inside.end {
+            if span.start < inside.start {
+                out.push((span.start..inside.start, style));
+            }
+            out.push((inside.clone(), selected(style)));
+            if inside.end < span.end {
+                out.push((inside.end..span.end, style));
+            }
+        } else {
+            out.push((span.clone(), style));
+        }
+        covered = covered.max(span.end);
+    }
+    if covered < range.end {
+        out.push((covered..range.end, selected(HighlightStyle::default())));
+    }
+    out
 }
 
 const CALC_PILL_HEIGHT: f32 = 22.0;
@@ -916,9 +983,9 @@ fn wrapped_line_end(
 const CALC_PILL_EXPRESSION_MAX: f32 = 360.0;
 
 /// What a result pill shows: its label and, once revealed, the formula behind it.
-struct PillParts {
-    label: String,
-    expression: Option<SharedString>,
+pub(super) struct PillParts {
+    pub label: String,
+    pub expression: Option<SharedString>,
 }
 
 /// The link target of the run containing byte `offset`, if that run is a link.
@@ -1683,7 +1750,154 @@ impl Editor {
             cx.notify();
             return;
         }
+        // The press already focused this block (and may have started a text selection).
+        if self.blocks.focused_block == Some(block_id)
+            && self
+                .blocks
+                .active_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return;
+        }
         self.focus_block(block_id, offset, window, cx);
+    }
+
+    /// Mouse press on an unfocused text block: starts a text drag-selection there. The block
+    /// is only focused on release (by the click, or with the dragged range selected), since its
+    /// text input does not exist until then. Links and modified clicks stay on click.
+    pub(super) fn press_block_text(&mut self, block_id: BlockId, event: &gpui::MouseDownEvent) {
+        if event.modifiers.shift || event.modifiers.secondary() || event.click_count > 1 {
+            return;
+        }
+        let Some(offset) = self.text_offset_at(block_id, event.position) else {
+            return;
+        };
+        let is_link = self
+            .blocks
+            .doc
+            .get(block_id)
+            .and_then(|block| block.runs())
+            .and_then(|runs| link_at_offset(runs, offset))
+            .is_some();
+        if !is_link {
+            self.blocks.pointer_drag = Some(PointerDrag {
+                origin: block_id,
+                blocks: false,
+                text: Some((offset, offset)),
+            });
+        }
+    }
+
+    /// Left-button press anywhere on a block row: remembers it as the origin of a drag.
+    fn press_block_row(&mut self, block_id: BlockId, event: &gpui::MouseDownEvent) {
+        if event.modifiers.shift || event.modifiers.secondary() {
+            return;
+        }
+        // The text press (handled first, by the text itself) already set the drag up.
+        if self
+            .blocks
+            .pointer_drag
+            .is_some_and(|drag| drag.origin == block_id && drag.text.is_some())
+        {
+            return;
+        }
+        self.blocks.pointer_drag = Some(PointerDrag {
+            origin: block_id,
+            blocks: false,
+            text: None,
+        });
+    }
+
+    /// Mouse moved over a block row. While a drag that started on another block is held, the
+    /// text selection turns into a selection of every block between the origin and here
+    /// (Notion); moving back keeps just the origin block selected.
+    pub(super) fn drag_over_block(
+        &mut self,
+        block_id: BlockId,
+        event: &gpui::MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.blocks.pointer_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.blocks.pointer_drag = None;
+            return;
+        }
+        if block_id == drag.origin && !drag.blocks {
+            if let Some((anchor, head)) = drag.text
+                && let Some(next) = self.text_offset_at(block_id, event.position)
+                && next != head
+            {
+                self.blocks.pointer_drag = Some(PointerDrag {
+                    text: Some((anchor, next)),
+                    ..drag
+                });
+                cx.notify();
+            }
+            return;
+        }
+        let (Some(from), Some(to)) = (
+            self.blocks.doc.index_of(drag.origin),
+            self.blocks.doc.index_of(block_id),
+        ) else {
+            return;
+        };
+        let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
+        let ids: Vec<BlockId> = self.blocks.doc.blocks[lo..=hi]
+            .iter()
+            .map(|block| block.id)
+            .collect();
+        if drag.blocks && self.blocks.selected_blocks == ids {
+            return;
+        }
+        if !drag.blocks {
+            // Leaving the block drops the half-made text selection.
+            self.blocks.pointer_down = false;
+            self.blocks
+                .active_input
+                .update(cx, |input, cx| input.unselect(window, cx));
+            self.blocks.pointer_drag = Some(PointerDrag {
+                blocks: true,
+                text: None,
+                ..drag
+            });
+        }
+        self.enter_block_selection(ids, window, cx);
+        self.blocks.selection_anchor = Some(drag.origin);
+        self.blocks.selection_head = Some(block_id);
+    }
+
+    /// Mouse released: a text range dragged on an unfocused block becomes the input's selection.
+    fn release_pointer_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.blocks.pointer_drag.take() else {
+            return;
+        };
+        let Some(range) = drag.text_selection(drag.origin) else {
+            return;
+        };
+        self.focus_block(drag.origin, Some(range.start), window, cx);
+        if self.blocks.focused_block != Some(drag.origin) {
+            return;
+        }
+        self.blocks.active_input.update(cx, |input, cx| {
+            let value = input.value();
+            let Some(selected) = value.get(range.clone()) else {
+                return;
+            };
+            let text = input.text();
+            let utf16 =
+                text.offset_to_offset_utf16(range.start)..text.offset_to_offset_utf16(range.end);
+            // gpui-component has no public "select range": re-insert the same text as marked
+            // text, which leaves exactly that range selected (`0..0` is relative to its ends),
+            // then drop the IME mark. The text is unchanged, so no Change event is emitted.
+            input.replace_and_mark_text_in_range(Some(utf16), selected, Some(0..0), window, cx);
+            input.unmark_text(window, cx);
+        });
+        cx.notify();
     }
 
     /// Enters Notion-style block selection: the given blocks are highlighted and keyboard focus
@@ -2953,6 +3167,13 @@ impl Editor {
         div()
             .id("block-editor-root")
             .track_focus(&self.blocks.selection_focus)
+            .capture_any_mouse_up(cx.listener(|this, _, window, cx| {
+                this.release_pointer_drag(window, cx);
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.release_pointer_drag(window, cx)),
+            )
             .relative()
             .flex_1()
             .min_h_0()
@@ -3385,11 +3606,11 @@ impl Editor {
             .flex()
             .items_center()
             .gap_0p5()
-            .pt_0p5()
+            .pt(px(gutter_offset(&block.kind)))
             .child(
                 div()
                     .id(("block-add", index))
-                    .size(px(20.))
+                    .size(px(GUTTER_BUTTON))
                     .rounded(px(theme::RADIUS_SM))
                     .flex()
                     .items_center()
@@ -3420,7 +3641,7 @@ impl Editor {
             .child(
                 div()
                     .id(("block-handle", index))
-                    .size(px(20.))
+                    .size(px(GUTTER_BUTTON))
                     .rounded(px(theme::RADIUS_SM))
                     .flex()
                     .items_center()
@@ -3510,6 +3731,18 @@ impl Editor {
             .px_1()
             .py_0p5()
             .when(is_selected, |row| row.bg(theme::block_selection_bg()))
+            // Drag-select: a press on a block that is dragged onto others selects blocks.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
+                    this.press_block_row(block_id, event);
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                    this.drag_over_block(block_id, event, window, cx);
+                }),
+            )
             .drag_over::<DragBlocks>(|style, _, _, _| {
                 style
                     .border_t_2()
@@ -3555,18 +3788,23 @@ impl Editor {
             .into_any_element()
     }
 
-    fn pill_parts(&self, row: &AnnotationRow) -> PillParts {
+    pub(super) fn pill_parts(&self, row: &AnnotationRow) -> PillParts {
         // Only the result by default; clicking the pill reveals the formula behind it (the
         // tooltip shows it too). Next to its formula a result always reads "a + b = c", even
         // when the line itself already ends in "=".
         let is_inspected = self.inspected_annotation == Some(row.line);
         let show_expression = !row.is_loading && !row.expression.is_empty() && is_inspected;
-        let label = super::format_annotation_label(
-            row.kind,
-            &super::number_format::localize(&row.display),
-            row.ends_with_equals && !show_expression,
-            row.is_loading,
-        );
+        let display = super::number_format::localize(&row.display);
+        let label = if row.is_section_total && !row.is_loading && !show_expression {
+            format!("Σ {display}")
+        } else {
+            super::format_annotation_label(
+                row.kind,
+                &display,
+                row.ends_with_equals && !show_expression,
+                row.is_loading,
+            )
+        };
         PillParts {
             label,
             expression: show_expression.then(|| row.expression.clone().into()),
@@ -3680,9 +3918,13 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let selection = self
+            .blocks
+            .pointer_drag
+            .and_then(|drag| drag.text_selection(block_id));
         let mut layouts = self.blocks.text_layouts.borrow_mut();
         if annotations.is_empty() {
-            let text = styled_text_for_runs(runs, color, placeholder, bold, italic);
+            let text = styled_text_for_runs(runs, color, placeholder, bold, italic, selection);
             let empty = runs.iter().all(|run| run.text.is_empty());
             layouts.insert(block_id, vec![(0, text.layout().clone(), empty)]);
             return div()
@@ -3711,10 +3953,16 @@ impl Editor {
         let texts: Vec<StyledText> = lines
             .iter()
             .map(|line| {
-                let text = styled_text_for_runs(line, color, " ", bold, italic);
+                let len = line.iter().map(|run| run.text.len()).sum::<usize>();
+                let line_selection = selection.as_ref().and_then(|sel| {
+                    let start = sel.start.max(line_start);
+                    let end = sel.end.min(line_start + len);
+                    (start < end).then(|| start - line_start..end - line_start)
+                });
+                let text = styled_text_for_runs(line, color, " ", bold, italic, line_selection);
                 let empty = line.is_empty();
                 line_layouts.push((line_start, text.layout().clone(), empty));
-                line_start += line.iter().map(|run| run.text.len()).sum::<usize>() + 1;
+                line_start += len + 1;
                 text
             })
             .collect();
@@ -3879,6 +4127,12 @@ impl Editor {
                         .line_height(px(theme::LINE_HEIGHT_BODY))
                         .text_color(text_color)
                         .cursor_text()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
+                                this.press_block_text(block_id, event);
+                            }),
+                        )
                         .on_click(
                             cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                 this.click_block_text(block_id, event, window, cx);
@@ -3936,6 +4190,12 @@ impl Editor {
                             .font_weight(FontWeight::BOLD)
                             .text_color(text_color)
                             .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
+                                    this.press_block_text(block_id, event);
+                                }),
+                            )
                             .on_click(cx.listener(
                                 move |this, event: &gpui::ClickEvent, window, cx| {
                                     this.click_block_text(block_id, event, window, cx);
@@ -3985,6 +4245,12 @@ impl Editor {
                         .text_size(px(theme::TEXT_BODY))
                         .line_height(px(theme::LINE_HEIGHT_BODY))
                         .cursor_text()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
+                                this.press_block_text(block_id, event);
+                            }),
+                        )
                         .on_click(
                             cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                 this.click_block_text(block_id, event, window, cx);
@@ -4047,6 +4313,12 @@ impl Editor {
                         .text_size(px(theme::TEXT_BODY))
                         .line_height(px(theme::LINE_HEIGHT_BODY))
                         .cursor_text()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
+                                this.press_block_text(block_id, event);
+                            }),
+                        )
                         .on_click(
                             cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                 this.click_block_text(block_id, event, window, cx);
@@ -4125,6 +4397,12 @@ impl Editor {
                         .line_height(px(theme::LINE_HEIGHT_BODY))
                         .when(is_checked, |d| d.opacity(0.55))
                         .cursor_text()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
+                                this.press_block_text(block_id, event);
+                            }),
+                        )
                         .on_click(
                             cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                 this.click_block_text(block_id, event, window, cx);
@@ -4204,6 +4482,12 @@ impl Editor {
                             .line_height(px(theme::LINE_HEIGHT_BODY))
                             .text_color(theme::ink_secondary())
                             .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
+                                    this.press_block_text(block_id, event);
+                                }),
+                            )
                             .on_click(cx.listener(
                                 move |this, event: &gpui::ClickEvent, window, cx| {
                                     this.click_block_text(block_id, event, window, cx);
@@ -4257,6 +4541,12 @@ impl Editor {
                             .line_height(px(theme::LINE_HEIGHT_BODY))
                             .text_color(text_color)
                             .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
+                                    this.press_block_text(block_id, event);
+                                }),
+                            )
                             .on_click(cx.listener(
                                 move |this, event: &gpui::ClickEvent, window, cx| {
                                     this.click_block_text(block_id, event, window, cx);
@@ -5554,6 +5844,28 @@ impl Render for DragPreview {
     }
 }
 
+/// Size of the gutter's add/drag buttons.
+const GUTTER_BUTTON: f32 = 20.0;
+
+/// Top padding that centers the gutter buttons on the block's first line of text, so they line
+/// up with single-line blocks. Mirrors the top padding and line height in `render_block_body`.
+fn gutter_offset(kind: &BlockKind) -> f32 {
+    let (top, line_height) = match kind {
+        BlockKind::Paragraph { .. } => (4.0, theme::LINE_HEIGHT_BODY),
+        BlockKind::Heading { level, .. } => match level {
+            1 => (22.0, theme::TEXT_H1 * 1.25),
+            2 => (16.0, theme::TEXT_H2 * 1.3),
+            _ => (10.0, theme::TEXT_H3 * 1.35),
+        },
+        // Outer `py_0p5` plus the body's `py_0p5`.
+        BlockKind::Quote { .. } => (4.0, theme::LINE_HEIGHT_BODY),
+        // 1px border, `py_2`, and the body's `py_0p5`.
+        BlockKind::Callout { .. } => (11.0, theme::LINE_HEIGHT_BODY),
+        _ => (0.0, theme::LINE_HEIGHT_BODY),
+    };
+    (top + (line_height - GUTTER_BUTTON) / 2.0).max(0.0)
+}
+
 /// Horizontal padding of the writing surface for a pane `width` wide: ~4% of the width,
 /// never tighter than the block gutter needs nor looser than a comfortable margin.
 pub(super) fn content_pad_x(width: Pixels) -> f32 {
@@ -5563,6 +5875,40 @@ pub(super) fn content_pad_x(width: Pixels) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selection_background_splits_styles_and_fills_gaps() {
+        let bold = HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        let bg = gpui::red();
+        let out = overlay_background(vec![(2..6, bold), (8..10, bold)], 4..9, bg);
+        let spans: Vec<_> = out
+            .iter()
+            .map(|(range, style)| {
+                (
+                    range.clone(),
+                    style.font_weight.is_some(),
+                    style.background_color.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (2..4, true, false),
+                (4..6, true, true),
+                (6..8, false, true),
+                (8..9, true, true),
+                (9..10, true, false),
+            ]
+        );
+        // No styles at all: the selection is one plain highlighted span.
+        let out = overlay_background(Vec::new(), 1..3, bg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, 1..3);
+    }
 
     #[test]
     fn markdown_paste_creates_a_heading_quote_and_continuable_checklist() {

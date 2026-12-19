@@ -129,18 +129,25 @@ pub(crate) fn scan(
             Some((name, formula)) => (Some(name.trim()), formula.trim()),
             None => {
                 let formula = list_content(stripped);
-                let word = formula
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .next()
-                    .unwrap_or("");
-                (
-                    None,
-                    if lookup_var(&vars, word).is_some() {
-                        formula
-                    } else {
-                        strip_label(formula)
-                    },
-                )
+                let starts_with_var = |s: &str| {
+                    let word = s
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap_or("");
+                    lookup_var(&vars, word).is_some()
+                };
+                let formula = if starts_with_var(formula) {
+                    formula
+                } else if let Some((label, rest)) = formula.rsplit_once(": ")
+                    && !label.trim().is_empty()
+                    && starts_with_var(rest.trim_start())
+                {
+                    // "Per person: total / travelers =" labels a formula over note variables.
+                    rest.trim_start()
+                } else {
+                    strip_label(formula)
+                };
+                (None, formula)
             }
         };
 

@@ -1,7 +1,10 @@
 //! Keyboard-level regression tests: drive the real `Editor` through gpui's test platform and
 //! simulated keystrokes, the way a user coming from Notion/Obsidian would type.
 
-use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui::{
+    AppContext as _, Entity, EntityInputHandler as _, Focusable as _, TestAppContext,
+    VisualTestContext,
+};
 use notes_domain::{BlockKind, NoteId};
 use notes_storage::SqliteNoteStore;
 
@@ -835,6 +838,19 @@ fn a_pill_shows_only_the_result_until_clicked(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
+    let label = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+        editor.read_with(cx, |editor, _| {
+            let rows = &editor.annotation_cache.as_ref().unwrap().rows;
+            let row = rows.iter().find(|cached| cached.row.line == 3).unwrap();
+            let parts = editor.pill_parts(&row.row);
+            match parts.expression {
+                Some(expression) => format!("{expression} {}", parts.label),
+                None => parts.label,
+            }
+        })
+    };
+    // The section sum reads as a total on its last addend, not "Monitoreo: 35 = 170".
+    assert_eq!(label(&editor, cx), "Σ 170");
     let collapsed = cx.debug_bounds("calc-pill-3").unwrap();
     cx.simulate_click(collapsed.center(), gpui::Modifiers::none());
     cx.run_until_parked();
@@ -843,6 +859,7 @@ fn a_pill_shows_only_the_result_until_clicked(cx: &mut TestAppContext) {
         revealed.size.width > collapsed.size.width * 2.,
         "clicking reveals the formula: {collapsed:?} -> {revealed:?}"
     );
+    assert_eq!(label(&editor, cx), "120 + 15 + 35 = 170");
     cx.simulate_click(revealed.center(), gpui::Modifiers::none());
     cx.run_until_parked();
     let hidden = cx.debug_bounds("calc-pill-3").unwrap();
@@ -850,4 +867,138 @@ fn a_pill_shows_only_the_result_until_clicked(cx: &mut TestAppContext) {
         hidden.size.width, collapsed.size.width,
         "a second click hides it"
     );
+}
+
+/// Window-space bounds of an unfocused block's first text line.
+fn text_bounds(
+    editor: &Entity<Editor>,
+    cx: &mut VisualTestContext,
+    index: usize,
+) -> gpui::Bounds<gpui::Pixels> {
+    editor.read_with(cx, |editor, _| {
+        let id = editor.blocks.doc.blocks[index].id;
+        editor.blocks.text_layouts.borrow()[&id][0].1.bounds()
+    })
+}
+
+#[gpui::test]
+fn dragging_across_blocks_selects_them(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\none\ntwo\nthree\nfour"]);
+    focus_block(&editor, cx, 0, 0);
+    let left = gpui::Modifiers::none();
+    let start = text_bounds(&editor, cx, 1);
+    let start = gpui::point(start.origin.x + gpui::px(2.), start.center().y);
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, left);
+    let end = cx.debug_bounds("block-row-3").unwrap().center();
+    cx.simulate_mouse_move(end, gpui::MouseButton::Left, left);
+    cx.run_until_parked();
+    let selected = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+        editor.read_with(cx, |editor, _| {
+            editor
+                .blocks
+                .ordered_selection()
+                .iter()
+                .map(|id| editor.blocks.doc.index_of(*id).unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(selected(&editor, cx), [1, 2, 3]);
+    // Moving back up shrinks the range to the origin block.
+    let back = cx.debug_bounds("block-row-1").unwrap().center();
+    cx.simulate_mouse_move(back, gpui::MouseButton::Left, left);
+    assert_eq!(selected(&editor, cx), [1]);
+    let up = cx.debug_bounds("block-row-0").unwrap().center();
+    cx.simulate_mouse_move(up, gpui::MouseButton::Left, left);
+    cx.simulate_mouse_up(up, gpui::MouseButton::Left, left);
+    cx.run_until_parked();
+    assert_eq!(
+        selected(&editor, cx),
+        [0, 1],
+        "the selection outlives the release"
+    );
+    // Keys now act on whole blocks.
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(texts(&editor, cx), ["two", "three", "four"]);
+}
+
+#[gpui::test]
+fn dragging_inside_an_unfocused_block_selects_its_text(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nhello world\nafter"]);
+    focus_block(&editor, cx, 0, 0);
+    let left = gpui::Modifiers::none();
+    let text = text_bounds(&editor, cx, 1);
+    let start = gpui::point(text.origin.x, text.center().y);
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, left);
+    let mid = gpui::point(text.origin.x + gpui::px(30.), text.center().y);
+    cx.simulate_mouse_move(mid, gpui::MouseButton::Left, left);
+    let painted = editor.read_with(cx, |editor, _| {
+        let id = editor.blocks.doc.blocks[1].id;
+        editor
+            .blocks
+            .pointer_drag
+            .and_then(|drag| drag.text_selection(id))
+    });
+    assert!(
+        painted
+            .as_ref()
+            .is_some_and(|range| range.start == 0 && !range.is_empty()),
+        "the dragged range is painted while the button is held: {painted:?}"
+    );
+    let end = gpui::point(text.right() - gpui::px(1.), text.center().y);
+    cx.simulate_mouse_move(end, gpui::MouseButton::Left, left);
+    cx.simulate_mouse_up(end, gpui::MouseButton::Left, left);
+    cx.run_until_parked();
+    let (focused, selected) = editor.update_in(cx, |editor, window, cx| {
+        let focused = editor.blocks.focused_block == Some(editor.blocks.doc.blocks[1].id);
+        let selected = editor.blocks.active_input.update(cx, |input, cx| {
+            let range = input.selected_text_range(false, window, cx).unwrap().range;
+            input.value()[range].to_string()
+        });
+        (focused, selected)
+    });
+    assert!(focused, "releasing focuses the block");
+    assert_eq!(selected, "hello world");
+    assert_eq!(texts(&editor, cx), ["Doc", "hello world", "after"]);
+    // Typing replaces the selection, like in any editor.
+    cx.simulate_input("bye");
+    assert_eq!(texts(&editor, cx), ["Doc", "bye", "after"]);
+}
+
+#[gpui::test]
+fn a_click_on_an_unfocused_block_still_places_the_caret(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nhello world"]);
+    focus_block(&editor, cx, 0, 0);
+    let text = text_bounds(&editor, cx, 1);
+    cx.simulate_click(
+        gpui::point(text.origin.x, text.center().y),
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_input("X");
+    assert_eq!(texts(&editor, cx), ["Doc", "Xhello world"]);
+    assert!(editor.read_with(cx, |editor, _| editor.blocks.pointer_drag.is_none()));
+}
+
+#[gpui::test]
+fn dragging_out_of_the_edited_block_switches_to_block_selection(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\none\ntwo\nthree"]);
+    focus_block(&editor, cx, 1, 0);
+    let left = gpui::Modifiers::none();
+    let start = cx.debug_bounds("block-row-1").unwrap().center();
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, left);
+    let end = cx.debug_bounds("block-row-2").unwrap().center();
+    cx.simulate_mouse_move(end, gpui::MouseButton::Left, left);
+    cx.simulate_mouse_up(end, gpui::MouseButton::Left, left);
+    cx.run_until_parked();
+    let (selected, editing) = editor.update_in(cx, |editor, window, cx| {
+        let selected = editor.blocks.ordered_selection().len();
+        let editing = editor
+            .blocks
+            .active_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        (selected, editing)
+    });
+    assert_eq!(selected, 2);
+    assert!(!editing, "the input lets go so keys act on the blocks");
 }
