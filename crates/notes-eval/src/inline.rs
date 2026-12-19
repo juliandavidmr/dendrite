@@ -145,64 +145,62 @@ pub(crate) fn scan(
         };
 
         let mut matched_standard = false;
-        // shortcut: bound formula recursion to 256 bytes until larger editor formulas are needed.
-        if formula.len() <= 256 {
-            let mut parser = Parser {
-                rest: formula,
-                vars: &vars,
-                operations: 0,
-                labels: name.is_none(),
-                style: NumberStyle::default(),
-            };
-            if let Some(result) = parser.expression(0)
-                && parser.rest.trim().is_empty()
-                && (name.is_some()
-                    || parser.operations > 0
-                    || (explicit && formula == list_content(stripped)))
-            {
-                matched_standard = true;
-                let style = parser.style;
-                flush_pending_prose(&mut pending_prose, annotations.as_deref_mut());
-                if let Some(name) = name {
-                    if let Ok(value) = result {
-                        vars.insert(name.to_owned(), value);
-                    } else {
-                        vars.remove(name);
-                    }
-                }
+        let mut parser = Parser {
+            rest: formula,
+            vars: &vars,
+            operations: 0,
+            depth: 0,
+            labels: name.is_none(),
+            style: NumberStyle::default(),
+        };
+        if let Some(result) = parser.expression(0)
+            && parser.rest.trim().is_empty()
+            && (name.is_some()
+                || parser.operations > 0
+                || (explicit && formula == list_content(stripped)))
+        {
+            matched_standard = true;
+            let style = parser.style;
+            flush_pending_prose(&mut pending_prose, annotations.as_deref_mut());
+            if let Some(name) = name {
                 if let Ok(value) = result {
-                    let display = if style.is_styled() {
-                        format_styled_number(value, style)
-                    } else {
-                        value.to_string()
-                    };
-                    section_values.push((value, display.clone(), style));
+                    vars.insert(name.to_owned(), value);
+                } else {
+                    vars.remove(name);
                 }
-                if let Some(annotations) = annotations.as_mut() {
-                    let start = offset + (formula.as_ptr() as usize - text.as_ptr() as usize);
-                    let (display, value, error) = match result {
-                        Ok(value) => {
-                            let display = if style.is_styled() {
-                                format_styled_number(value, style)
-                            } else {
-                                value.to_string()
-                            };
-                            (display, Some(value), None)
-                        }
-                        Err(error) => {
-                            let error = error.to_string();
-                            (error.clone(), None, Some(error))
-                        }
-                    };
-                    annotations.push(InlineAnnotation {
-                        source_bytes: start..start + formula.len(),
-                        line,
-                        expression: formula.to_owned(),
-                        display,
-                        value,
-                        error,
-                    });
-                }
+            }
+            if let Ok(value) = result {
+                let display = if style.is_styled() {
+                    format_styled_number(value, style)
+                } else {
+                    value.to_string()
+                };
+                section_values.push((value, display.clone(), style));
+            }
+            if let Some(annotations) = annotations.as_mut() {
+                let start = offset + (formula.as_ptr() as usize - text.as_ptr() as usize);
+                let (display, value, error) = match result {
+                    Ok(value) => {
+                        let display = if style.is_styled() {
+                            format_styled_number(value, style)
+                        } else {
+                            value.to_string()
+                        };
+                        (display, Some(value), None)
+                    }
+                    Err(error) => {
+                        let error = error.to_string();
+                        (error.clone(), None, Some(error))
+                    }
+                };
+                annotations.push(InlineAnnotation {
+                    source_bytes: start..start + formula.len(),
+                    line,
+                    expression: formula.to_owned(),
+                    display,
+                    value,
+                    error,
+                });
             }
         }
 
@@ -317,6 +315,16 @@ fn lookup_var(vars: &BTreeMap<String, f64>, word: &str) -> Option<f64> {
 }
 
 fn strip_label(s: &str) -> &str {
+    // Any sentence, commas and all, can label a calculation after its last ": ". Whether what
+    // follows really is a formula is still up to the parser ("Nota: 3 manzanas" is not).
+    if let Some((label, formula)) = s.rsplit_once(": ")
+        && !label.trim().is_empty()
+        && formula.trim_start().starts_with(|c: char| {
+            c.is_ascii_digit() || matches!(c, '(' | '-' | '.' | '$' | '€' | '£')
+        })
+    {
+        return formula.trim_start();
+    }
     let Some(i) =
         s.find(|c: char| c.is_ascii_digit() || matches!(c, '(' | '-' | '.' | '$' | '€' | '£'))
     else {
@@ -366,15 +374,32 @@ fn date_like(s: &str) -> bool {
     })
 }
 
+/// Deepest run of parentheses or unary minus a formula may nest. It bounds the parser's
+/// recursion (and so its stack), whatever the length of the line.
+const MAX_NESTING: u16 = 64;
+
 struct Parser<'a> {
     rest: &'a str,
     vars: &'a BTreeMap<String, f64>,
     operations: usize,
+    /// Current nesting of parentheses and unary minus (see [`MAX_NESTING`]).
+    depth: u16,
     labels: bool,
     style: NumberStyle,
 }
 
 impl Parser<'_> {
+    /// Runs `parse` one nesting level deeper, or gives up past [`MAX_NESTING`].
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.depth >= MAX_NESTING {
+            return None;
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
+    }
+
     fn expression(&mut self, minimum: u8) -> Option<Calculation> {
         let value = self.atom(false)?;
         self.tail(value, minimum)
@@ -430,11 +455,14 @@ impl Parser<'_> {
         }
         if let Some(rest) = self.rest.strip_prefix('-') {
             self.rest = rest;
-            return Some(self.atom(false)?.map(|value| -value));
+            return Some(
+                self.nested(|parser| parser.atom(false))?
+                    .map(|value| -value),
+            );
         }
         if let Some(rest) = self.rest.strip_prefix('(') {
             self.rest = rest;
-            let result = self.expression(0)?;
+            let result = self.nested(|parser| parser.expression(0))?;
             self.rest = self.rest.strip_prefix(')')?;
             return Some(result);
         }

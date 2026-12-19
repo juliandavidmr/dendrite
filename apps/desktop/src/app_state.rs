@@ -1313,6 +1313,8 @@ pub struct AnnotationRow {
     pub display: String,
     pub is_error: bool,
     pub ends_with_equals: bool,
+    /// Computed by the AI rather than the local evaluator (checked by the merge tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub is_ai: bool,
     pub is_loading: bool,
 }

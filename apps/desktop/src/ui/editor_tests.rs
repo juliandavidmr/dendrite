@@ -806,3 +806,48 @@ fn a_long_annotated_line_still_wraps_inside_the_editor(cx: &mut TestAppContext) 
         "{layout_width:?} overflows {viewport:?}"
     );
 }
+
+#[gpui::test]
+fn a_pill_shows_only_the_result_until_clicked(cx: &mut TestAppContext) {
+    use notes_domain::{CompiledInlineCalc, InlineCalcKind, ProactiveAnalysis};
+    let (editor, cx, _) = setup(
+        cx,
+        &["Costos fijos\nServidor: 120\nDominio: 15\nMonitoreo: 35"],
+    );
+    focus_block(&editor, cx, 1, 0);
+    editor.update(cx, |editor, cx| {
+        let markdown = editor.state.note.as_ref().unwrap().markdown.clone();
+        editor.install_analysis(
+            &markdown,
+            ProactiveAnalysis {
+                inline_calcs: vec![CompiledInlineCalc {
+                    line: 0,
+                    kind: InlineCalcKind::Equality,
+                    formula: "120 + 15 + 35".into(),
+                    display: "170".into(),
+                    value: Some(170.0),
+                    extraction_rules: vec![],
+                    expr: None,
+                }],
+                suggestions: vec![],
+            },
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let collapsed = cx.debug_bounds("calc-pill-3").unwrap();
+    cx.simulate_click(collapsed.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let revealed = cx.debug_bounds("calc-pill-3").unwrap();
+    assert!(
+        revealed.size.width > collapsed.size.width * 2.,
+        "clicking reveals the formula: {collapsed:?} -> {revealed:?}"
+    );
+    cx.simulate_click(revealed.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let hidden = cx.debug_bounds("calc-pill-3").unwrap();
+    assert_eq!(
+        hidden.size.width, collapsed.size.width,
+        "a second click hides it"
+    );
+}

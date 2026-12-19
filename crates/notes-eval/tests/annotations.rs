@@ -164,3 +164,40 @@ fn evaluates_multi_word_assignment_and_updates_when_referenced_input_changes() {
         updated_portion.value
     );
 }
+
+#[test]
+fn long_lines_and_prose_labels_still_get_their_result() {
+    // Longer than the old 256-byte cut-off, with no punctuation in the label.
+    let long = format!("Total de {} : 25 * 4 =", "gastos varios ".repeat(25));
+    assert!(long.len() > 256);
+    let result = annotate(&long);
+    assert_eq!(result.len(), 1, "{long}");
+    assert_eq!(result[0].value, Some(100.0));
+    assert_eq!(result[0].expression, "25 * 4");
+
+    // A formula that is itself longer than 256 bytes.
+    let sum = format!("{} =", vec!["1"; 150].join(" + "));
+    assert!(sum.len() > 256);
+    assert_eq!(annotate(&sum)[0].value, Some(150.0));
+
+    // A sentence with commas before the colon is a label too.
+    let prose = "Este párrafo, bastante largo, termina con una cuenta: 25 * 4 =";
+    let result = annotate(prose);
+    assert_eq!(result.len(), 1, "{prose}");
+    assert_eq!(result[0].value, Some(100.0));
+    assert_eq!(&prose[result[0].source_bytes.clone()], "25 * 4");
+
+    // Prose that merely mentions a number after a colon is still not a calculation.
+    assert!(annotate("Nota, importante: 3 manzanas").is_empty());
+    assert!(annotate("Llegamos a las 10:30, con 2 maletas").is_empty());
+}
+
+#[test]
+fn deeply_nested_input_is_rejected_instead_of_overflowing_the_stack() {
+    let parens = format!("{}1{} + 1 =", "(".repeat(100_000), ")".repeat(100_000));
+    assert!(annotate(&parens).is_empty());
+    let negations = format!("{}1 + 1 =", "-".repeat(100_000));
+    assert!(annotate(&negations).is_empty());
+    // Reasonable nesting keeps working.
+    assert_eq!(annotate("((((2 + 3)))) * 2 =")[0].value, Some(10.0));
+}
