@@ -220,7 +220,10 @@ fn apply_chunk_to_block(block: &mut notes_domain::Block, new_chunk: &str) {
                 *rows = new_r;
             }
         }
-        BlockKind::Code { .. } | BlockKind::Divider | BlockKind::View { .. } => {}
+        BlockKind::Code { .. }
+        | BlockKind::Divider
+        | BlockKind::View { .. }
+        | BlockKind::Image { .. } => {}
     }
 }
 

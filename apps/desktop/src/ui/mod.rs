@@ -10,6 +10,7 @@ mod derived;
 #[cfg(test)]
 mod editor_tests;
 pub mod icons;
+mod image_block;
 mod inline;
 mod live;
 mod navigation;
@@ -1522,6 +1523,9 @@ impl Render for Editor {
                     && (this.live.has_pending_slider() || this.state.has_unflushed_controls())
                 {
                     cx.defer_in(window, Self::finish_slider);
+                }
+                if event.button == MouseButton::Left && this.blocks.image_resize.is_some() {
+                    cx.defer_in(window, Self::finish_image_resize);
                 }
             }))
             .on_mouse_up_out(

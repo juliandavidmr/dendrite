@@ -48,6 +48,7 @@ pub(super) enum SlashAction {
     Convert(BlockConversion),
     InsertTable,
     InsertDivider,
+    InsertImage,
     AskLiveView,
 }
 
@@ -125,6 +126,12 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
         action: SlashAction::InsertDivider,
     },
     SlashCommand {
+        id: "image",
+        label: "Image",
+        hint: "Insert a picture, kept at full quality",
+        action: SlashAction::InsertImage,
+    },
+    SlashCommand {
         id: "view",
         label: "Live View",
         hint: "Ask Dendrite to build a reactive view",
@@ -156,6 +163,7 @@ fn slash_aliases(id: &str) -> &'static [&'static str] {
         "code" => &["snippet", "```"],
         "table" => &["grid", "spreadsheet"],
         "divider" => &["hr", "line", "separator", "---"],
+        "image" => &["picture", "photo", "img", "imagen", "figure", "upload"],
         "view" => &["ai", "query", "dashboard"],
         _ => &[],
     }
@@ -465,6 +473,10 @@ pub(super) struct BlockEditorState {
     pub active_input_origin: std::rc::Rc<Cell<Point<Pixels>>>,
     /// Placeholder currently set on the shared input (it depends on the block type).
     pub input_placeholder: &'static str,
+    /// Decoded image handles by asset hash (`None` = missing or unreadable asset).
+    pub images: std::collections::HashMap<String, Option<super::image_block::LoadedImage>>,
+    /// Image being resized and its live width percentage, committed on mouse up.
+    pub image_resize: Option<(BlockId, u8)>,
 }
 
 const SLASH_MENU_MAX_HEIGHT: f32 = 320.0;
@@ -509,6 +521,8 @@ impl BlockEditorState {
             slash_scroll: gpui::ScrollHandle::new(),
             active_input_origin: std::rc::Rc::new(Cell::new(Point::default())),
             input_placeholder: "",
+            images: std::collections::HashMap::new(),
+            image_resize: None,
         }
     }
 
@@ -1439,6 +1453,10 @@ impl Editor {
                 self.views_panel = true;
                 self.ask.update(cx, |input, cx| input.focus(window, cx));
             }
+            SlashAction::InsertImage => {
+                // An empty block is replaced by the image; otherwise it goes below.
+                self.pick_images(Some(block_id), window, cx);
+            }
         }
         self.commit_block_document(window, cx);
     }
@@ -1447,6 +1465,13 @@ impl Editor {
         let Some(block_id) = self.blocks.focused_block else {
             return;
         };
+        let images = Self::clipboard_images(cx);
+        if !images.is_empty() {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.insert_images(images, Some(block_id), window, cx);
+            return;
+        }
         let Some(markdown) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
@@ -2795,6 +2820,11 @@ impl Editor {
                     this.commit_block_document(window, cx);
                 }
             }))
+            .on_drop(
+                cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                    this.handle_dropped_paths(paths, None, window, cx);
+                }),
+            )
             .on_click(cx.listener(|this, _, window, cx| {
                 this.push_block_undo();
                 let new_id = this
@@ -3393,6 +3423,15 @@ impl Editor {
                     this.commit_block_document(window, cx);
                 }
             }))
+            // Image files dropped on a block land right after it.
+            .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                style.border_b_2().border_color(theme::drop_target_border())
+            })
+            .on_drop(
+                cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
+                    this.handle_dropped_paths(paths, Some(block_id), window, cx);
+                }),
+            )
             .flex()
             .flex_col()
             .child(
@@ -4202,6 +4241,12 @@ impl Editor {
             BlockKind::View { view_id, ephemeral } => {
                 self.render_view_block(index, block_id, *view_id, *ephemeral, window, cx)
             }
+            BlockKind::Image {
+                asset,
+                alt,
+                width_pct,
+                ..
+            } => self.render_image_block(index, block_id, asset, alt, *width_pct, cx),
         }
     }
 

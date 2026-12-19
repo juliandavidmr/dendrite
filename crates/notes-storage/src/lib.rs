@@ -1,3 +1,4 @@
+mod assets;
 mod context;
 mod migrate;
 mod portability;
@@ -18,6 +19,7 @@ use notes_domain::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+pub use assets::{Asset, AssetMeta, MAX_ASSET_BYTES, asset_hash, sniff_image};
 pub use context::StoredFacts;
 pub use replication::SyncSnapshot;
 pub use search::{NoteCandidate, NoteSearchHit};
@@ -34,6 +36,8 @@ pub enum StoreError {
     CycleDetected,
     InvalidFolderName,
     UnsupportedSchema(i64),
+    UnsupportedImage,
+    AssetTooLarge { max: usize },
 }
 
 impl fmt::Display for StoreError {
@@ -55,6 +59,12 @@ impl fmt::Display for StoreError {
             }
             Self::InvalidFolderName => f.write_str("Folder name cannot be empty."),
             Self::UnsupportedSchema(version) => write!(f, "Unsupported storage schema: {version}."),
+            Self::UnsupportedImage => {
+                f.write_str("Unsupported image. Use PNG, JPEG, WebP, GIF, BMP, TIFF or SVG.")
+            }
+            Self::AssetTooLarge { max } => {
+                write!(f, "The image is larger than {} MiB.", max / (1024 * 1024))
+            }
         }
     }
 }

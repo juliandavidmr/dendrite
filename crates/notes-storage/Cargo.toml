@@ -8,3 +8,5 @@ publish.workspace = true
 notes-domain.workspace = true
 rusqlite = { version = "=0.38.0", features = ["bundled", "backup"] }
 serde_json.workspace = true
+sha2 = "0.10"
+imagesize = "0.13"

@@ -23,7 +23,7 @@ use notes_graph::{CycleDiagnostic, DependencyGraph};
 use notes_runner::{
     CodeBlock, CodeRunner, ExecutionOutput, ExecutionTrigger, RunnerPolicy, extract_code_blocks,
 };
-use notes_storage::{NoteCandidate, NoteStore, SqliteNoteStore};
+use notes_storage::{Asset, AssetMeta, NoteCandidate, NoteStore, SqliteNoteStore};
 
 use crate::bindings;
 
@@ -1123,7 +1123,38 @@ Flour per serving: 125
             .open(path)?;
         file.write_all(markdown.as_bytes())?;
         file.sync_all()?;
+        self.export_assets(id, path)
+    }
+
+    /// Writes the note's images, byte-for-byte, to `assets/` next to the exported file.
+    /// Files are named by content hash, so an existing file already holds the same bytes.
+    fn export_assets(&self, id: NoteId, path: &Path) -> Result<()> {
+        let note = self.store.get(id)?.ok_or("Note no longer exists")?;
+        let hashes = note.resolved_document().image_assets();
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let dir = path.parent().unwrap_or(Path::new(".")).join("assets");
+        std::fs::create_dir_all(&dir)?;
+        for hash in hashes {
+            let Some(asset) = self.store.get_asset(&hash)? else {
+                continue;
+            };
+            let target = dir.join(format!("{}.{}", asset.meta.hash, asset.meta.format));
+            if !target.exists() {
+                std::fs::write(&target, &asset.bytes)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Stores image bytes losslessly in the asset store (deduplicated by content hash).
+    pub fn store_image(&mut self, bytes: &[u8]) -> Result<AssetMeta> {
+        Ok(self.store.put_asset(bytes)?)
+    }
+
+    pub fn image_asset(&self, hash: &str) -> Result<Option<Asset>> {
+        Ok(self.store.get_asset(hash)?)
     }
 
     /// Obsidian-compatible Markdown for a note: note links become `[[Title]]` wikilinks and

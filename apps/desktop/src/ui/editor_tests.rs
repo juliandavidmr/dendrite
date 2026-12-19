@@ -614,3 +614,97 @@ fn stack_claim_reorders_pr_items_with_their_children_and_undoes(cx: &mut TestApp
     cx.simulate_keystrokes("escape cmd-z");
     assert_eq!(texts(&editor, cx), before);
 }
+
+/// A valid 1×1 RGBA PNG.
+const PNG_1X1: [u8; 70] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64, 0xf8, 0xcf, 0x50,
+    0x0f, 0x00, 0x03, 0x86, 0x01, 0x80, 0x5a, 0x34, 0x7d, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+fn image_widths(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<Option<u8>> {
+    editor.read_with(cx, |editor, _| {
+        editor
+            .blocks
+            .doc
+            .blocks
+            .iter()
+            .filter_map(|block| match block.kind {
+                BlockKind::Image { width_pct, .. } => Some(width_pct),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn pasting_an_image_stores_the_original_bytes_and_inserts_an_image_block(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nabove"]);
+    focus_block(&editor, cx, 1, 5);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, PNG_1X1.to_vec());
+    cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+    cx.simulate_keystrokes("cmd-v");
+    editor.read_with(cx, |editor, _| {
+        let kinds = &editor.blocks.doc.blocks;
+        assert_eq!(kinds.len(), 4, "heading, text, image, new paragraph");
+        let BlockKind::Image { asset, format, .. } = &kinds[2].kind else {
+            panic!("expected an image block, got {:?}", kinds[2].kind);
+        };
+        assert_eq!(format, "png");
+        let stored = editor.state.image_asset(asset).unwrap().unwrap();
+        assert_eq!(stored.bytes, PNG_1X1, "stored without re-encoding");
+        assert!(kinds[3].is_text_block() && kinds[3].plain_text().is_empty());
+        assert_eq!(editor.blocks.focused_block, Some(kinds[3].id));
+    });
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(texts(&editor, cx), ["Doc", "above"]);
+}
+
+#[gpui::test]
+fn image_resize_commits_one_undoable_width_change(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\n"]);
+    editor.update_in(cx, |editor, window, cx| {
+        let anchor = editor.blocks.doc.blocks.last().map(|b| b.id);
+        editor.insert_images(vec![(PNG_1X1.to_vec(), "ecg".into())], anchor, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(image_widths(&editor, cx), [None]);
+    editor.update_in(cx, |editor, window, cx| {
+        let id = editor
+            .blocks
+            .doc
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Image { .. }))
+            .unwrap()
+            .id;
+        // Live drag values are previewed only; mouse up commits the last one.
+        editor.blocks.image_resize = Some((id, 70));
+        editor.blocks.image_resize = Some((id, 45));
+        editor.finish_image_resize(window, cx);
+        assert!(editor.blocks.doc.to_markdown().contains("#w=45)"));
+    });
+    assert_eq!(image_widths(&editor, cx), [Some(45)]);
+    editor.update_in(cx, |editor, window, cx| editor.undo_blocks(window, cx));
+    assert_eq!(image_widths(&editor, cx), [None]);
+}
+
+#[gpui::test]
+fn slash_image_is_offered_under_spanish_and_english_names(cx: &mut TestAppContext) {
+    let _ = cx;
+    for query in ["image", "imagen", "img", "photo"] {
+        let menu = super::block_editor::SlashMenuState {
+            block_id: notes_domain::BlockId::new(),
+            query: query.into(),
+            selected: 0,
+            start: 0,
+        };
+        assert_eq!(
+            menu.filtered().first().map(|c| c.id),
+            Some("image"),
+            "{query}"
+        );
+    }
+}

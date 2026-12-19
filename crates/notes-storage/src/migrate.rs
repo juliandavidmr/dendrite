@@ -139,6 +139,7 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), StoreError> 
         version => return Err(StoreError::UnsupportedSchema(version)),
     }
     tx.execute_batch(CONTEXT_SCHEMA)?;
+    tx.execute_batch(crate::assets::ASSETS_SCHEMA)?;
     tx.commit()?;
     Ok(())
 }

@@ -197,10 +197,114 @@ pub enum BlockKind {
         #[serde(default)]
         ephemeral: bool,
     },
+    /// An image kept byte-for-byte in the asset store. Resizing only changes how wide it is
+    /// drawn; the stored original is never re-encoded or resampled.
+    Image {
+        /// Lowercase hex SHA-256 of the original bytes (the asset store key).
+        asset: String,
+        /// File extension of the original format: `png`, `jpg`, `webp`, `gif`, `svg`…
+        format: String,
+        #[serde(default)]
+        alt: String,
+        /// Display width as a percentage of the text column; `None` draws at natural size,
+        /// capped to the column.
+        #[serde(default)]
+        width_pct: Option<u8>,
+    },
 }
+
+pub const MIN_IMAGE_WIDTH_PCT: u8 = 10;
+pub const MAX_IMAGE_WIDTH_PCT: u8 = 100;
+/// Internal Markdown scheme for asset references: `![alt](dendrite-asset:<sha256>.<ext>)`.
+pub const ASSET_URL_SCHEME: &str = "dendrite-asset:";
 
 fn default_callout() -> String {
     "note".to_owned()
+}
+
+/// Clamps a requested display width to the supported range.
+pub fn clamp_image_width_pct(pct: u8) -> u8 {
+    pct.clamp(MIN_IMAGE_WIDTH_PCT, MAX_IMAGE_WIDTH_PCT)
+}
+
+/// Whether `asset` is a lowercase hex SHA-256, the only form the asset store accepts.
+pub fn is_asset_hash(asset: &str) -> bool {
+    asset.len() == 64
+        && asset
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_image_format(format: &str) -> bool {
+    !format.is_empty() && format.len() <= 5 && format.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Relative path of an exported asset, next to the exported Markdown file.
+pub fn portable_asset_path(asset: &str, format: &str) -> String {
+    format!("assets/{asset}.{format}")
+}
+
+fn escape_image_alt(alt: &str) -> String {
+    alt.replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('\n', " ")
+}
+
+fn unescape_image_alt(alt: &str) -> String {
+    let mut out = String::with_capacity(alt.len());
+    let mut chars = alt.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn image_markdown_line(asset: &str, format: &str, alt: &str, width_pct: Option<u8>) -> String {
+    let width = width_pct
+        .map(|pct| format!("#w={}", clamp_image_width_pct(pct)))
+        .unwrap_or_default();
+    format!(
+        "![{}]({ASSET_URL_SCHEME}{asset}.{format}{width})",
+        escape_image_alt(alt)
+    )
+}
+
+/// Parses a whole line `![alt](dendrite-asset:<sha256>.<ext>[#w=NN])` into an image block.
+fn parse_image_line(line: &str) -> Option<Block> {
+    let rest = line.strip_prefix("![")?;
+    // The alt text ends at the first unescaped `](`.
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let close = loop {
+        match bytes.get(i)? {
+            b'\\' => i += 2,
+            b']' if bytes.get(i + 1) == Some(&b'(') => break i,
+            _ => i += 1,
+        }
+    };
+    let alt = unescape_image_alt(&rest[..close]);
+    let target = rest[close + 2..].strip_suffix(')')?;
+    let target = target.strip_prefix(ASSET_URL_SCHEME)?;
+    let (file, width) = match target.split_once("#w=") {
+        Some((file, width)) => (file, Some(clamp_image_width_pct(width.parse().ok()?))),
+        None => (target, None),
+    };
+    let (asset, format) = file.split_once('.')?;
+    if !is_asset_hash(asset) || !is_image_format(format) {
+        return None;
+    }
+    let mut block = Block::image(asset, format.to_ascii_lowercase(), alt);
+    if let BlockKind::Image { width_pct, .. } = &mut block.kind {
+        *width_pct = width;
+    }
+    Some(block)
 }
 
 /// Parses `[!type] rest` (the part after `> `) into a callout type and its text.
@@ -336,6 +440,23 @@ impl Block {
         }
     }
 
+    pub fn image(
+        asset: impl Into<String>,
+        format: impl Into<String>,
+        alt: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: BlockId::new(),
+            kind: BlockKind::Image {
+                asset: asset.into(),
+                format: format.into(),
+                alt: alt.into(),
+                width_pct: None,
+            },
+            color: None,
+        }
+    }
+
     pub fn duplicate(&self) -> Self {
         Self {
             id: BlockId::new(),
@@ -370,7 +491,8 @@ impl Block {
             BlockKind::Code { .. }
             | BlockKind::Divider
             | BlockKind::Table { .. }
-            | BlockKind::View { .. } => None,
+            | BlockKind::View { .. }
+            | BlockKind::Image { .. } => None,
         }
     }
 
@@ -386,7 +508,8 @@ impl Block {
             BlockKind::Code { .. }
             | BlockKind::Divider
             | BlockKind::Table { .. }
-            | BlockKind::View { .. } => None,
+            | BlockKind::View { .. }
+            | BlockKind::Image { .. } => None,
         }
     }
 
@@ -401,6 +524,7 @@ impl Block {
             | BlockKind::Callout { runs, .. } => runs_plain_text(runs),
             BlockKind::Code { code, .. } => code.clone(),
             BlockKind::Divider | BlockKind::View { .. } => String::new(),
+            BlockKind::Image { alt, .. } => alt.clone(),
             BlockKind::Table { headers, rows } => {
                 let mut out = Vec::with_capacity(rows.len() + 1);
                 out.push(headers.join(" | "));
@@ -435,7 +559,10 @@ impl Block {
                 *code = text.to_owned();
                 true
             }
-            BlockKind::Divider | BlockKind::Table { .. } | BlockKind::View { .. } => false,
+            BlockKind::Divider
+            | BlockKind::Table { .. }
+            | BlockKind::View { .. }
+            | BlockKind::Image { .. } => false,
         }
     }
 
@@ -463,7 +590,10 @@ impl Block {
                 normalize_runs(vec![TextRun::plain(code.clone())]),
                 code.clone(),
             ),
-            BlockKind::Divider | BlockKind::Table { .. } | BlockKind::View { .. } => {
+            BlockKind::Divider
+            | BlockKind::Table { .. }
+            | BlockKind::View { .. }
+            | BlockKind::Image { .. } => {
                 return false;
             }
         };
@@ -1066,6 +1196,32 @@ impl BlockDocument {
         changed
     }
 
+    /// Sets an image block's display width (`None` = natural size). Returns whether it changed.
+    pub fn set_image_width(&mut self, id: BlockId, pct: Option<u8>) -> bool {
+        let Some(BlockKind::Image { width_pct, .. }) = self.get_mut(id).map(|b| &mut b.kind) else {
+            return false;
+        };
+        let next = pct.map(clamp_image_width_pct);
+        if *width_pct == next {
+            return false;
+        }
+        *width_pct = next;
+        true
+    }
+
+    /// Asset hashes referenced by image blocks, in document order, without duplicates.
+    pub fn image_assets(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for block in &self.blocks {
+            if let BlockKind::Image { asset, .. } = &block.kind
+                && !out.contains(asset)
+            {
+                out.push(asset.clone());
+            }
+        }
+        out
+    }
+
     pub fn view_block_id(&self, view_id: ViewSpecId) -> Option<BlockId> {
         self.blocks.iter().find_map(|block| match block.kind {
             BlockKind::View { view_id: id, .. } if id == view_id => Some(block.id),
@@ -1167,6 +1323,14 @@ impl BlockDocument {
                     Some(lines.join("\n"))
                 }
                 BlockKind::View { .. } => None,
+                // Evaluation sees no image line, so `![…](…)` is never read as prose.
+                BlockKind::Image { .. } if plain_inline => None,
+                BlockKind::Image {
+                    asset,
+                    format,
+                    alt,
+                    width_pct,
+                } => Some(image_markdown_line(asset, format, alt, *width_pct)),
             };
 
             let Some(chunk) = rendered else {
@@ -1303,6 +1467,16 @@ impl BlockDocument {
                     (Group::Table, lines.join("\n"))
                 }
                 BlockKind::View { .. } => continue,
+                BlockKind::Image {
+                    asset, format, alt, ..
+                } => (
+                    Group::Other,
+                    format!(
+                        "![{}]({})",
+                        escape_image_alt(alt),
+                        portable_asset_path(asset, format)
+                    ),
+                ),
             };
             let blank = chunk.trim().is_empty();
             if let Some((prev_group, prev_blank)) = previous {
@@ -1366,6 +1540,13 @@ impl BlockDocument {
                     idx += 1;
                 }
                 blocks.push(Block::table(headers, rows));
+                continue;
+            }
+
+            // Image stored in the asset store: `![alt](dendrite-asset:<sha256>.<ext>)`.
+            if let Some(image) = parse_image_line(trimmed) {
+                blocks.push(image);
+                idx += 1;
                 continue;
             }
 
@@ -2619,6 +2800,70 @@ mod tests {
                 .iter()
                 .any(|r| r.text == "now" && r.marks.background.is_some())
         );
+    }
+
+    #[test]
+    fn image_blocks_round_trip_through_markdown_with_width_and_escaped_alt() {
+        let hash = "a".repeat(64);
+        let mut doc = BlockDocument {
+            version: BLOCK_DOCUMENT_VERSION,
+            blocks: vec![
+                Block::paragraph("ECG"),
+                Block::image(hash.clone(), "png", "V1 [onda] \\ T"),
+                Block::paragraph("after"),
+            ],
+        };
+        let id = doc.blocks[1].id;
+        assert!(doc.set_image_width(id, Some(250)));
+        assert!(
+            !doc.set_image_width(id, Some(100)),
+            "clamped to the same width"
+        );
+        let md = doc.to_markdown();
+        assert!(md.contains(&format!(
+            "![V1 \\[onda\\] \\\\ T](dendrite-asset:{hash}.png#w=100)"
+        )));
+        let reparsed = BlockDocument::from_markdown(&md);
+        assert_eq!(reparsed.blocks.len(), 3);
+        assert_eq!(
+            reparsed.blocks[1].kind,
+            BlockKind::Image {
+                asset: hash.clone(),
+                format: "png".into(),
+                alt: "V1 [onda] \\ T".into(),
+                width_pct: Some(100),
+            }
+        );
+        assert_eq!(doc.image_assets(), vec![hash.clone()]);
+        // Evaluation never sees the image line; portable export points at `assets/`.
+        assert!(!doc.to_eval_markdown_with_map().markdown.contains("!["));
+        let portable = doc.to_portable_markdown(&|_| None);
+        assert!(portable.contains(&format!("](assets/{hash}.png)")));
+    }
+
+    #[test]
+    fn image_line_parsing_rejects_foreign_urls_and_bad_hashes() {
+        for line in [
+            "![x](https://example.com/a.png)",
+            "![x](dendrite-asset:abc.png)",
+            "![x](dendrite-asset:{h}.png#w=big)",
+        ] {
+            let line = line.replace("{h}", &"b".repeat(64));
+            let doc = BlockDocument::from_markdown(&line);
+            assert!(
+                !matches!(doc.blocks[0].kind, BlockKind::Image { .. }),
+                "{line} must not become an image"
+            );
+        }
+        let ok = format!("![](dendrite-asset:{}.jpg#w=5)", "c".repeat(64));
+        let doc = BlockDocument::from_markdown(&ok);
+        assert!(matches!(
+            doc.blocks[0].kind,
+            BlockKind::Image {
+                width_pct: Some(MIN_IMAGE_WIDTH_PCT),
+                ..
+            }
+        ));
     }
 
     #[test]

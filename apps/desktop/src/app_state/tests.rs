@@ -742,3 +742,38 @@ fn backlinks_and_portable_export_use_note_links() {
     std::fs::remove_dir_all(dir).unwrap();
     assert!(exported.contains("[[Rome]]"));
 }
+
+/// A valid 1×1 RGBA PNG.
+const PNG_1X1: [u8; 70] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64, 0xf8, 0xcf, 0x50,
+    0x0f, 0x00, 0x03, 0x86, 0x01, 0x80, 0x5a, 0x34, 0x7d, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+#[test]
+fn export_copies_images_byte_for_byte_next_to_the_markdown() {
+    let mut app = app();
+    app.create().unwrap();
+    let meta = app.store_image(&PNG_1X1).unwrap();
+    assert_eq!(
+        (meta.format.as_str(), meta.width, meta.height),
+        ("png", 1, 1)
+    );
+    app.edit(format!(
+        "# ECG\n![V1](dendrite-asset:{}.png#w=50)\nafter\n",
+        meta.hash
+    ))
+    .unwrap();
+    let id = app.note.as_ref().unwrap().id;
+    let markdown = app.portable_markdown(id).unwrap();
+    assert!(markdown.contains(&format!("![V1](assets/{}.png)", meta.hash)));
+
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    app.export(id, &dir.join("ecg.md")).unwrap();
+    let exported = std::fs::read(dir.join("assets").join(format!("{}.png", meta.hash))).unwrap();
+    assert_eq!(exported, PNG_1X1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
