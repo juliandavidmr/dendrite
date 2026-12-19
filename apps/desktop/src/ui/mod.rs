@@ -6,6 +6,7 @@ mod inline;
 mod live;
 mod settings;
 mod sidebar;
+mod writing;
 pub mod theme;
 
 use std::{
@@ -74,6 +75,7 @@ struct EditorDocCache {
     drifted: bool,
     local_suggestions: Vec<Suggestion>,
     code_blocks: Vec<CodeBlock>,
+    headings: Vec<writing::Heading>,
 }
 
 struct SplitCanvas {
@@ -962,6 +964,7 @@ impl Editor {
                 drifted,
                 local_suggestions,
                 code_blocks,
+                headings: writing::headings(&note.markdown),
             });
         }
     }
@@ -1594,6 +1597,15 @@ impl Editor {
 
         let status_banner = status_is_error(&self.status).then(|| self.status.clone());
         let split_info = self.sync_split_canvas(window, cx);
+        let selection_tools = if let Some(split) = &self.split_canvas {
+            self.selection_tools(&split.top, window, cx)
+                .or_else(|| self.selection_tools(&split.bottom, window, cx))
+        } else {
+            self.selection_tools(&self.input, window, cx)
+        };
+        if let Some(tools) = selection_tools {
+            root = root.child(tools);
+        }
         let floating_anchor = if self.effective_lens_mode() == Some(inline::LensMode::Floating) {
             let spec = self.state.view.clone();
             let md = self.state.note.as_ref().map(|n| n.markdown.clone());
@@ -1681,6 +1693,8 @@ impl Editor {
                 window,
                 cx,
             );
+            let top_marks = self.writing_marks(&top_entity, 0, window, cx);
+            let bottom_marks = self.writing_marks(&bottom_entity, anchor_line + 1, window, cx);
             let top_for_key = top_entity.clone();
             let bottom_for_key = bottom_entity.clone();
             let top_for_key2 = top_entity.clone();
@@ -1699,7 +1713,8 @@ impl Editor {
                         .relative()
                         .w_full()
                         .flex_shrink_0()
-                        .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                        .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                            this.continue_list(&top_for_key, 0, event, window, cx);
                             if event.keystroke.key == "down" {
                                 let at_last = {
                                     let input = top_for_key.read(cx);
@@ -1728,6 +1743,9 @@ impl Editor {
                                 .px(px(EDITOR_PAD_X))
                                 .py(px(EDITOR_PAD_Y)),
                         )
+                        .on_key_up(cx.listener(|_, _, _, cx| cx.notify()))
+                        .on_mouse_up(MouseButton::Left, cx.listener(|_, _, _, cx| cx.notify()))
+                        .child(top_marks)
                         .when(!top_positioned.is_empty(), |wrap| {
                             wrap.child(render_static_annotation_pills(top_positioned))
                         })
@@ -1743,7 +1761,8 @@ impl Editor {
                     .relative()
                     .w_full()
                     .flex_shrink_0()
-                    .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                    .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        this.continue_list(&bottom_for_key2, anchor_line + 1, event, window, cx);
                         if event.keystroke.key == "up" {
                             let at_first = {
                                 let input = bottom_for_key2.read(cx);
@@ -1773,6 +1792,9 @@ impl Editor {
                             .px(px(EDITOR_PAD_X))
                             .py(px(EDITOR_PAD_Y)),
                     )
+                    .on_key_up(cx.listener(|_, _, _, cx| cx.notify()))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|_, _, _, cx| cx.notify()))
+                    .child(bottom_marks)
                     .when(!bottom_positioned.is_empty(), |wrap| {
                         wrap.child(render_static_annotation_pills(bottom_positioned))
                     })
@@ -1804,6 +1826,7 @@ impl Editor {
                 cx,
             );
             let suggestion_strip = self.render_suggestion_strip(cx);
+            let marks = self.writing_marks(&input_entity, 0, window, cx);
             // Keep a short document's card or suggestion strip directly after its
             // last non-empty line, even when the note ends with a trailing newline.
             let content_height = (embedded_card.is_some() || suggestion_strip.is_some())
@@ -1848,8 +1871,9 @@ impl Editor {
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
-                        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                             let Some(links) = this.links.as_ref() else {
+                                this.continue_list(&input_entity, 0, event, window, cx);
                                 return;
                             };
                             match event.keystroke.key.as_str() {
@@ -1931,6 +1955,7 @@ impl Editor {
                                 .px(px(EDITOR_PAD_X))
                                 .py(px(EDITOR_PAD_Y)),
                         )
+                        .child(marks)
                         .when(!positioned_annotations.is_empty(), |editor_wrap| {
                             let inspected_line = self.inspected_annotation;
                             editor_wrap.child(
