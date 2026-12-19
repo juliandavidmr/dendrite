@@ -145,6 +145,7 @@ pub enum BlockConversion {
     NumberedList,
     Checklist,
     Quote,
+    Callout,
     Code,
 }
 
@@ -176,6 +177,12 @@ pub enum BlockKind {
     Quote {
         runs: Vec<TextRun>,
     },
+    /// Obsidian callout (`> [!note] text`), Notion's callout block.
+    Callout {
+        #[serde(default = "default_callout")]
+        callout: String,
+        runs: Vec<TextRun>,
+    },
     Code {
         language: String,
         code: String,
@@ -190,6 +197,23 @@ pub enum BlockKind {
         #[serde(default)]
         ephemeral: bool,
     },
+}
+
+fn default_callout() -> String {
+    "note".to_owned()
+}
+
+/// Parses `[!type] rest` (the part after `> `) into a callout type and its text.
+fn parse_callout_marker(quoted: &str) -> Option<(String, &str)> {
+    let rest = quoted.strip_prefix("[!")?;
+    let end = rest.find(']')?;
+    let kind = rest[..end].trim().to_ascii_lowercase();
+    if kind.is_empty() || !kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    // Obsidian's foldable markers `[!note]-` / `[!note]+` have no Dendrite equivalent yet.
+    let body = rest[end + 1..].trim_start_matches(['-', '+']).trim_start();
+    Some((kind, body))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -266,6 +290,17 @@ impl Block {
         }
     }
 
+    pub fn callout(callout: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            id: BlockId::new(),
+            kind: BlockKind::Callout {
+                callout: callout.into(),
+                runs: normalize_runs(vec![TextRun::plain(text)]),
+            },
+            color: None,
+        }
+    }
+
     pub fn code(language: impl Into<String>, code: impl Into<String>) -> Self {
         Self {
             id: BlockId::new(),
@@ -330,7 +365,8 @@ impl Block {
             | BlockKind::BulletedList { runs, .. }
             | BlockKind::NumberedList { runs, .. }
             | BlockKind::Checklist { runs, .. }
-            | BlockKind::Quote { runs } => Some(runs),
+            | BlockKind::Quote { runs }
+            | BlockKind::Callout { runs, .. } => Some(runs),
             BlockKind::Code { .. }
             | BlockKind::Divider
             | BlockKind::Table { .. }
@@ -345,7 +381,8 @@ impl Block {
             | BlockKind::BulletedList { runs, .. }
             | BlockKind::NumberedList { runs, .. }
             | BlockKind::Checklist { runs, .. }
-            | BlockKind::Quote { runs } => Some(runs),
+            | BlockKind::Quote { runs }
+            | BlockKind::Callout { runs, .. } => Some(runs),
             BlockKind::Code { .. }
             | BlockKind::Divider
             | BlockKind::Table { .. }
@@ -360,7 +397,8 @@ impl Block {
             | BlockKind::BulletedList { runs, .. }
             | BlockKind::NumberedList { runs, .. }
             | BlockKind::Checklist { runs, .. }
-            | BlockKind::Quote { runs } => runs_plain_text(runs),
+            | BlockKind::Quote { runs }
+            | BlockKind::Callout { runs, .. } => runs_plain_text(runs),
             BlockKind::Code { code, .. } => code.clone(),
             BlockKind::Divider | BlockKind::View { .. } => String::new(),
             BlockKind::Table { headers, rows } => {
@@ -381,7 +419,8 @@ impl Block {
             | BlockKind::BulletedList { runs, .. }
             | BlockKind::NumberedList { runs, .. }
             | BlockKind::Checklist { runs, .. }
-            | BlockKind::Quote { runs } => {
+            | BlockKind::Quote { runs }
+            | BlockKind::Callout { runs, .. } => {
                 let updated = update_plain_text_preserving_marks(runs, text);
                 if updated == *runs {
                     return false;
@@ -418,7 +457,8 @@ impl Block {
             | BlockKind::BulletedList { runs, .. }
             | BlockKind::NumberedList { runs, .. }
             | BlockKind::Checklist { runs, .. }
-            | BlockKind::Quote { runs } => (runs.clone(), runs_plain_text(runs)),
+            | BlockKind::Quote { runs }
+            | BlockKind::Callout { runs, .. } => (runs.clone(), runs_plain_text(runs)),
             BlockKind::Code { code, .. } => (
                 normalize_runs(vec![TextRun::plain(code.clone())]),
                 code.clone(),
@@ -447,6 +487,13 @@ impl Block {
                 indent: existing_indent,
             },
             BlockConversion::Quote => BlockKind::Quote { runs },
+            BlockConversion::Callout => BlockKind::Callout {
+                callout: match &self.kind {
+                    BlockKind::Callout { callout, .. } => callout.clone(),
+                    _ => default_callout(),
+                },
+                runs,
+            },
             BlockConversion::Code => BlockKind::Code {
                 language: match &self.kind {
                     BlockKind::Code { language, .. } => language.clone(),
@@ -746,6 +793,7 @@ impl BlockDocument {
                     | BlockKind::NumberedList { .. }
                     | BlockKind::Checklist { .. }
                     | BlockKind::Quote { .. }
+                    | BlockKind::Callout { .. }
             )
         {
             if block.indent() > 0 {
@@ -776,7 +824,8 @@ impl BlockDocument {
                 },
                 BlockKind::Paragraph { .. }
                 | BlockKind::Heading { .. }
-                | BlockKind::Quote { .. } => BlockKind::Paragraph { runs: Vec::new() },
+                | BlockKind::Quote { .. }
+                | BlockKind::Callout { .. } => BlockKind::Paragraph { runs: Vec::new() },
                 _ => return None,
             };
             self.blocks.insert(
@@ -809,6 +858,7 @@ impl BlockDocument {
                 indent: *indent,
             },
             BlockKind::Quote { .. } => BlockKind::Quote { runs: right_runs },
+            BlockKind::Callout { .. } => BlockKind::Paragraph { runs: right_runs },
             _ => return None,
         };
 
@@ -835,6 +885,7 @@ impl BlockDocument {
                 | BlockKind::NumberedList { .. }
                 | BlockKind::Checklist { .. }
                 | BlockKind::Quote { .. }
+                | BlockKind::Callout { .. }
         ) {
             self.blocks[idx].convert_to(BlockConversion::Paragraph);
             return Some((id, 0));
@@ -1087,6 +1138,16 @@ impl BlockDocument {
                         .join("\n");
                     Some(quoted)
                 }
+                BlockKind::Callout { callout, runs } => {
+                    let content = fmt_runs(runs);
+                    let mut lines = content.split('\n');
+                    let first = lines.next().unwrap_or_default();
+                    let mut out = format!("> [!{callout}] {first}").trim_end().to_owned();
+                    for line in lines {
+                        out.push_str(&format!("\n> {line}"));
+                    }
+                    Some(out)
+                }
                 BlockKind::Code { language, code } => Some(format!("```{language}\n{code}\n```")),
                 BlockKind::Divider => Some("---".to_owned()),
                 BlockKind::Table { headers, rows } => {
@@ -1182,6 +1243,19 @@ impl BlockDocument {
                 } => (
                     Group::List,
                     format!("{pad}- [{}] {}", if *checked { "x" } else { " " }, runs(r)),
+                ),
+                BlockKind::Callout { callout, runs: r } => (
+                    Group::Quote,
+                    std::iter::once(format!("> [!{callout}]"))
+                        .chain(runs(r).split('\n').map(|line| {
+                            if line.is_empty() {
+                                ">".to_owned()
+                            } else {
+                                format!("> {line}")
+                            }
+                        }))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
                 ),
                 BlockKind::Quote { runs: r } => (
                     Group::Quote,
@@ -1313,6 +1387,42 @@ impl BlockDocument {
                     color: None,
                 });
                 idx += 1;
+                continue;
+            }
+
+            // Callout: `> [!note] text`, optionally continued by `> more` lines.
+            if let Some((callout, first)) = trimmed
+                .strip_prefix("> ")
+                .or_else(|| trimmed.strip_prefix('>'))
+                .and_then(parse_callout_marker)
+            {
+                let mut body: Vec<&str> = Vec::new();
+                if !first.is_empty() {
+                    body.push(first);
+                }
+                idx += 1;
+                while idx < lines.len() {
+                    let next = lines[idx].trim_start();
+                    let Some(rest) = next
+                        .strip_prefix("> ")
+                        .or_else(|| (next == ">").then_some(""))
+                    else {
+                        break;
+                    };
+                    if rest.starts_with("[!") {
+                        break;
+                    }
+                    body.push(rest);
+                    idx += 1;
+                }
+                blocks.push(Block {
+                    id: BlockId::new(),
+                    kind: BlockKind::Callout {
+                        callout,
+                        runs: parse_inline_markdown(&body.join("\n")),
+                    },
+                    color: None,
+                });
                 continue;
             }
 
@@ -1697,7 +1807,8 @@ pub fn update_plain_text_with_boundary(
     // Typing at the edge of a link does not extend it (Notion/Obsidian); typing inside does.
     if insert_marks.link.is_some()
         && right_runs.first().map(|run| &run.marks.link) != Some(&insert_marks.link)
-        && left_runs.last().map(|run| &run.marks.link) != right_runs.first().map(|run| &run.marks.link)
+        && left_runs.last().map(|run| &run.marks.link)
+            != right_runs.first().map(|run| &run.marks.link)
     {
         insert_marks.link = None;
     }
@@ -2165,6 +2276,37 @@ fn parse_table_row(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn callouts_round_trip_through_obsidian_markdown() {
+        let doc = BlockDocument::from_markdown("> [!tip] Use **this**\n> second line\nafter");
+        assert_eq!(doc.blocks.len(), 2);
+        match &doc.blocks[0].kind {
+            BlockKind::Callout { callout, runs } => {
+                assert_eq!(callout, "tip");
+                assert_eq!(runs_plain_text(runs), "Use this\nsecond line");
+            }
+            other => panic!("expected callout, got {other:?}"),
+        }
+        let markdown = doc.to_markdown();
+        assert!(markdown.starts_with("> [!tip] Use **this**\n> second line\n"));
+        assert_eq!(
+            BlockDocument::from_markdown(&markdown).blocks[0].kind,
+            doc.blocks[0].kind
+        );
+        let portable = doc.to_portable_markdown(&|_| None);
+        assert!(portable.starts_with("> [!tip]\n> Use **this**\n> second line\n\nafter"));
+        // Obsidian's title-only form keeps the body from the following lines.
+        let doc = BlockDocument::from_markdown(&portable);
+        assert_eq!(doc.blocks[0].plain_text(), "Use this\nsecond line");
+        // Enter on an empty callout leaves it, Backspace at its start turns it into text.
+        let mut doc = BlockDocument {
+            blocks: vec![Block::callout("note", "")],
+            ..BlockDocument::empty()
+        };
+        let id = doc.blocks[0].id;
+        doc.split_block(id, 0);
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Paragraph { .. }));
+    }
+    #[test]
     fn inline_autoformat_closes_markers_like_notion() {
         let fmt = |text: &str| autoformat_inline(&[TextRun::plain(text)], text.len());
         let (runs, cursor) = fmt("say **hi**").unwrap();
@@ -2497,9 +2639,14 @@ mod tests {
     #[test]
     fn wikilinks_become_links_only_for_known_titles() {
         let resolve = |title: &str| (title == "Rome").then(|| "dendrite:1".to_owned());
-        let runs = vec![TextRun::plain("Go to [[Rome|the city]] and [[Paris]] or [[Rome]].")];
+        let runs = vec![TextRun::plain(
+            "Go to [[Rome|the city]] and [[Paris]] or [[Rome]].",
+        )];
         let linked = link_wikilinks(&runs, &resolve).unwrap();
-        assert_eq!(runs_plain_text(&linked), "Go to the city and [[Paris]] or Rome.");
+        assert_eq!(
+            runs_plain_text(&linked),
+            "Go to the city and [[Paris]] or Rome."
+        );
         let links: Vec<_> = linked.iter().filter(|r| r.marks.link.is_some()).collect();
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].text, "the city");
@@ -2513,7 +2660,10 @@ mod tests {
     fn typing_after_a_link_does_not_extend_it_but_typing_inside_does() {
         let mut link = TextMarks::default();
         link.link = Some("dendrite:1".into());
-        let runs = vec![TextRun::plain("see "), TextRun::styled("Rome", link.clone())];
+        let runs = vec![
+            TextRun::plain("see "),
+            TextRun::styled("Rome", link.clone()),
+        ];
         let after = update_plain_text_preserving_marks(&runs, "see Rome now");
         assert_eq!(after.last().unwrap().text, " now");
         assert!(after.last().unwrap().marks.link.is_none());

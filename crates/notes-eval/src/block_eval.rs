@@ -180,6 +180,26 @@ fn apply_chunk_to_block(block: &mut notes_domain::Block, new_chunk: &str) {
                 block.set_plain_text(&plain);
             }
         }
+        BlockKind::Callout { .. } => {
+            let mut lines = new_chunk.lines().map(|line| {
+                let line = line.trim_start();
+                line.strip_prefix("> ")
+                    .or_else(|| line.strip_prefix('>'))
+                    .unwrap_or(line)
+            });
+            let first = lines.next().unwrap_or_default();
+            // Drop the `[!type]` marker from the first line.
+            let first = first
+                .strip_prefix("[!")
+                .and_then(|rest| rest.split_once(']'))
+                .map_or(first, |(_, rest)| rest.trim_start());
+            let body = std::iter::once(first)
+                .chain(lines)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let plain = notes_domain::runs_plain_text(&parse_inline_markdown(&body));
+            block.set_plain_text(&plain);
+        }
         BlockKind::Quote { .. } => {
             let body = new_chunk
                 .lines()

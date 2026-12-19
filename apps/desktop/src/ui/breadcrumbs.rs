@@ -147,21 +147,26 @@ impl Editor {
                             format!("{count} linked mentions")
                         }),
                 )
-                .children(backlinks.into_iter().enumerate().map(|(index, (id, title))| {
-                    div()
-                        .id(("backlink", index))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(theme::RADIUS_SM))
-                        .cursor_pointer()
-                        .text_size(px(theme::TEXT_UI))
-                        .text_color(theme::ink_secondary())
-                        .hover(|s| s.bg(theme::sidebar_hover()).text_color(theme::ink()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.navigate_to(id, true, window, cx);
-                        }))
-                        .child(format!("↗ {title}"))
-                }))
+                .children(
+                    backlinks
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (id, title))| {
+                            div()
+                                .id(("backlink", index))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(theme::RADIUS_SM))
+                                .cursor_pointer()
+                                .text_size(px(theme::TEXT_UI))
+                                .text_color(theme::ink_secondary())
+                                .hover(|s| s.bg(theme::sidebar_hover()).text_color(theme::ink()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.navigate_to(id, true, window, cx);
+                                }))
+                                .child(format!("↗ {title}"))
+                        }),
+                )
                 .into_any_element(),
         )
     }

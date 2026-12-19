@@ -127,7 +127,7 @@ pub(super) fn palette_items(
                         title.or(path).map(|score| (score, note))
                     })
                     .collect();
-                scored.sort_by(|a, b| b.0.cmp(&a.0));
+                scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
                 scored.into_iter().map(|(_, note)| note).collect()
             };
             let exact = ranked

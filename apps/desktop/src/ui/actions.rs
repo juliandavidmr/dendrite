@@ -22,6 +22,8 @@ actions!(
         ExportNote,
         MoveNoteToTrash,
         InsertLink,
+        BlockSelectUp,
+        BlockSelectDown,
     ]
 );
 
@@ -79,6 +81,9 @@ pub(super) fn bind(cx: &mut App) {
         // Indent/Outdent inside inputs; the same-context binding registered later wins.
         KeyBinding::new("secondary-[", GoBack, None),
         KeyBinding::new("secondary-]", GoForward, None),
+        // Inside a block, Shift+↑/↓ past the edge selects whole blocks (Notion).
+        KeyBinding::new("shift-up", BlockSelectUp, Some("BlockInput > Input")),
+        KeyBinding::new("shift-down", BlockSelectDown, Some("BlockInput > Input")),
         KeyBinding::new("secondary-[", GoBack, Some("Input")),
         KeyBinding::new("secondary-]", GoForward, Some("Input")),
     ]);

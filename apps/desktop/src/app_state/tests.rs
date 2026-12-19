@@ -722,8 +722,11 @@ fn backlinks_and_portable_export_use_note_links() {
     let mut app = app();
     let target = app.create_titled("Rome").unwrap();
     let source = app.create_titled("Trip").unwrap();
-    app.edit(format!("# Trip\nVisit [Rome](dendrite:{})\n- pack\nafter list", target.0))
-        .unwrap();
+    app.edit(format!(
+        "# Trip\nVisit [Rome](dendrite:{})\n- pack\nafter list",
+        target.0
+    ))
+    .unwrap();
     assert_eq!(app.backlinks(target), vec![(source, "Trip".to_owned())]);
     assert!(app.backlinks(source).is_empty());
     assert_eq!(app.note_by_title("rome"), Some(target));

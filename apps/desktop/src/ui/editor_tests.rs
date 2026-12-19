@@ -238,7 +238,12 @@ fn typing_double_brackets_links_a_note_like_obsidian(cx: &mut TestAppContext) {
     editor.read_with(cx, |editor, _| {
         let block = &editor.blocks.doc.blocks[1];
         assert_eq!(block.plain_text(), "see Beta ");
-        let link = block.runs().unwrap().iter().find(|run| run.text == "Beta").unwrap();
+        let link = block
+            .runs()
+            .unwrap()
+            .iter()
+            .find(|run| run.text == "Beta")
+            .unwrap();
         assert_eq!(
             link.marks.link.as_deref(),
             Some(format!("dendrite:{}", ids[1].0).as_str())
@@ -274,7 +279,12 @@ fn typing_a_closed_wikilink_converts_it_to_a_link(cx: &mut TestAppContext) {
     editor.read_with(cx, |editor, _| {
         let block = &editor.blocks.doc.blocks[1];
         assert_eq!(block.plain_text(), "see Beta now");
-        let link = block.runs().unwrap().iter().find(|run| run.text == "Beta").unwrap();
+        let link = block
+            .runs()
+            .unwrap()
+            .iter()
+            .find(|run| run.text == "Beta")
+            .unwrap();
         assert_eq!(
             link.marks.link.as_deref(),
             Some(format!("dendrite:{}", ids[1].0).as_str())
@@ -375,7 +385,11 @@ fn strikethrough_and_highlight_shortcuts_toggle_marks(cx: &mut TestAppContext) {
         editor.read_with(cx, |editor, _| {
             let runs = editor.blocks.doc.blocks[1].runs().unwrap().to_vec();
             let last = runs.last().unwrap().clone();
-            (last.text, last.marks.strikethrough, last.marks.background.is_some())
+            (
+                last.text,
+                last.marks.strikethrough,
+                last.marks.background.is_some(),
+            )
         })
     };
     assert_eq!(marks(&editor, cx), ("rd".to_owned(), true, true));
@@ -425,5 +439,97 @@ fn arrow_keys_keep_the_caret_column_across_blocks(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down");
     let (index, column) = caret(&editor, cx);
     assert_eq!(index, 3);
-    assert!((4..=6).contains(&column), "goal column restored, got {column}");
+    assert!(
+        (4..=6).contains(&column),
+        "goal column restored, got {column}"
+    );
+}
+
+#[gpui::test]
+fn slash_after_text_inserts_the_block_below(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nhello"]);
+    focus_block(&editor, cx, 1, 5);
+    cx.simulate_input(" /h2");
+    assert!(editor.read_with(cx, |editor, _| editor.blocks.slash_menu.is_some()));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(texts(&editor, cx), ["Doc", "hello", ""]);
+    editor.read_with(cx, |editor, _| {
+        assert!(matches!(
+            editor.blocks.doc.blocks[2].kind,
+            BlockKind::Heading { level: 2, .. }
+        ));
+        assert_eq!(
+            editor.blocks.focused_block,
+            Some(editor.blocks.doc.blocks[2].id)
+        );
+    });
+}
+
+#[gpui::test]
+fn escape_closes_the_slash_menu_for_good(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nx"]);
+    focus_block(&editor, cx, 1, 1);
+    cx.simulate_keystrokes("backspace");
+    cx.simulate_input("/da");
+    assert!(editor.read_with(cx, |editor, _| editor.blocks.slash_menu.is_some()));
+    cx.simulate_keystrokes("escape");
+    cx.simulate_input("te");
+    assert!(editor.read_with(cx, |editor, _| editor.blocks.slash_menu.is_none()));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(texts(&editor, cx), ["Doc", "/date", ""]);
+}
+
+#[gpui::test]
+fn cmd_alt_digits_turn_blocks_into_other_types(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\none\ntwo"]);
+    focus_block(&editor, cx, 1, 1);
+    cx.simulate_keystrokes("cmd-alt-2");
+    let kinds = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+        editor.read_with(cx, |editor, _| {
+            editor.blocks.doc.blocks[1..]
+                .iter()
+                .map(|b| b.kind.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert!(matches!(
+        kinds(&editor, cx)[0],
+        BlockKind::Heading { level: 2, .. }
+    ));
+    assert_eq!(texts(&editor, cx), ["Doc", "one", "two"]);
+    // Works on a block selection too.
+    cx.simulate_keystrokes("escape shift-down cmd-alt-4");
+    assert!(
+        kinds(&editor, cx)
+            .iter()
+            .all(|k| matches!(k, BlockKind::Checklist { .. }))
+    );
+}
+
+#[gpui::test]
+fn typing_an_obsidian_callout_marker_creates_a_callout(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nx"]);
+    focus_block(&editor, cx, 1, 1);
+    cx.simulate_keystrokes("backspace");
+    cx.simulate_input("> [!warning] careful");
+    editor.read_with(cx, |editor, _| match &editor.blocks.doc.blocks[1].kind {
+        BlockKind::Callout { callout, .. } => assert_eq!(callout, "warning"),
+        other => panic!("expected callout, got {other:?}"),
+    });
+    assert_eq!(texts(&editor, cx), ["Doc", "careful"]);
+}
+
+#[gpui::test]
+fn shift_arrows_past_the_block_edge_select_whole_blocks(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\none\ntwo\nthree"]);
+    focus_block(&editor, cx, 2, 1);
+    // First Shift+Up selects text to the start of "two"; the next one selects blocks.
+    cx.simulate_keystrokes("shift-up");
+    assert!(editor.read_with(cx, |editor, _| editor.blocks.selected_blocks.is_empty()));
+    cx.simulate_keystrokes("shift-up");
+    let selected = editor.read_with(cx, |editor, _| editor.blocks.ordered_selection().len());
+    assert_eq!(selected, 2, "\"one\" and \"two\" are selected as blocks");
+    cx.simulate_keystrokes("shift-up");
+    let selected = editor.read_with(cx, |editor, _| editor.blocks.ordered_selection().len());
+    assert_eq!(selected, 3);
 }

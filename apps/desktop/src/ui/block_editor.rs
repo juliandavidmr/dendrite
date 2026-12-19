@@ -101,6 +101,12 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
         action: SlashAction::Convert(BlockConversion::Quote),
     },
     SlashCommand {
+        id: "callout",
+        label: "Callout",
+        hint: "Highlighted note with an icon",
+        action: SlashAction::Convert(BlockConversion::Callout),
+    },
+    SlashCommand {
         id: "code",
         label: "Code block",
         hint: "Runnable JS or Bash snippet",
@@ -131,24 +137,81 @@ pub(super) struct SlashMenuState {
     pub block_id: BlockId,
     pub query: String,
     pub selected: usize,
+    /// Byte offset of the `/` that opened the menu.
+    pub start: usize,
+}
+
+/// Extra words each slash command answers to (Notion/Obsidian vocabulary and Markdown).
+fn slash_aliases(id: &str) -> &'static [&'static str] {
+    match id {
+        "text" => &["paragraph", "plain"],
+        "h1" => &["title", "heading1", "#"],
+        "h2" => &["subtitle", "heading2", "##"],
+        "h3" => &["heading3", "###"],
+        "bullet" => &["ul", "unordered", "list", "-"],
+        "numbered" => &["ol", "ordered", "1."],
+        "todo" => &["checkbox", "task", "check", "[]"],
+        "quote" => &["blockquote", ">"],
+        "callout" => &["note", "info", "tip", "warning", "admonition", "[!"],
+        "code" => &["snippet", "```"],
+        "table" => &["grid", "spreadsheet"],
+        "divider" => &["hr", "line", "separator", "---"],
+        "view" => &["ai", "query", "dashboard"],
+        _ => &[],
+    }
 }
 
 impl SlashMenuState {
+    /// Commands matching the query, best first: label/id prefix, then word or alias prefix,
+    /// then substring, then hint matches.
     pub fn filtered(&self) -> Vec<SlashCommand> {
         let q = self.query.trim().to_ascii_lowercase();
         if q.is_empty() {
             return SLASH_COMMANDS.to_vec();
         }
-        SLASH_COMMANDS
+        let mut scored: Vec<(u8, SlashCommand)> = SLASH_COMMANDS
             .iter()
             .copied()
-            .filter(|cmd| {
-                cmd.label.to_ascii_lowercase().contains(&q)
-                    || cmd.id.contains(&q)
-                    || cmd.hint.to_ascii_lowercase().contains(&q)
+            .filter_map(|cmd| {
+                let label = cmd.label.to_ascii_lowercase();
+                let score = if label.starts_with(&q) || cmd.id.starts_with(&q) {
+                    0
+                } else if label.split_whitespace().any(|word| word.starts_with(&q))
+                    || slash_aliases(cmd.id)
+                        .iter()
+                        .any(|alias| alias.starts_with(&q))
+                {
+                    1
+                } else if label.contains(&q) || cmd.id.contains(&q) {
+                    2
+                } else if cmd.hint.to_ascii_lowercase().contains(&q) {
+                    3
+                } else {
+                    return None;
+                };
+                Some((score, cmd))
             })
-            .collect()
+            .collect();
+        scored.sort_by_key(|(score, _)| *score);
+        scored.into_iter().map(|(_, cmd)| cmd).collect()
     }
+}
+
+/// The `/query` being typed before `cursor`: a `/` at the start of the block or after a space,
+/// followed by a short query on the same line. Returns the slash offset and the query.
+pub(super) fn slash_query(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    let head = text.get(..cursor)?;
+    let start = head.rfind('/')?;
+    if head[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| !c.is_whitespace())
+    {
+        return None;
+    }
+    let query = &head[start + 1..];
+    (!query.contains('\n') && !query.starts_with(' ') && !query.contains("  ") && query.len() <= 24)
+        .then_some((start, query))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -172,16 +235,113 @@ pub(super) enum BlockSubmenu {
     Color,
 }
 
-const TURN_INTO_OPTIONS: [(&str, BlockConversion); 8] = [
+const TURN_INTO_OPTIONS: [(&str, BlockConversion); 10] = [
     ("Text", BlockConversion::Paragraph),
     ("Heading 1", BlockConversion::Heading(1)),
     ("Heading 2", BlockConversion::Heading(2)),
+    ("Heading 3", BlockConversion::Heading(3)),
     ("Bulleted list", BlockConversion::BulletedList),
     ("Numbered list", BlockConversion::NumberedList),
     ("To-do", BlockConversion::Checklist),
     ("Quote", BlockConversion::Quote),
+    ("Callout", BlockConversion::Callout),
     ("Code", BlockConversion::Code),
 ];
+
+/// Notion-style bullets: •, ◦, ▪ repeating by nesting depth.
+pub(super) fn bullet_for_depth(indent: u8) -> &'static str {
+    ["•", "◦", "▪"][indent as usize % 3]
+}
+
+/// Numbered-list marker by depth: 1. → a. → i. (Notion). Markdown export keeps digits.
+pub(super) fn list_marker(number: usize, indent: u8) -> String {
+    match indent % 3 {
+        1 => {
+            let mut n = number.max(1);
+            let mut letters = Vec::new();
+            while n > 0 {
+                n -= 1;
+                letters.push((b'a' + (n % 26) as u8) as char);
+                n /= 26;
+            }
+            format!("{}.", letters.into_iter().rev().collect::<String>())
+        }
+        2 => format!("{}.", roman(number.max(1))),
+        _ => format!("{number}."),
+    }
+}
+
+fn roman(mut n: usize) -> String {
+    const TABLE: [(usize, &str); 13] = [
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    let mut out = String::new();
+    for (value, numeral) in TABLE {
+        while n >= value {
+            out.push_str(numeral);
+            n -= value;
+        }
+    }
+    out
+}
+
+/// Placeholder of the focused, empty block (Notion).
+pub(super) fn placeholder_for(kind: &BlockKind) -> &'static str {
+    match kind {
+        BlockKind::Heading { level: 1, .. } => "Heading 1",
+        BlockKind::Heading { level: 2, .. } => "Heading 2",
+        BlockKind::Heading { .. } => "Heading 3",
+        BlockKind::BulletedList { .. } | BlockKind::NumberedList { .. } => "List",
+        BlockKind::Checklist { .. } => "To-do",
+        BlockKind::Quote { .. } => "Empty quote",
+        BlockKind::Callout { .. } => "Callout",
+        BlockKind::Code { .. } => "",
+        _ => "Type '/' for commands, '[[' to link a note…",
+    }
+}
+
+/// Glyph shown before a callout, by Obsidian callout type.
+pub(super) fn callout_icon(callout: &str) -> &'static str {
+    match callout {
+        "tip" | "hint" | "important" => "💡",
+        "warning" | "caution" | "attention" => "⚠️",
+        "danger" | "error" | "bug" | "failure" | "fail" | "missing" => "⛔",
+        "success" | "check" | "done" => "✅",
+        "question" | "help" | "faq" => "❓",
+        "todo" => "☑️",
+        "example" => "📋",
+        "quote" | "cite" => "❝",
+        "abstract" | "summary" | "tldr" => "📝",
+        _ => "ℹ️",
+    }
+}
+
+/// Notion's Cmd+Option+digit "turn into" shortcuts.
+pub(super) fn turn_into_shortcut(key: &str) -> Option<BlockConversion> {
+    Some(match key {
+        "0" => BlockConversion::Paragraph,
+        "1" => BlockConversion::Heading(1),
+        "2" => BlockConversion::Heading(2),
+        "3" => BlockConversion::Heading(3),
+        "4" => BlockConversion::Checklist,
+        "5" => BlockConversion::BulletedList,
+        "6" => BlockConversion::NumberedList,
+        "8" => BlockConversion::Code,
+        _ => return None,
+    })
+}
 
 fn block_conversion_of(kind: &BlockKind) -> Option<BlockConversion> {
     Some(match kind {
@@ -191,6 +351,7 @@ fn block_conversion_of(kind: &BlockKind) -> Option<BlockConversion> {
         BlockKind::NumberedList { .. } => BlockConversion::NumberedList,
         BlockKind::Checklist { .. } => BlockConversion::Checklist,
         BlockKind::Quote { .. } => BlockConversion::Quote,
+        BlockKind::Callout { .. } => BlockConversion::Callout,
         BlockKind::Code { .. } => BlockConversion::Code,
         _ => return None,
     })
@@ -288,8 +449,7 @@ pub(super) struct BlockEditorState {
     format_bar_wake: Cell<bool>,
     /// Text layouts of unfocused blocks from the last frame: (byte offset of the line,
     /// layout, is placeholder). Used to place the caret where the user clicks.
-    pub text_layouts:
-        RefCell<std::collections::HashMap<BlockId, Vec<(usize, gpui::TextLayout, bool)>>>,
+    pub text_layouts: RefCell<std::collections::HashMap<BlockId, Vec<LineLayout>>>,
     /// Moving end of a Shift+Arrow block selection (the anchor stays fixed).
     pub selection_head: Option<BlockId>,
     /// Focus target while blocks are selected (Esc), so keys don't type into a block.
@@ -298,7 +458,19 @@ pub(super) struct BlockEditorState {
     pub plain_boundary: Option<(BlockId, usize)>,
     /// Column kept while moving the caret through blocks with ↑/↓: (block, caret, x).
     pub vertical_goal: Option<(BlockId, usize, Pixels)>,
+    /// `/` whose menu was closed with Esc; typing after it doesn't reopen the menu.
+    pub slash_dismissed: Option<(BlockId, usize)>,
+    pub slash_scroll: gpui::ScrollHandle,
+    /// Window origin of the focused block's text, for popovers anchored at the caret.
+    pub active_input_origin: std::rc::Rc<Cell<Point<Pixels>>>,
+    /// Placeholder currently set on the shared input (it depends on the block type).
+    pub input_placeholder: &'static str,
 }
+
+const SLASH_MENU_MAX_HEIGHT: f32 = 320.0;
+
+/// A painted line of an unfocused block: (byte offset of the line, layout, is placeholder).
+pub(super) type LineLayout = (usize, gpui::TextLayout, bool);
 
 /// How long a text selection must stay unchanged before the format bar appears.
 const FORMAT_BAR_DELAY: Duration = Duration::from_millis(400);
@@ -333,6 +505,10 @@ impl BlockEditorState {
             selection_focus: cx.focus_handle(),
             plain_boundary: None,
             vertical_goal: None,
+            slash_dismissed: None,
+            slash_scroll: gpui::ScrollHandle::new(),
+            active_input_origin: std::rc::Rc::new(Cell::new(Point::default())),
+            input_placeholder: "",
         }
     }
 
@@ -646,6 +822,14 @@ pub(super) fn link_at_offset(runs: &[TextRun], offset: usize) -> Option<String> 
     None
 }
 
+/// `[!tip] ` (typed at the start of a block or a quote) opens an Obsidian callout.
+pub(super) fn callout_shortcut(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("> ").unwrap_or(text).strip_prefix("[!")?;
+    let (kind, _) = rest.split_once("] ")?;
+    (!kind.is_empty() && kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .then(|| kind.to_ascii_lowercase())
+}
+
 /// Language of a lone opening fence line (```` ``` ```` or ```` ```rust ````).
 pub(super) fn fence_language(text: &str) -> Option<String> {
     let language = text.trim_end().strip_prefix("```")?.trim();
@@ -657,6 +841,10 @@ pub(super) fn fence_language(text: &str) -> Option<String> {
 
 /// Checks if the user just typed a Markdown block shortcut prefix (like `# `, `- `, `1. `, `[] `, `> `, ```` ``` ````).
 pub(super) fn detect_markdown_shortcut(text: &str) -> Option<(BlockConversion, String)> {
+    if callout_shortcut(text).is_some() {
+        let rest = text.split_once("] ").map_or("", |(_, rest)| rest);
+        return Some((BlockConversion::Callout, rest.to_owned()));
+    }
     if let Some(rest) = text.strip_prefix("### ") {
         return Some((BlockConversion::Heading(3), rest.to_owned()));
     }
@@ -887,6 +1075,11 @@ impl Editor {
                 if let BlockKind::Code { language, .. } = &mut block.kind {
                     *language = std::mem::take(&mut rest);
                 }
+                if let BlockKind::Callout { callout, .. } = &mut block.kind
+                    && let Some(kind) = callout_shortcut(&new_text)
+                {
+                    *callout = kind;
+                }
                 block.set_plain_text(&rest);
             }
             self.blocks.slash_menu = None;
@@ -938,24 +1131,34 @@ impl Editor {
         }
 
         // Update slash command menu state
-        if let Some(query) = new_text.strip_prefix('/')
-            && !query.contains('\n')
-            && self
-                .blocks
+        let caret = self.blocks.active_input.read(cx).cursor();
+        let slash = slash_query(&new_text, caret).filter(|_| {
+            self.blocks
                 .doc
                 .get(block_id)
                 .is_some_and(|b| b.is_text_block())
+        });
+        if self
+            .blocks
+            .slash_dismissed
+            .is_some_and(|dismissed| Some(dismissed) != slash.map(|(start, _)| (block_id, start)))
+        {
+            self.blocks.slash_dismissed = None;
+        }
+        if let Some((start, query)) = slash
+            && self.blocks.slash_dismissed != Some((block_id, start))
         {
             let selected = self
                 .blocks
                 .slash_menu
                 .as_ref()
-                .filter(|m| m.block_id == block_id)
+                .filter(|m| m.block_id == block_id && m.query == query)
                 .map_or(0, |m| m.selected);
             let mut menu = SlashMenuState {
                 block_id,
                 query: query.to_owned(),
                 selected,
+                start,
             };
             let count = menu.filtered().len();
             if count == 0 {
@@ -989,8 +1192,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> bool {
         let cursor = self.blocks.active_input.read(cx).cursor();
-        let closes_marker = text[..cursor.min(text.len())]
-            .ends_with(['*', '_', '`', '~', '=']);
+        let closes_marker = text[..cursor.min(text.len())].ends_with(['*', '_', '`', '~', '=']);
         if !closes_marker {
             return false;
         }
@@ -1038,8 +1240,7 @@ impl Editor {
         let Some(runs) = self.blocks.doc.get(block_id).and_then(Block::runs) else {
             return false;
         };
-        let Some(linked) =
-            notes_domain::link_wikilinks(runs, &|title| self.wikilink_target(title))
+        let Some(linked) = notes_domain::link_wikilinks(runs, &|title| self.wikilink_target(title))
         else {
             return false;
         };
@@ -1049,7 +1250,9 @@ impl Editor {
             *block_runs = linked;
         }
         let cursor = self.blocks.active_input.read(cx).cursor();
-        let cursor = cursor.saturating_sub(before_len - after.len()).min(after.len());
+        let cursor = cursor
+            .saturating_sub(before_len - after.len())
+            .min(after.len());
         self.blocks.syncing_input = true;
         self.blocks.active_input.update(cx, |input, cx| {
             input.set_value(after.clone(), window, cx);
@@ -1142,16 +1345,71 @@ impl Editor {
         let Some(menu) = self.blocks.slash_menu.take() else {
             return;
         };
-        let block_id = menu.block_id;
+        let mut block_id = menu.block_id;
         self.push_block_undo();
+        // Drop the `/query` text, keeping whatever else the block holds.
+        let remaining = self.blocks.doc.get(block_id).map(|block| {
+            let mut text = block.plain_text();
+            let end = (menu.start + 1 + menu.query.len()).min(text.len());
+            if text
+                .get(menu.start..end)
+                .is_some_and(|s| s.starts_with('/'))
+            {
+                text.replace_range(menu.start..end, "");
+                // `hello /h2` leaves `hello`, not `hello `.
+                if menu.start == text.len() {
+                    text.truncate(text.trim_end().len());
+                }
+            }
+            text
+        });
+        let remaining = remaining.unwrap_or_default();
+        if let Some(block) = self.blocks.doc.get_mut(block_id) {
+            block.set_plain_text(&remaining);
+        }
+        // `/` typed after text: the command acts on a new block below (Notion).
+        if !remaining.is_empty() && menu.start > 0 && !matches!(action, SlashAction::AskLiveView) {
+            block_id = self
+                .blocks
+                .doc
+                .insert_block_after(Some(block_id), Block::paragraph(""));
+        }
+        let caret = if menu.start == 0 {
+            0
+        } else {
+            menu.start.min(remaining.len())
+        };
 
         match action {
             SlashAction::Convert(conversion) => {
                 if let Some(block) = self.blocks.doc.get_mut(block_id) {
-                    block.set_plain_text("");
                     block.convert_to(conversion);
                 }
-                self.focus_block(block_id, Some(0), window, cx);
+                let caret = if block_id == menu.block_id { caret } else { 0 };
+                self.focus_block(block_id, Some(caret), window, cx);
+            }
+            SlashAction::InsertTable if block_id == menu.block_id && !remaining.is_empty() => {
+                let table = Block::table(
+                    vec!["Item".into(), "Value".into()],
+                    vec![vec!["".into(), "".into()]],
+                );
+                let table_id = self.blocks.doc.insert_block_after(Some(block_id), table);
+                let next_id = self
+                    .blocks
+                    .doc
+                    .insert_block_after(Some(table_id), Block::paragraph(""));
+                self.focus_block(next_id, Some(0), window, cx);
+            }
+            SlashAction::InsertDivider if block_id == menu.block_id && !remaining.is_empty() => {
+                let divider = self
+                    .blocks
+                    .doc
+                    .insert_block_after(Some(block_id), Block::divider());
+                let next_id = self
+                    .blocks
+                    .doc
+                    .insert_block_after(Some(divider), Block::paragraph(""));
+                self.focus_block(next_id, Some(0), window, cx);
             }
             SlashAction::InsertTable => {
                 if let Some(block) = self.blocks.doc.get_mut(block_id) {
@@ -1178,9 +1436,6 @@ impl Editor {
                 self.focus_block(next_id, Some(0), window, cx);
             }
             SlashAction::AskLiveView => {
-                if let Some(block) = self.blocks.doc.get_mut(block_id) {
-                    block.set_plain_text("");
-                }
                 self.views_panel = true;
                 self.ask.update(cx, |input, cx| input.focus(window, cx));
             }
@@ -1245,7 +1500,10 @@ impl Editor {
                 .collect();
             self.blocks.doc.link_wikilinks(&|title| {
                 let title = title.to_lowercase();
-                titles.iter().find(|(t, _)| *t == title).map(|(_, target)| target.clone())
+                titles
+                    .iter()
+                    .find(|(t, _)| *t == title)
+                    .map(|(_, target)| target.clone())
             });
             self.focus_block(focus, Some(cursor), window, cx);
             self.commit_block_document(window, cx);
@@ -1617,6 +1875,7 @@ impl Editor {
             && !self.blocks.selected_blocks.is_empty()
             && self.blocks.block_menu.is_none()
             && !(cmd && matches!(key, "z" | "d"))
+            && !(cmd && mods.alt && turn_into_shortcut(key).is_some())
             && !((cmd || mods.alt) && mods.shift && matches!(key, "up" | "down"))
             && self.handle_selection_key(key, mods, window, cx)
         {
@@ -1645,6 +1904,29 @@ impl Editor {
             };
             if self.apply_mark_to_active_selection(action, window, cx) {
                 cx.stop_propagation();
+                return;
+            }
+        }
+
+        // Cmd+Option+0..8 turns the focused or selected blocks into another type (Notion).
+        if cmd
+            && mods.alt
+            && !mods.shift
+            && let Some(conversion) = turn_into_shortcut(key)
+        {
+            let targets = self.action_target_blocks();
+            if !targets.is_empty() {
+                cx.stop_propagation();
+                self.push_block_undo();
+                if self.blocks.doc.convert_blocks(&targets, conversion) {
+                    if let Some(focused) = self.blocks.focused_block
+                        && targets.contains(&focused)
+                    {
+                        let cursor = self.blocks.active_input.read(cx).cursor();
+                        self.focus_block(focused, Some(cursor), window, cx);
+                    }
+                    self.commit_block_document(window, cx);
+                }
                 return;
             }
         }
@@ -1693,6 +1975,7 @@ impl Editor {
         if let Some(menu) = self.blocks.slash_menu.as_mut() {
             let count = menu.filtered().len();
             if key == "escape" {
+                self.blocks.slash_dismissed = Some((menu.block_id, menu.start));
                 self.blocks.slash_menu = None;
                 cx.stop_propagation();
                 cx.notify();
@@ -2052,6 +2335,9 @@ impl Editor {
     }
 
     fn handle_block_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = &self.blocks.slash_menu {
+            self.blocks.slash_dismissed = Some((menu.block_id, menu.start));
+        }
         if self.blocks.slash_menu.take().is_some()
             || self.blocks.block_menu.take().is_some()
             || self.links.take().is_some()
@@ -2188,6 +2474,55 @@ impl Editor {
             self.blocks.ordered_selection()
         } else {
             self.blocks.focused_block.into_iter().collect()
+        }
+    }
+
+    /// Shift+↑ on the first line (or Shift+↓ on the last) once the text selection already
+    /// reaches the block edge switches to selecting whole blocks, as Notion does.
+    fn extend_text_selection_to_blocks(
+        &mut self,
+        dir: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(block_id) = self.blocks.focused_block else {
+            return false;
+        };
+        let (at_first, at_last) = self.cursor_vertical_edges(window, cx);
+        let at_edge = self.blocks.active_input.update(cx, |input, cx| {
+            let len = input.text().offset_to_offset_utf16(input.text().len());
+            let selected = input
+                .selected_text_range(false, window, cx)
+                .map(|sel| sel.range)
+                .unwrap_or(0..0);
+            if dir < 0 {
+                selected.start == 0
+            } else {
+                selected.end >= len
+            }
+        });
+        if !at_edge || (dir < 0 && !at_first) || (dir > 0 && !at_last) {
+            return false;
+        }
+        self.enter_block_selection(vec![block_id], window, cx);
+        self.extend_block_selection(dir);
+        cx.notify();
+        true
+    }
+
+    /// Shift+↑/↓ in a block: escalate to block selection at the edge, otherwise extend the
+    /// text selection with the input's own action.
+    fn block_select_vertical(&mut self, dir: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.extend_text_selection_to_blocks(dir, window, cx) {
+            return;
+        }
+        let name = if dir < 0 {
+            "ui::SelectUp"
+        } else {
+            "ui::SelectDown"
+        };
+        if let Ok(action) = cx.build_action(name, None) {
+            window.dispatch_action(action, cx);
         }
     }
 
@@ -2446,6 +2781,20 @@ impl Editor {
             .cursor_pointer()
             .hover(|s| s.text_color(theme::ink()).bg(theme::sidebar_hover()))
             .active(|s| s.bg(theme::sidebar_active()))
+            // Dropping here moves dragged blocks to the end of the note.
+            .drag_over::<DragBlocks>(|style, _, _, _| {
+                style
+                    .border_t_2()
+                    .border_color(theme::drop_target_border())
+                    .bg(theme::drop_target_bg())
+            })
+            .on_drop(cx.listener(|this, drag: &DragBlocks, window, cx| {
+                this.push_block_undo();
+                let end = this.blocks.doc.blocks.len();
+                if this.blocks.doc.move_blocks(&drag.ids, end) {
+                    this.commit_block_document(window, cx);
+                }
+            }))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.push_block_undo();
                 let new_id = this
@@ -2458,8 +2807,6 @@ impl Editor {
             .child("+ Click to add a block, or type '/' for commands");
 
         let backlinks = self.render_backlinks(cx);
-        let slash_popover = self.render_slash_menu(cx);
-        let mention_popover = self.render_block_mention_popover(cx);
         let collapsed_or_floating = match self.effective_lens_mode() {
             Some(inline::LensMode::Collapsed) => self.render_collapsed_view(window, cx),
             Some(inline::LensMode::Floating) => self.render_floating_view(
@@ -2508,8 +2855,6 @@ impl Editor {
             )
             .when_some(block_selection_toolbar, |root, bar| root.child(bar))
             .when_some(block_menu_popover, |root, menu| root.child(menu))
-            .when_some(slash_popover, |root, menu| root.child(menu))
-            .when_some(mention_popover, |root, pop| root.child(pop))
             .when_some(collapsed_or_floating, |root, view| root.child(view))
             .into_any_element()
     }
@@ -2936,6 +3281,7 @@ impl Editor {
                             block_id: new_id,
                             query: String::new(),
                             selected: 0,
+                            start: 0,
                         });
                         this.commit_block_document(window, cx);
                     }))
@@ -3210,6 +3556,15 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let block_id = block.id;
+        if is_focused {
+            let placeholder = placeholder_for(&block.kind);
+            if self.blocks.input_placeholder != placeholder {
+                self.blocks.input_placeholder = placeholder;
+                self.blocks.active_input.update(cx, |input, cx| {
+                    input.set_placeholder(placeholder, window, cx);
+                });
+            }
+        }
         let indent_px = px(block.indent() as f32 * 22.0);
         let text_color = block.color.map_or_else(theme::ink, theme::block_text_color);
 
@@ -3315,7 +3670,8 @@ impl Editor {
                     })
                     .into_any_element()
             }
-            BlockKind::BulletedList { runs, .. } => {
+            BlockKind::BulletedList { runs, indent } => {
+                let bullet = bullet_for_depth(*indent);
                 let body = if is_focused {
                     self.render_active_text_input(
                         px(theme::TEXT_BODY),
@@ -3346,7 +3702,7 @@ impl Editor {
                             block_id,
                             runs,
                             block.color,
-                            "List item",
+                            " ",
                             false,
                             false,
                             annotations,
@@ -3368,12 +3724,13 @@ impl Editor {
                             .line_height(px(theme::LINE_HEIGHT_BODY))
                             .text_size(px(theme::TEXT_BODY))
                             .text_color(theme::ink_muted())
-                            .child("•"),
+                            .child(bullet),
                     )
                     .child(div().flex_1().min_w_0().max_w_full().child(body))
                     .into_any_element()
             }
-            BlockKind::NumberedList { runs, .. } => {
+            BlockKind::NumberedList { runs, indent } => {
+                let marker = list_marker(list_number, *indent);
                 let body = if is_focused {
                     self.render_active_text_input(
                         px(theme::TEXT_BODY),
@@ -3404,7 +3761,7 @@ impl Editor {
                             block_id,
                             runs,
                             block.color,
-                            "List item",
+                            " ",
                             false,
                             false,
                             annotations,
@@ -3426,13 +3783,28 @@ impl Editor {
                             .line_height(px(theme::LINE_HEIGHT_BODY))
                             .text_size(px(14.0))
                             .text_color(theme::ink_muted())
-                            .child(format!("{list_number}.")),
+                            .child(marker),
                     )
                     .child(div().flex_1().min_w_0().max_w_full().child(body))
                     .into_any_element()
             }
             BlockKind::Checklist { checked, runs, .. } => {
                 let is_checked = *checked;
+                // Done to-dos are struck through and dimmed (Notion, Obsidian).
+                let struck: Vec<TextRun>;
+                let runs = if is_checked {
+                    struck = runs
+                        .iter()
+                        .map(|run| {
+                            let mut run = run.clone();
+                            run.marks.strikethrough = true;
+                            run
+                        })
+                        .collect();
+                    &struck
+                } else {
+                    runs
+                };
                 let body = if is_focused {
                     self.render_active_text_input(
                         px(theme::TEXT_BODY),
@@ -3464,7 +3836,7 @@ impl Editor {
                             block_id,
                             runs,
                             block.color,
-                            "To-do",
+                            " ",
                             false,
                             false,
                             annotations,
@@ -3516,7 +3888,7 @@ impl Editor {
                             px(theme::TEXT_BODY),
                             px(theme::LINE_HEIGHT_BODY),
                             false,
-                            true,
+                            false,
                             theme::ink_secondary(),
                             annotations,
                             window,
@@ -3540,9 +3912,9 @@ impl Editor {
                                 block_id,
                                 runs,
                                 block.color,
-                                "Quote",
+                                " ",
                                 false,
-                                true,
+                                false,
                                 annotations,
                                 cx,
                             ))
@@ -3554,6 +3926,71 @@ impl Editor {
                     .border_l_3()
                     .border_color(theme::claude_warm())
                     .child(body)
+                    .into_any_element()
+            }
+            BlockKind::Callout { callout, runs } => {
+                let body = div()
+                    .w_full()
+                    .min_h(px(theme::LINE_HEIGHT_BODY))
+                    .py_0p5()
+                    .child(if is_focused {
+                        self.render_active_text_input(
+                            px(theme::TEXT_BODY),
+                            px(theme::LINE_HEIGHT_BODY),
+                            false,
+                            false,
+                            text_color,
+                            annotations,
+                            window,
+                            cx,
+                        )
+                    } else {
+                        div()
+                            .id(("blk-callout", index))
+                            .w_full()
+                            .min_h(px(theme::LINE_HEIGHT_BODY))
+                            .text_size(px(theme::TEXT_BODY))
+                            .line_height(px(theme::LINE_HEIGHT_BODY))
+                            .text_color(text_color)
+                            .cursor_text()
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, window, cx| {
+                                    this.click_block_text(block_id, event, window, cx);
+                                },
+                            ))
+                            .child(self.render_annotated_runs(
+                                block_id,
+                                runs,
+                                block.color,
+                                " ",
+                                false,
+                                false,
+                                annotations,
+                                cx,
+                            ))
+                            .into_any_element()
+                    });
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(theme::surface_subtle())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(px(theme::LINE_HEIGHT_BODY))
+                            .flex()
+                            .items_center()
+                            .text_size(px(theme::TEXT_BODY))
+                            .child(callout_icon(callout)),
+                    )
+                    .child(div().flex_1().min_w_0().child(body))
                     .into_any_element()
             }
             BlockKind::Code { language, code } => {
@@ -3630,7 +4067,28 @@ impl Editor {
                                     .text_color(theme::ink_muted())
                                     .child(lang_label),
                             )
-                            .when_some(run_btn, |hdr, btn| hdr.child(btn)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child({
+                                        let code = code.clone();
+                                        Button::new(("blk-copy", index))
+                                            .label("Copy")
+                                            .ghost()
+                                            .xsmall()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(code.clone()),
+                                                );
+                                                this.status.set_info("Code copied");
+                                                cx.notify();
+                                            }))
+                                    })
+                                    .when_some(run_btn, |hdr, btn| hdr.child(btn)),
+                            ),
                     )
                     .when_some(run_hint, |card, hint| {
                         card.child(
@@ -3774,9 +4232,29 @@ impl Editor {
             })
         };
         let floating_format_bar = self.render_inline_format_toolbar(window, cx);
+        let caret_menu = self
+            .render_slash_menu(cx)
+            .map(|menu| (menu, SLASH_MENU_MAX_HEIGHT))
+            .or_else(|| {
+                let count = self.links.as_ref().map_or(0, Vec::len) as f32;
+                self.render_block_mention_popover(cx)
+                    .map(|menu| (menu, 8.0 + count * 32.0))
+            })
+            .and_then(|(menu, height)| self.caret_popover(menu, height, window, cx));
+        let origin = self.blocks.active_input_origin.clone();
         div()
             .w_full()
             .relative()
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| origin.set(bounds.origin),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 this.blocks.pointer_down = true;
             }))
@@ -3832,6 +4310,17 @@ impl Editor {
                     cx.stop_propagation();
                 }
             }))
+            .key_context("BlockInput")
+            .on_action(
+                cx.listener(|this, _: &super::actions::BlockSelectUp, window, cx| {
+                    this.block_select_vertical(-1, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &super::actions::BlockSelectDown, window, cx| {
+                    this.block_select_vertical(1, window, cx);
+                }),
+            )
             .capture_action(cx.listener(|this, _: &SelectToStart, window, cx| {
                 // Cmd+Shift+Up moves the block (Notion); gpui-component binds it to a selection.
                 if this.move_focused_blocks(-1, window, cx) {
@@ -3889,6 +4378,7 @@ impl Editor {
                     .p_0(),
             )
             .when_some(floating_format_bar, |container, bar| container.child(bar))
+            .when_some(caret_menu, |container, menu| container.child(menu))
             .children(positions.into_iter().map(|(bounds, row)| {
                 div()
                     .absolute()
@@ -4547,6 +5037,40 @@ impl Editor {
         .into_any_element()
     }
 
+    /// Places a popover under the caret, or above it when it would not fit below (Notion).
+    fn caret_popover(
+        &self,
+        menu: AnyElement,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let caret = self.blocks.active_input.update(cx, |input, cx| {
+            let at = input.text().offset_to_offset_utf16(input.cursor());
+            input.bounds_for_range(at..at, Bounds::default(), window, cx)
+        })?;
+        let origin = self.blocks.active_input_origin.get();
+        let top = origin.y + caret.origin.y;
+        let bottom = origin.y + caret.bottom();
+        let fits_below = bottom + px(height + 12.) <= window.viewport_size().height;
+        let (corner, y) = if fits_below {
+            (Corner::TopLeft, bottom + px(4.))
+        } else {
+            (Corner::BottomLeft, top - px(4.))
+        };
+        Some(
+            deferred(
+                anchored()
+                    .anchor(corner)
+                    .position(point(origin.x + caret.origin.x, y))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu),
+            )
+            .with_priority(20)
+            .into_any_element(),
+        )
+    }
+
     fn render_slash_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.blocks.slash_menu.as_ref()?;
         let commands = menu.filtered();
@@ -4554,16 +5078,16 @@ impl Editor {
             return None;
         }
         let selected = menu.selected.min(commands.len() - 1);
+        // Child 0 is the header row.
+        self.blocks.slash_scroll.scroll_to_item(selected + 1);
 
         Some(
             div()
                 .id("slash-menu")
-                .absolute()
-                .left(px(EDITOR_PAD_X + 52.0))
-                .top(px(56.0))
                 .w(px(264.0))
-                .max_h(px(320.0))
+                .max_h(px(SLASH_MENU_MAX_HEIGHT))
                 .overflow_y_scroll()
+                .track_scroll(&self.blocks.slash_scroll)
                 .rounded(px(theme::RADIUS_LG))
                 .bg(theme::surface_elevated())
                 .border_1()
@@ -4625,9 +5149,6 @@ impl Editor {
         Some(
             div()
                 .id("block-mention-menu")
-                .absolute()
-                .left(px(EDITOR_PAD_X + 52.0))
-                .top(px(56.0))
                 .w(px(264.0))
                 .rounded(px(theme::RADIUS_LG))
                 .bg(theme::surface_elevated())
@@ -4767,6 +5288,54 @@ mod tests {
     }
 
     #[test]
+    fn list_markers_change_with_depth_like_notion() {
+        assert_eq!(list_marker(3, 0), "3.");
+        assert_eq!(list_marker(1, 1), "a.");
+        assert_eq!(list_marker(27, 1), "aa.");
+        assert_eq!(list_marker(4, 2), "iv.");
+        assert_eq!(list_marker(2, 3), "2.");
+        assert_eq!(bullet_for_depth(0), "•");
+        assert_eq!(bullet_for_depth(1), "◦");
+        assert_eq!(bullet_for_depth(4), "◦");
+        assert_eq!(
+            placeholder_for(&BlockKind::Heading {
+                level: 2,
+                runs: Vec::new()
+            }),
+            "Heading 2"
+        );
+    }
+
+    #[test]
+    fn slash_opens_at_block_start_or_after_a_space_only() {
+        assert_eq!(slash_query("/h1", 3), Some((0, "h1")));
+        assert_eq!(slash_query("hello /to", 9), Some((6, "to")));
+        assert_eq!(slash_query("and/or", 6), None);
+        assert_eq!(slash_query("see https://x", 13), None);
+        assert_eq!(slash_query("/ x", 3), None);
+        assert_eq!(
+            slash_query("/head", 3),
+            Some((0, "he")),
+            "caret bounds the query"
+        );
+    }
+
+    #[test]
+    fn slash_ranking_prefers_prefixes_and_knows_aliases() {
+        let menu = |query: &str| SlashMenuState {
+            block_id: BlockId::new(),
+            query: query.into(),
+            selected: 0,
+            start: 0,
+        };
+        assert_eq!(menu("t").filtered()[0].id, "text");
+        assert_eq!(menu("ta").filtered()[0].id, "table");
+        assert_eq!(menu("checkbox").filtered()[0].id, "todo");
+        assert_eq!(menu("hr").filtered()[0].id, "divider");
+        assert_eq!(menu("ul").filtered()[0].id, "bullet");
+    }
+
+    #[test]
     fn plain_multiline_paste_becomes_one_block_per_line() {
         let mut doc = BlockDocument::from_markdown("- before after");
         let id = doc.blocks[0].id;
@@ -4787,8 +5356,7 @@ mod tests {
         // A single formatted line pastes inline with its marks.
         let mut doc = BlockDocument::from_markdown("ab");
         let id = doc.blocks[0].id;
-        let (_, cursor) =
-            paste_markdown_blocks(&mut doc, id, 1..1, "**x**", &mut history).unwrap();
+        let (_, cursor) = paste_markdown_blocks(&mut doc, id, 1..1, "**x**", &mut history).unwrap();
         assert_eq!(doc.blocks.len(), 1);
         assert_eq!(doc.blocks[0].plain_text(), "axb");
         assert!(doc.blocks[0].runs().unwrap()[1].marks.bold);
@@ -4894,6 +5462,7 @@ mod tests {
             block_id: BlockId::new(),
             query: "todo".into(),
             selected: 0,
+            start: 0,
         };
         let results = menu.filtered();
         assert_eq!(results.len(), 1);
@@ -4903,6 +5472,7 @@ mod tests {
             block_id: BlockId::new(),
             query: "live".into(),
             selected: 0,
+            start: 0,
         };
         assert!(view_menu.filtered().iter().any(|c| c.id == "view"));
     }

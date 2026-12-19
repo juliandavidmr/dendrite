@@ -832,7 +832,8 @@ impl Editor {
                     theme::ink_muted()
                 })
                 .when(selected, |tab| {
-                    tab.bg(theme::segmented_thumb()).shadow(theme::shadow_chip())
+                    tab.bg(theme::segmented_thumb())
+                        .shadow(theme::shadow_chip())
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.set_theme(value, window, cx);
@@ -877,8 +878,16 @@ impl Editor {
                     .bg(theme::segmented_track())
                     .flex()
                     .gap_0p5()
-                    .child(option("theme-system", "System", theme::ThemePreference::System))
-                    .child(option("theme-light", "Light", theme::ThemePreference::Light))
+                    .child(option(
+                        "theme-system",
+                        "System",
+                        theme::ThemePreference::System,
+                    ))
+                    .child(option(
+                        "theme-light",
+                        "Light",
+                        theme::ThemePreference::Light,
+                    ))
                     .child(option("theme-dark", "Dark", theme::ThemePreference::Dark)),
             )
     }
