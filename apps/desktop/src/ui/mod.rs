@@ -2,12 +2,14 @@ mod code;
 mod context_menu;
 mod derived;
 pub mod icons;
+mod inline;
+mod live;
 mod settings;
 mod sidebar;
 pub mod theme;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     time::Duration,
 };
@@ -18,20 +20,21 @@ use gpui::{
     WindowControlArea, div, percentage, point, prelude::*, px, size,
 };
 use gpui_component::{
-    InteractiveElementExt as _, Sizable, StyledExt,
+    InteractiveElementExt as _, RopeExt as _, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     tooltip::Tooltip,
 };
 use notes_ai::{AiError, CompileOutcome};
 use notes_domain::{
-    AiRoutingConfig, CompiledInlineCalc, FolderId, InlineCalcKind, Note, NoteId,
-    ProactiveAnalysis, ProviderConfig, Suggestion, TaskCategory, ViewSpec,
+    AiRoutingConfig, CompiledInlineCalc, FolderId, InlineCalcKind, Note, NoteId, ProactiveAnalysis,
+    ProviderConfig, Suggestion, TaskCategory, ViewSpec,
 };
 use notes_storage::NoteCandidate;
 
 use crate::app_state::{
-    Desktop, InlineCalcSnapshot, Result, capture_line_snapshots, compiler, merged_annotations,
+    AnnotationRow, Desktop, InlineCalcSnapshot, Result, capture_line_snapshots, compiler,
+    merged_annotations,
 };
 use context_menu::{ContextMenuState, ContextMenuTarget};
 use sidebar::FolderDraftMode;
@@ -41,6 +44,25 @@ type InputEntity = Entity<InputState>;
 const EDITOR_PAD_X: f32 = 20.0;
 const EDITOR_PAD_Y: f32 = 8.0;
 const ANNOTATION_GAP_X: f32 = 12.0;
+const ANALYSIS_HISTORY_LIMIT: usize = 8;
+
+struct CachedAnnotation {
+    row: AnnotationRow,
+    utf16: usize,
+    label: String,
+}
+
+struct AnnotationCache {
+    pending: bool,
+    rows: Vec<CachedAnnotation>,
+}
+
+struct CachedAnalysis {
+    note_id: NoteId,
+    markdown: String,
+    settings: AiRoutingConfig,
+    analysis: ProactiveAnalysis,
+}
 
 struct PositionedAnnotation {
     line: usize,
@@ -94,6 +116,9 @@ pub struct Editor {
     inspector: InputEntity,
     settings: settings::Settings,
     controls: derived::Controls,
+    live: live::LiveState,
+    collapsed: bool,
+    hidden_view: bool,
     selection: Option<Range<usize>>,
     links: Option<Vec<NoteCandidate>>,
     link_range: Option<Range<usize>>,
@@ -102,6 +127,8 @@ pub struct Editor {
     ai_suggestions: Vec<Suggestion>,
     ai_inline_calcs: Vec<CompiledInlineCalc>,
     ai_calc_snapshots: InlineCalcSnapshot,
+    analysis_history: VecDeque<CachedAnalysis>,
+    annotation_cache: Option<AnnotationCache>,
     expanded_folders: HashSet<FolderId>,
     expanded_notes: HashSet<NoteId>,
     folder_draft: Option<FolderDraftMode>,
@@ -179,10 +206,9 @@ impl Editor {
         ];
         let entity = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = entity.update(cx, |editor, cx| {
-                editor.flush_editor(cx);
-            });
-            true
+            entity
+                .update(cx, |editor, cx| editor.flush_editor(cx))
+                .unwrap_or(true)
         });
         let mut editor = Self {
             state,
@@ -194,6 +220,9 @@ impl Editor {
             inspector,
             settings,
             controls: Default::default(),
+            live: Default::default(),
+            collapsed: false,
+            hidden_view: false,
             selection: None,
             links: None,
             link_range: None,
@@ -202,6 +231,8 @@ impl Editor {
             ai_suggestions: vec![],
             ai_inline_calcs: vec![],
             ai_calc_snapshots: InlineCalcSnapshot::default(),
+            analysis_history: VecDeque::new(),
+            annotation_cache: None,
             expanded_folders: HashSet::new(),
             expanded_notes: HashSet::new(),
             folder_draft: None,
@@ -263,6 +294,9 @@ impl Editor {
     }
 
     fn load_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.discard_live_changes();
+        self.collapsed = false;
+        self.hidden_view = false;
         self.cancel_save_job();
         self.dirty_save = false;
         self.cancel_job();
@@ -272,6 +306,8 @@ impl Editor {
         self.ai_suggestions.clear();
         self.ai_inline_calcs.clear();
         self.ai_calc_snapshots = InlineCalcSnapshot::default();
+        self.analysis_history.clear();
+        self.annotation_cache = None;
         self.last_suggested = None;
         self.links = None;
         self.link_range = None;
@@ -287,13 +323,10 @@ impl Editor {
             .as_ref()
             .map(|note| note.markdown.clone())
             .unwrap_or_default();
-        if let Some(note) = self.state.note.as_ref()
-            && let Ok(Some(analysis)) = self.state.load_ai_cache(note.id, &note.markdown)
+        if let Some(note_id) = self.state.note.as_ref().map(|note| note.id)
+            && let Ok(Some(analysis)) = self.state.load_ai_cache(note_id, &text)
         {
-            self.ai_calc_snapshots = capture_line_snapshots(&note.markdown, &analysis.inline_calcs);
-            self.ai_inline_calcs = analysis.inline_calcs;
-            self.ai_suggestions = analysis.suggestions;
-            self.last_suggested = Some((note.id, note.markdown.clone()));
+            self.remember_analysis(note_id, text.clone(), analysis);
         }
         self.input.update(cx, |input, cx| {
             input.set_value(text, window, cx);
@@ -314,10 +347,8 @@ impl Editor {
             executor.timer(Duration::from_millis(350)).await;
             let _ = this.update_in(cx, |editor, _, cx| {
                 editor.save_job = None;
-                if editor.dirty_save {
-                    editor.flush_editor(cx);
-                    cx.notify();
-                }
+                editor.flush_editor(cx);
+                cx.notify();
             });
         }));
     }
@@ -333,6 +364,54 @@ impl Editor {
         self.suggest_busy = false;
     }
 
+    fn install_analysis(&mut self, markdown: &str, analysis: ProactiveAnalysis) {
+        self.ai_calc_snapshots = capture_line_snapshots(markdown, &analysis.inline_calcs);
+        self.ai_inline_calcs = analysis.inline_calcs;
+        self.ai_suggestions = analysis.suggestions;
+        self.annotation_cache = None;
+        self.annotations_dirty = true;
+    }
+
+    fn remember_analysis(
+        &mut self,
+        note_id: NoteId,
+        markdown: String,
+        analysis: ProactiveAnalysis,
+    ) {
+        self.install_analysis(&markdown, analysis.clone());
+        self.last_suggested = Some((note_id, markdown.clone()));
+        let settings = self.state.settings.clone();
+        self.analysis_history.retain(|entry| {
+            entry.note_id != note_id || entry.markdown != markdown || entry.settings != settings
+        });
+        self.analysis_history.push_front(CachedAnalysis {
+            note_id,
+            markdown,
+            settings,
+            analysis,
+        });
+        self.analysis_history.truncate(ANALYSIS_HISTORY_LIMIT);
+    }
+
+    fn restore_analysis(&mut self) {
+        let Some(note) = self.state.note.as_ref() else {
+            return;
+        };
+        if let Some(entry) = self.analysis_history.iter().find(|entry| {
+            entry.note_id == note.id
+                && entry.markdown == note.markdown
+                && entry.settings == self.state.settings
+        }) {
+            let (id, markdown, analysis) = (
+                entry.note_id,
+                entry.markdown.clone(),
+                entry.analysis.clone(),
+            );
+            self.install_analysis(&markdown, analysis);
+            self.last_suggested = Some((id, markdown));
+        }
+    }
+
     pub(super) fn schedule_proactive_suggest(
         &mut self,
         window: &mut Window,
@@ -343,14 +422,7 @@ impl Editor {
             self.state.note.as_ref(),
             self.last_suggested.as_ref(),
         ) {
-            let already_suggested = self.state.note.as_ref().is_some_and(|note| {
-                self.last_suggested
-                    .as_ref()
-                    .is_some_and(|(id, md)| *id == note.id && md == &note.markdown)
-            });
-            if !already_suggested {
-                self.cancel_suggest_job();
-            }
+            self.cancel_suggest_job();
             return;
         }
         let Some(note) = self.state.note.clone() else {
@@ -366,48 +438,49 @@ impl Editor {
             executor.timer(Duration::from_millis(debounce_ms)).await;
             let still_current = this
                 .update_in(cx, |editor, _, cx| {
-                    let matches = editor
-                        .state
-                        .note
-                        .as_ref()
-                        .is_some_and(|n| n.id == note_id && n.markdown == note_markdown);
+                    let matches = editor.state.settings == settings
+                        && job_source_matches(
+                            editor.state.note.as_ref(),
+                            &editor.input.read(cx).value(),
+                            note_id,
+                            &note_markdown,
+                        );
                     if matches {
                         editor.suggest_busy = true;
-                        cx.notify();
+                    } else {
+                        editor.suggest_job = None;
                     }
+                    cx.notify();
                     matches
                 })
                 .unwrap_or(false);
             if !still_current {
                 return;
             }
+            let job_settings = settings.clone();
             let result = executor
-                .spawn(async move { run_job(settings, &note, Job::Analyze(None)) })
+                .spawn(async move { run_job(job_settings, &note, Job::Analyze(None)) })
                 .await;
             let _ = this.update_in(cx, |editor, _, cx| {
                 editor.suggest_busy = false;
                 editor.suggest_job = None;
-                let matches = editor
-                    .state
-                    .note
-                    .as_ref()
-                    .is_some_and(|n| n.id == note_id && n.markdown == note_markdown);
+                let matches = editor.state.settings == settings
+                    && job_source_matches(
+                        editor.state.note.as_ref(),
+                        &editor.input.read(cx).value(),
+                        note_id,
+                        &note_markdown,
+                    );
                 if matches {
                     match result {
                         Ok(JobResult::Analysis(analysis)) => {
                             let _ = editor
                                 .state
                                 .save_ai_cache(note_id, &note_markdown, &analysis);
-                            editor.ai_calc_snapshots =
-                                capture_line_snapshots(&note_markdown, &analysis.inline_calcs);
-                            editor.ai_suggestions = analysis.suggestions;
-                            editor.ai_inline_calcs = analysis.inline_calcs;
-                            editor.annotations_dirty = true;
-                            editor.last_suggested = Some((note_id, note_markdown));
+                            editor.remember_analysis(note_id, note_markdown, analysis);
                         }
                         Err(error) => {
                             editor.status = format!("AI: {error}").into();
-                            editor.last_suggested = Some((note_id, note_markdown));
                         }
                         Ok(_) => {}
                     }
@@ -431,10 +504,8 @@ impl Editor {
             self.link_range = None;
             self.mention_selected = 0;
         }
-        if self.selection != range {
-            self.selection = range;
-            cx.notify();
-        }
+        self.selection = range;
+        cx.notify();
     }
 
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -443,13 +514,16 @@ impl Editor {
         if note.markdown == text.as_ref() {
             return;
         }
+        self.discard_live_changes();
         self.cancel_job();
         self.cancel_suggest_job();
         self.code_output.clear();
         self.ai_suggestions.clear();
+        self.annotation_cache = None;
         self.annotations_dirty = true;
         let result = self.state.stage_edit(text.to_string());
         if report(&mut self.status, result, "Unsaved…").is_some() {
+            self.restore_analysis();
             self.dirty_save = true;
             self.schedule_save(window, cx);
             let cursor = self.input.read(cx).cursor();
@@ -471,6 +545,9 @@ impl Editor {
 
     pub(super) fn flush_editor(&mut self, cx: &App) -> bool {
         self.cancel_save_job();
+        if report(&mut self.status, self.state.flush_controls(), "").is_none() {
+            return false;
+        }
         let text = self.input.read(cx).value();
         let text_changed = self
             .state
@@ -486,6 +563,14 @@ impl Editor {
             .is_none()
         {
             return false;
+        }
+        if text_changed {
+            self.cancel_job();
+            self.cancel_suggest_job();
+            self.ai_suggestions.clear();
+            self.annotation_cache = None;
+            self.annotations_dirty = true;
+            self.restore_analysis();
         }
         if self.dirty_save || self.state.is_dirty() {
             let ok = report(&mut self.status, self.state.flush_edit(), "Saved locally").is_some();
@@ -533,7 +618,7 @@ impl Editor {
 
     pub(super) fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let intent = self.ask.read(cx).value().trim().to_owned();
-        if intent.is_empty() || !self.flush_editor(cx) {
+        if self.is_scenario() || intent.is_empty() || !self.flush_editor(cx) {
             return;
         }
         if let Some(candidates) =
@@ -591,6 +676,10 @@ impl Editor {
         let note_id = note.id;
         let note_markdown = note.markdown.clone();
         self.cancel_job();
+        let selected_analysis = matches!(job, Job::Analyze(Some(_)));
+        if matches!(job, Job::Analyze(_)) {
+            self.cancel_suggest_job();
+        }
         self.busy = true;
         let settings = self.state.settings.clone();
         let executor = cx.background_executor().clone();
@@ -598,17 +687,33 @@ impl Editor {
             if matches!(job, Job::Revise { debounce: true, .. }) {
                 executor.timer(Duration::from_millis(600)).await;
             }
+            let job_settings = settings.clone();
             let result = executor
-                .spawn(async move { run_job(settings, &note, job) })
+                .spawn(async move { run_job(job_settings, &note, job) })
                 .await;
             let _ = this.update_in(cx, |editor, _, cx| {
                 editor.busy = false;
+                editor.job = None;
+                if editor.state.settings != settings
+                    || !job_source_matches(
+                        editor.state.note.as_ref(),
+                        &editor.input.read(cx).value(),
+                        note_id,
+                        &note_markdown,
+                    )
+                {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(JobResult::View(view)) => {
                         if report(&mut editor.status, editor.state.install(*view), "").is_some() {
                             editor.inspecting = false;
                             editor.controls.clear();
-                            editor.views_panel = true;
+                            editor.discard_live_changes();
+                            editor.hidden_view = false;
+                            editor.collapsed = false;
+                            editor.views_panel = false;
                             editor.annotations_dirty = true;
                         }
                     }
@@ -621,27 +726,13 @@ impl Editor {
                         if analysis.suggestions.is_empty() && analysis.inline_calcs.is_empty() {
                             editor.status = "No additional suggestions".into();
                         }
-                        let _ = editor
-                            .state
-                            .save_ai_cache(note_id, &note_markdown, &analysis);
-                        let current_text = editor
-                            .state
-                            .note
-                            .as_ref()
-                            .map(|note| note.markdown.as_str())
-                            .unwrap_or("");
-                        editor.ai_calc_snapshots =
-                            capture_line_snapshots(current_text, &analysis.inline_calcs);
-                        editor.ai_suggestions = analysis.suggestions;
-                        editor.ai_inline_calcs = analysis.inline_calcs;
-                        editor.annotations_dirty = true;
-                        if editor
-                            .state
-                            .note
-                            .as_ref()
-                            .is_some_and(|n| n.id == note_id && n.markdown == note_markdown)
-                        {
-                            editor.last_suggested = Some((note_id, note_markdown));
+                        if selected_analysis {
+                            editor.install_analysis(&note_markdown, analysis);
+                        } else {
+                            let _ = editor
+                                .state
+                                .save_ai_cache(note_id, &note_markdown, &analysis);
+                            editor.remember_analysis(note_id, note_markdown, analysis);
                         }
                     }
                     Err(error) => {
@@ -755,14 +846,31 @@ impl Editor {
             .as_ref()
             .is_some_and(|n| n.folder_id.is_some() || n.parent_note_id.is_some());
 
-        let text = self.input.read(cx).value();
         let ai_pending = self.suggest_job.is_some() || self.suggest_busy || self.busy;
-        let inline_annotations = merged_annotations(
-            &text,
-            &self.ai_inline_calcs,
-            &self.ai_calc_snapshots,
-            ai_pending,
-        );
+        if self
+            .annotation_cache
+            .as_ref()
+            .is_none_or(|cache| cache.pending != ai_pending)
+        {
+            let text = self
+                .state
+                .note
+                .as_ref()
+                .map_or("", |note| note.markdown.as_str());
+            self.annotation_cache = Some(AnnotationCache {
+                pending: ai_pending,
+                rows: cache_annotation_offsets(
+                    text,
+                    merged_annotations(
+                        text,
+                        &self.ai_inline_calcs,
+                        &self.ai_calc_snapshots,
+                        ai_pending,
+                    ),
+                ),
+            });
+        }
+        let inline_annotations = &self.annotation_cache.as_ref().unwrap().rows;
         let cycle = self.state.cycles.first().map(|cycle| {
             let labels = cycle
                 .path
@@ -854,27 +962,26 @@ impl Editor {
                                 .px_0()
                                 .rounded(px(theme::RADIUS_MD))
                                 .tooltip("Settings")
-                                .child(icons::icon_sized(
-                                    icons::SETTINGS,
-                                    15.0,
-                                    theme::ink_muted(),
-                                ))
+                                .child(icons::icon_sized(icons::SETTINGS, 15.0, theme::ink_muted()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_settings(window, cx)
                                 })),
                         )
                     })
-                    .when(!self.show_settings && !active_note_path.is_empty(), |left| {
-                        left.child(
-                            div()
-                                .min_w_0()
-                                .text_size(px(12.5))
-                                .text_color(theme::ink_muted())
-                                .whitespace_nowrap()
-                                .truncate()
-                                .child(active_note_path),
-                        )
-                    }),
+                    .when(
+                        !self.show_settings && !active_note_path.is_empty(),
+                        |left| {
+                            left.child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .text_color(theme::ink_muted())
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .child(active_note_path),
+                            )
+                        },
+                    ),
             )
             .child(
                 div()
@@ -950,7 +1057,8 @@ impl Editor {
                                         this.views_panel = !this.views_panel;
                                         this.annotations_dirty = true;
                                         if this.views_panel {
-                                            this.ask.update(cx, |input, cx| input.focus(window, cx));
+                                            this.ask
+                                                .update(cx, |input, cx| input.focus(window, cx));
                                         }
                                         cx.notify();
                                     })),
@@ -1068,7 +1176,7 @@ impl Editor {
             );
         }
 
-        if (!inline_annotations.is_empty() || self.links.is_some()) && self.annotations_dirty {
+        if self.annotations_dirty {
             self.annotations_dirty = false;
             let entity = cx.entity().downgrade();
             window.on_next_frame(move |_, cx| {
@@ -1087,31 +1195,28 @@ impl Editor {
                 };
                 let visible_top = origin_bounds.origin.y;
                 inline_annotations
-                    .into_iter()
-                    .filter_map(|row| {
-                        let utf16 = utf8_to_utf16_offset(&text, row.anchor_byte);
-                        let bounds =
-                            input.bounds_for_range(utf16..utf16, Bounds::default(), window, cx)?;
+                    .iter()
+                    .filter_map(|CachedAnnotation { row, utf16, label }| {
+                        let bounds = input.bounds_for_range(
+                            *utf16..*utf16,
+                            Bounds::default(),
+                            window,
+                            cx,
+                        )?;
                         if bounds.origin.x <= px(0.) {
                             return None;
                         }
                         let top = px(EDITOR_PAD_Y) + (bounds.origin.y - visible_top);
                         let left = px(EDITOR_PAD_X) + bounds.origin.x + px(ANNOTATION_GAP_X);
-                        let label = format_annotation_label(
-                            row.kind,
-                            &row.display,
-                            row.ends_with_equals,
-                            row.is_loading,
-                        );
                         Some(PositionedAnnotation {
                             line: row.line,
                             left,
                             top,
                             height: bounds.size.height,
                             kind: row.kind,
-                            label,
-                            expression: row.expression,
-                            display: row.display,
+                            label: label.clone(),
+                            expression: row.expression.clone(),
+                            display: row.display.clone(),
                             is_error: row.is_error,
                             is_ai: row.is_ai,
                             is_loading: row.is_loading,
@@ -1121,35 +1226,37 @@ impl Editor {
             })
         };
 
-        let mention_anchor = self
-            .links
-            .as_ref()
-            .zip(self.link_range.as_ref())
-            .and_then(|(_, range)| {
-                self.input.update(cx, |input, cx| {
-                    let origin_bounds =
-                        input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
-                    let utf16_start = utf8_to_utf16_offset(&text, range.start);
-                    let bounds = input.bounds_for_range(
-                        utf16_start..utf16_start,
-                        Bounds::default(),
-                        window,
-                        cx,
-                    )?;
-                    let visible_top = origin_bounds.origin.y;
-                    let line_top = px(EDITOR_PAD_Y) + (bounds.origin.y - visible_top);
-                    let below_top = line_top + bounds.size.height + px(6.);
-                    let editor_height = window.viewport_size().height - px(theme::TOP_BAR_HEIGHT + 24.);
-                    let top = if below_top + px(220.) > editor_height && line_top > px(220.) {
-                        line_top - px(226.)
-                    } else {
-                        below_top
-                    };
-                    let max_left = (editor_width - px(296.0)).max(px(EDITOR_PAD_X));
-                    let left = (px(EDITOR_PAD_X) + bounds.origin.x).clamp(px(EDITOR_PAD_X), max_left);
-                    Some((left, top))
-                })
-            });
+        let mention_anchor =
+            self.links
+                .as_ref()
+                .zip(self.link_range.as_ref())
+                .and_then(|(_, range)| {
+                    self.input.update(cx, |input, cx| {
+                        let origin_bounds =
+                            input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
+                        let utf16_start = input.text().offset_to_offset_utf16(range.start);
+                        let bounds = input.bounds_for_range(
+                            utf16_start..utf16_start,
+                            Bounds::default(),
+                            window,
+                            cx,
+                        )?;
+                        let visible_top = origin_bounds.origin.y;
+                        let line_top = px(EDITOR_PAD_Y) + (bounds.origin.y - visible_top);
+                        let below_top = line_top + bounds.size.height + px(6.);
+                        let editor_height =
+                            window.viewport_size().height - px(theme::TOP_BAR_HEIGHT + 24.);
+                        let top = if below_top + px(220.) > editor_height && line_top > px(220.) {
+                            line_top - px(226.)
+                        } else {
+                            below_top
+                        };
+                        let max_left = (editor_width - px(296.0)).max(px(EDITOR_PAD_X));
+                        let left =
+                            (px(EDITOR_PAD_X) + bounds.origin.x).clamp(px(EDITOR_PAD_X), max_left);
+                        Some((left, top))
+                    })
+                });
 
         if let Some(target_line) = self.inspected_annotation
             && positioned_annotations
@@ -1197,436 +1304,449 @@ impl Editor {
             (left, top, rows)
         });
 
-        let mut canvas = div()
-            .id("writing-canvas")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            // Full-width borderless editor canvas
-            .child(
-                div()
-                    .id("markdown")
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                            .capture_key_down(cx.listener(
-                                |this, event: &KeyDownEvent, window, cx| {
-                                    let Some(links) = this.links.as_ref() else {
-                                        return;
-                                    };
-                                    match event.keystroke.key.as_str() {
-                                        "down" => {
-                                            if !links.is_empty() {
-                                                this.mention_selected =
-                                                    (this.mention_selected + 1) % links.len();
-                                            }
-                                            cx.stop_propagation();
-                                            window.prevent_default();
-                                            cx.notify();
-                                        }
-                                        "up" => {
-                                            if !links.is_empty() {
-                                                this.mention_selected = if this.mention_selected == 0
-                                                {
-                                                    links.len() - 1
-                                                } else {
-                                                    this.mention_selected - 1
-                                                };
-                                            }
-                                            cx.stop_propagation();
-                                            window.prevent_default();
-                                            cx.notify();
-                                        }
-                                        "enter" | "tab" => {
-                                            if let Some(candidate) = links
-                                                .get(this.mention_selected)
-                                                .or_else(|| links.first())
-                                                .cloned()
-                                            {
-                                                cx.stop_propagation();
-                                                window.prevent_default();
-                                                this.choose_link(candidate, window, cx);
-                                            }
-                                        }
-                                        "escape" => {
-                                            this.links = None;
-                                            this.link_range = None;
-                                            this.mention_selected = 0;
-                                            cx.stop_propagation();
-                                            window.prevent_default();
-                                            cx.notify();
-                                        }
-                                        _ => {}
+        let micro = self.render_numeric_overlay(editor_width, &positioned_annotations, window, cx);
+        let live_card = self.render_inline_view(window, cx);
+        // Keep a short document's card directly after its last line, not at the window edge.
+        let content_height = live_card.as_ref().and_then(|_| {
+            self.input.update(cx, |input, cx| {
+                let end = input.text().len_utf16();
+                let last = input.bounds_for_range(end..end, Bounds::default(), window, cx)?;
+                let first = input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
+                let height = last.origin.y - first.origin.y + last.size.height;
+                let rows = input.text().offset_to_point(input.text().len()).row + 1;
+                // Offscreen ranges may return the layout origin.
+                (last.origin.x > px(0.) && height >= last.size.height * rows as f32)
+                    .then_some(height + px(2. * EDITOR_PAD_Y + 8.))
+            })
+        });
+        let mut canvas =
+            div()
+                .id("writing-canvas")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                // Full-width borderless editor canvas
+                .child(
+                    div()
+                        .id("markdown")
+                        .relative()
+                        .flex_1()
+                        .when_some(content_height, |editor, h| editor.max_h(h))
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            let Some(links) = this.links.as_ref() else {
+                                return;
+                            };
+                            match event.keystroke.key.as_str() {
+                                "down" => {
+                                    if !links.is_empty() {
+                                        this.mention_selected =
+                                            (this.mention_selected + 1) % links.len();
                                     }
-                                },
-                            ))
-                            .on_key_up(
-                                cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    let mut changed = false;
-                                    if this.inspected_annotation.take().is_some() {
-                                        changed = true;
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                    cx.notify();
+                                }
+                                "up" => {
+                                    if !links.is_empty() {
+                                        this.mention_selected = if this.mention_selected == 0 {
+                                            links.len() - 1
+                                        } else {
+                                            this.mention_selected - 1
+                                        };
                                     }
-                                    if this.links.take().is_some() {
-                                        this.link_range = None;
-                                        this.mention_selected = 0;
-                                        changed = true;
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                    cx.notify();
+                                }
+                                "enter" | "tab" => {
+                                    if let Some(candidate) = links
+                                        .get(this.mention_selected)
+                                        .or_else(|| links.first())
+                                        .cloned()
+                                    {
+                                        cx.stop_propagation();
+                                        window.prevent_default();
+                                        this.choose_link(candidate, window, cx);
                                     }
-                                    if changed {
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
-                            )
-                            .on_scroll_wheel(cx.listener(|this, _, _, cx| {
-                                this.annotations_dirty = true;
-                                cx.notify();
-                            }))
-                            .child(
-                                Input::new(&self.input)
-                                    .appearance(false)
-                                    .h_full()
-                                    .px(px(EDITOR_PAD_X))
-                                    .py(px(EDITOR_PAD_Y)),
-                            )
-                            .when(!positioned_annotations.is_empty(), |editor_wrap| {
-                                let inspected_line = self.inspected_annotation;
-                                editor_wrap.child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .overflow_hidden()
-                                        .children(positioned_annotations.into_iter().enumerate().map(
-                                            |(idx, pill)| {
-                                                let is_loading = pill.is_loading;
-                                                let is_inspected =
-                                                    !is_loading && inspected_line == Some(pill.line);
-                                                let line = pill.line;
-                                                let (bg, fg, border) = if is_loading {
-                                                    (
-                                                        theme::surface_subtle(),
-                                                        theme::ink_muted(),
-                                                        theme::border_subtle(),
-                                                    )
-                                                } else if pill.is_error
-                                                    || pill.kind == InlineCalcKind::Notice
-                                                {
-                                                    (
-                                                        theme::tint_danger(),
-                                                        theme::danger(),
-                                                        theme::danger().opacity(0.28),
-                                                    )
-                                                } else {
-                                                    (
-                                                        theme::tint_warm(),
-                                                        theme::claude_warm(),
-                                                        theme::tint_warm_border(),
-                                                    )
-                                                };
-                                                div()
-                                                    .absolute()
-                                                    .left(pill.left)
-                                                    .top(pill.top)
-                                                    .h(pill.height)
-                                                    .flex()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .id(("ann-pill", idx))
-                                                            .h(px(19.))
-                                                            .flex()
-                                                            .items_center()
-                                                            .bg(bg)
-                                                            .border_1()
-                                                            .border_color(if is_inspected {
-                                                                theme::claude_warm()
-                                                            } else {
-                                                                border
-                                                            })
-                                                            .when(is_loading, |s| s.font_normal())
-                                                            .when(!is_loading, |s| {
-                                                                s.cursor_pointer()
-                                                                    .font_medium()
-                                                                    .hover(|s| {
-                                                                        s.border_color(
-                                                                            theme::claude_warm(),
-                                                                        )
-                                                                    })
-                                                            })
-                                                            .rounded(px(theme::RADIUS_SM))
-                                                            .px(px(6.))
-                                                            .text_size(px(11.))
-                                                            .line_height(px(11.))
-                                                            .text_color(fg)
-                                                            .whitespace_nowrap()
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    if is_loading {
-                                                                        return;
-                                                                    }
-                                                                    if this.inspected_annotation
-                                                                        == Some(line)
-                                                                    {
-                                                                        this.inspected_annotation =
-                                                                            None;
-                                                                    } else {
-                                                                        this.inspected_annotation =
-                                                                            Some(line);
-                                                                    }
-                                                                    cx.notify();
-                                                                }),
-                                                            )
-                                                            .child(pill.label),
-                                                    )
-                                            },
-                                        ))
-                                        .when_some(
-                                            inspected_popover,
-                                            |overlay,
-                                             (
-                                                left,
-                                                top,
-                                                kind,
-                                                expression,
-                                                display,
-                                                is_error,
-                                                is_ai,
-                                            )| {
-                                                overlay.child(
-                                                    div()
-                                                        .id("formula-inspector")
-                                                        .absolute()
-                                                        .left(left)
-                                                        .top(top)
-                                                        .max_w(px(360.))
-                                                        .bg(theme::surface_elevated())
-                                                        .border_1()
-                                                        .border_color(theme::border_card())
-                                                        .rounded(px(theme::RADIUS_LG))
-                                                        .shadow(theme::shadow_popover())
-                                                        .p_3()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_1p5()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            |_, _, cx| cx.stop_propagation(),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap_3()
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(
-                                                                            theme::ink_muted(),
-                                                                        )
-                                                                        .child(
-                                                                            annotation_inspector_title(
-                                                                                kind, is_ai,
-                                                                            ),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    Button::new(
-                                                                        "close-formula-inspector",
-                                                                    )
-                                                                    .label("Close")
-                                                                    .ghost()
-                                                                    .xsmall()
-                                                                    .compact()
-                                                                    .on_click(cx.listener(
-                                                                        |this, _, _, cx| {
-                                                                            this.inspected_annotation =
-                                                                                None;
-                                                                            cx.notify();
-                                                                        },
-                                                                    )),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_sm()
-                                                                .font_medium()
-                                                                .text_color(theme::ink())
-                                                                .child(expression),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_sm()
-                                                                .font_semibold()
-                                                                .text_color(
-                                                                    if is_error
-                                                                        || kind
-                                                                            == InlineCalcKind::Notice
-                                                                    {
-                                                                        theme::danger()
-                                                                    } else {
-                                                                        theme::claude_warm()
-                                                                    },
-                                                                )
-                                                                .child(display),
-                                                        ),
+                                }
+                                "escape" => {
+                                    this.links = None;
+                                    this.link_range = None;
+                                    this.mention_selected = 0;
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                    cx.notify();
+                                }
+                                _ => {}
+                            }
+                        }))
+                        .on_key_up(
+                            cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                let mut changed = false;
+                                if this.inspected_annotation.take().is_some() {
+                                    changed = true;
+                                }
+                                if this.links.take().is_some() {
+                                    this.link_range = None;
+                                    this.mention_selected = 0;
+                                    changed = true;
+                                }
+                                if changed {
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
+                        )
+                        .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                            this.annotations_dirty = true;
+                            cx.notify();
+                        }))
+                        .child(
+                            Input::new(&self.input)
+                                .appearance(false)
+                                .h_full()
+                                .px(px(EDITOR_PAD_X))
+                                .py(px(EDITOR_PAD_Y)),
+                        )
+                        .when(!positioned_annotations.is_empty(), |editor_wrap| {
+                            let inspected_line = self.inspected_annotation;
+                            editor_wrap.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .overflow_hidden()
+                                    .children(positioned_annotations.into_iter().enumerate().map(
+                                        |(idx, pill)| {
+                                            let is_loading = pill.is_loading;
+                                            let is_inspected =
+                                                !is_loading && inspected_line == Some(pill.line);
+                                            let line = pill.line;
+                                            let (bg, fg, border) = if is_loading {
+                                                (
+                                                    theme::surface_subtle(),
+                                                    theme::ink_muted(),
+                                                    theme::border_subtle(),
                                                 )
-                                            },
-                                        ),
-                                )
-                            })
-                            // Floating inline @ mention picker popover
-                            .when_some(mention_popover, |editor_wrap, (left, top, rows)| {
-                                editor_wrap.child(
-                                    div()
-                                        .id("mention-popover")
-                                        .absolute()
-                                        .left(left)
-                                        .top(top)
-                                        .w(px(284.))
-                                        .max_h(px(240.))
-                                        .bg(theme::surface_elevated())
-                                        .border_1()
-                                        .border_color(theme::border_card())
-                                        .rounded(px(theme::RADIUS_LG))
-                                        .shadow(theme::shadow_popover())
-                                        .p_1p5()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .child(
+                                            } else if pill.is_error
+                                                || pill.kind == InlineCalcKind::Notice
+                                            {
+                                                (
+                                                    theme::tint_danger(),
+                                                    theme::danger(),
+                                                    theme::danger().opacity(0.28),
+                                                )
+                                            } else {
+                                                (
+                                                    theme::tint_warm(),
+                                                    theme::claude_warm(),
+                                                    theme::tint_warm_border(),
+                                                )
+                                            };
                                             div()
-                                                .px_2()
-                                                .py_1()
+                                                .absolute()
+                                                .left(pill.left)
+                                                .top(pill.top)
+                                                .h(pill.height)
                                                 .flex()
                                                 .items_center()
-                                                .justify_between()
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.5))
-                                                        .font_medium()
-                                                        .text_color(theme::ink_muted())
-                                                        .child("Link note"),
+                                                        .id(("ann-pill", idx))
+                                                        .h(px(19.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .bg(bg)
+                                                        .border_1()
+                                                        .border_color(if is_inspected {
+                                                            theme::claude_warm()
+                                                        } else {
+                                                            border
+                                                        })
+                                                        .when(is_loading, |s| s.font_normal())
+                                                        .when(!is_loading, |s| {
+                                                            s.cursor_pointer().font_medium().hover(
+                                                                |s| {
+                                                                    s.border_color(
+                                                                        theme::claude_warm(),
+                                                                    )
+                                                                },
+                                                            )
+                                                        })
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .px(px(6.))
+                                                        .text_size(px(11.))
+                                                        .line_height(px(11.))
+                                                        .text_color(fg)
+                                                        .whitespace_nowrap()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if is_loading {
+                                                                    return;
+                                                                }
+                                                                if this.inspected_annotation
+                                                                    == Some(line)
+                                                                {
+                                                                    this.inspected_annotation =
+                                                                        None;
+                                                                } else {
+                                                                    this.inspected_annotation =
+                                                                        Some(line);
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(pill.label),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(10.5))
-                                                        .text_color(theme::ink_subtle())
-                                                        .child("Enter to select"),
-                                                ),
-                                        )
-                                        .when(rows.is_empty(), |pop| {
-                                            pop.child(
+                                        },
+                                    ))
+                                    .when_some(
+                                        inspected_popover,
+                                        |overlay,
+                                         (
+                                            left,
+                                            top,
+                                            kind,
+                                            expression,
+                                            display,
+                                            is_error,
+                                            is_ai,
+                                        )| {
+                                            overlay.child(
                                                 div()
-                                                    .px_2()
-                                                    .py_2()
-                                                    .text_size(px(12.5))
-                                                    .text_color(theme::ink_muted())
-                                                    .child("No matching notes"),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .id("mention-list")
-                                                .overflow_y_scroll()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_0p5()
-                                                .children(rows.into_iter().map(
-                                                    |(idx, is_selected, candidate, folder)| {
-                                                        let title = candidate.title.clone();
+                                                    .id("formula-inspector")
+                                                    .absolute()
+                                                    .left(left)
+                                                    .top(top)
+                                                    .max_w(px(360.))
+                                                    .bg(theme::surface_elevated())
+                                                    .border_1()
+                                                    .border_color(theme::border_card())
+                                                    .rounded(px(theme::RADIUS_LG))
+                                                    .shadow(theme::shadow_popover())
+                                                    .p_3()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .child(
                                                         div()
-                                                            .id(SharedString::from(format!(
-                                                                "link-{}-{}",
-                                                                idx, candidate.id.0
-                                                            )))
-                                                            .h(px(30.))
-                                                            .px_2()
-                                                            .rounded(px(theme::RADIUS_SM))
-                                                            .cursor_pointer()
                                                             .flex()
                                                             .items_center()
                                                             .justify_between()
-                                                            .gap_2()
-                                                            .when(is_selected, |row| {
-                                                                row.bg(theme::sidebar_active())
-                                                            })
-                                                            .when(!is_selected, |row| {
-                                                                row.hover(|s| {
-                                                                    s.bg(theme::sidebar_hover())
-                                                                })
-                                                            })
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(
-                                                                    move |this, _, window, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.choose_link(
-                                                                            candidate.clone(),
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                ),
-                                                            )
+                                                            .gap_3()
                                                             .child(
                                                                 div()
-                                                                    .min_w_0()
-                                                                    .flex_1()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap_1p5()
-                                                                    .child(icons::icon_sized(
-                                                                        icons::FILE_TEXT,
-                                                                        13.0,
-                                                                        theme::ink_muted(),
-                                                                    ))
+                                                                    .text_xs()
+                                                                    .text_color(theme::ink_muted())
                                                                     .child(
-                                                                        div()
-                                                                            .min_w_0()
-                                                                            .text_size(px(13.))
-                                                                            .text_color(theme::ink())
-                                                                            .whitespace_nowrap()
-                                                                            .truncate()
-                                                                            .child(title),
+                                                                        annotation_inspector_title(
+                                                                            kind, is_ai,
+                                                                        ),
                                                                     ),
                                                             )
-                                                            .when_some(folder, |row, fname| {
-                                                                row.child(
+                                                            .child(
+                                                                Button::new(
+                                                                    "close-formula-inspector",
+                                                                )
+                                                                .label("Close")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .compact()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.inspected_annotation =
+                                                                            None;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_medium()
+                                                            .text_color(theme::ink())
+                                                            .child(expression),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_semibold()
+                                                            .text_color(
+                                                                if is_error
+                                                                    || kind
+                                                                        == InlineCalcKind::Notice
+                                                                {
+                                                                    theme::danger()
+                                                                } else {
+                                                                    theme::claude_warm()
+                                                                },
+                                                            )
+                                                            .child(display),
+                                                    ),
+                                            )
+                                        },
+                                    ),
+                            )
+                        })
+                        // Floating inline @ mention picker popover
+                        .when_some(micro, |wrap, overlay| wrap.child(overlay))
+                        .when_some(mention_popover, |editor_wrap, (left, top, rows)| {
+                            editor_wrap.child(
+                                div()
+                                    .id("mention-popover")
+                                    .absolute()
+                                    .left(left)
+                                    .top(top)
+                                    .w(px(284.))
+                                    .max_h(px(240.))
+                                    .bg(theme::surface_elevated())
+                                    .border_1()
+                                    .border_color(theme::border_card())
+                                    .rounded(px(theme::RADIUS_LG))
+                                    .shadow(theme::shadow_popover())
+                                    .p_1p5()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_medium()
+                                                    .text_color(theme::ink_muted())
+                                                    .child("Link note"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::ink_subtle())
+                                                    .child("Enter to select"),
+                                            ),
+                                    )
+                                    .when(rows.is_empty(), |pop| {
+                                        pop.child(
+                                            div()
+                                                .px_2()
+                                                .py_2()
+                                                .text_size(px(12.5))
+                                                .text_color(theme::ink_muted())
+                                                .child("No matching notes"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("mention-list")
+                                            .overflow_y_scroll()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .children(rows.into_iter().map(
+                                                |(idx, is_selected, candidate, folder)| {
+                                                    let title = candidate.title.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "link-{}-{}",
+                                                            idx, candidate.id.0
+                                                        )))
+                                                        .h(px(30.))
+                                                        .px_2()
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .when(is_selected, |row| {
+                                                            row.bg(theme::sidebar_active())
+                                                        })
+                                                        .when(!is_selected, |row| {
+                                                            row.hover(|s| {
+                                                                s.bg(theme::sidebar_hover())
+                                                            })
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.choose_link(
+                                                                        candidate.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .flex_1()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .child(icons::icon_sized(
+                                                                    icons::FILE_TEXT,
+                                                                    13.0,
+                                                                    theme::ink_muted(),
+                                                                ))
+                                                                .child(
                                                                     div()
-                                                                        .flex_shrink_0()
-                                                                        .max_w(px(90.))
-                                                                        .text_size(px(11.))
-                                                                        .text_color(
-                                                                            theme::ink_subtle(),
-                                                                        )
+                                                                        .min_w_0()
+                                                                        .text_size(px(13.))
+                                                                        .text_color(theme::ink())
                                                                         .whitespace_nowrap()
                                                                         .truncate()
-                                                                        .child(fname),
-                                                                )
-                                                            })
-                                                    },
-                                                )),
-                                        ),
-                                )
-                            }),
-            );
+                                                                        .child(title),
+                                                                ),
+                                                        )
+                                                        .when_some(folder, |row, fname| {
+                                                            row.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .max_w(px(90.))
+                                                                    .text_size(px(11.))
+                                                                    .text_color(theme::ink_subtle())
+                                                                    .whitespace_nowrap()
+                                                                    .truncate()
+                                                                    .child(fname),
+                                                            )
+                                                        })
+                                                },
+                                            )),
+                                    ),
+                            )
+                        }),
+                );
 
+        if let Some(card) = live_card {
+            canvas = canvas.child(card);
+        }
         if let Some(code) = self.code_panel(cx) {
             canvas = canvas.child(
                 div()
@@ -1661,10 +1781,21 @@ impl Render for Editor {
                 }
             }))
             .when(self.sidebar, |root| root.child(self.sidebar(window, cx)))
+            .capture_any_mouse_up(cx.listener(|_, event: &gpui::MouseUpEvent, window, cx| {
+                if event.button == MouseButton::Left {
+                    cx.defer_in(window, Self::finish_slider);
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|_, _, window, cx| {
+                    cx.defer_in(window, Self::finish_slider);
+                }),
+            )
             .child(self.center(window, cx))
             .when(
                 !self.show_settings && self.state.note.is_some() && self.views_panel,
-                |root| root.child(self.derived(window, cx)),
+                |root| root.child(self.derived(cx)),
             )
             .when_some(context_menu, |root, menu| root.child(menu))
     }
@@ -1824,6 +1955,16 @@ fn has_real_suggestion_provider(config: &AiRoutingConfig) -> bool {
     }
 }
 
+fn job_source_matches(
+    note: Option<&Note>,
+    editor_text: &str,
+    note_id: NoteId,
+    markdown: &str,
+) -> bool {
+    editor_text == markdown
+        && note.is_some_and(|note| note.id == note_id && note.markdown == markdown)
+}
+
 fn proactive_suggest_eligible(
     config: &AiRoutingConfig,
     note: Option<&Note>,
@@ -1893,6 +2034,28 @@ fn run_job(
 fn utf8_to_utf16_offset(text: &str, byte_offset: usize) -> usize {
     text.get(..byte_offset)
         .map_or(0, |prefix| prefix.encode_utf16().count())
+}
+
+fn cache_annotation_offsets(text: &str, rows: Vec<AnnotationRow>) -> Vec<CachedAnnotation> {
+    // Merged rows are ordered by line, so each source byte is visited at most once.
+    let mut previous_byte = 0;
+    let mut utf16 = 0;
+    rows.into_iter()
+        .filter_map(|row| {
+            utf16 += text
+                .get(previous_byte..row.anchor_byte)?
+                .encode_utf16()
+                .count();
+            previous_byte = row.anchor_byte;
+            let label = format_annotation_label(
+                row.kind,
+                &row.display,
+                row.ends_with_equals,
+                row.is_loading,
+            );
+            Some(CachedAnnotation { row, utf16, label })
+        })
+        .collect()
 }
 
 fn utf16_range(text: &str, range: Range<usize>) -> Option<Range<usize>> {
@@ -1969,6 +2132,18 @@ mod tests {
     }
 
     #[test]
+    fn annotation_offsets_match_each_anchor_after_unicode_and_crlf() {
+        let note = "💡 Budget\r\n2 + 2 =\r\n🌎 Trip\r\n9 / 3 =";
+        let rows = cache_annotation_offsets(note, annotations(note));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].row.display, "4");
+        assert_eq!(rows[1].row.display, "3");
+        for row in rows {
+            assert_eq!(row.utf16, utf8_to_utf16_offset(note, row.row.anchor_byte));
+        }
+    }
+
+    #[test]
     fn inline_annotations_anchor_at_end_of_each_calculation_line() {
         let note = "2+2+3+4+43213123\ndsdsa\n3213+32123123\n2 + 2 =  ";
         let rows = annotations(note);
@@ -2021,6 +2196,19 @@ mod tests {
         let rich = make_note(1, "Monthly rent $1200, utilities $150");
         let short = make_note(1, "Hi there");
         let empty = make_note(1, "   \n\t  ");
+
+        assert!(job_source_matches(
+            Some(&rich),
+            &rich.markdown,
+            rich.id,
+            &rich.markdown,
+        ));
+        assert!(!job_source_matches(
+            Some(&rich),
+            "Monthly rent $1300, utilities $150",
+            rich.id,
+            &rich.markdown,
+        ));
 
         // Unconfigured fallback -> skipped.
         let fallback = AiRoutingConfig::default();
@@ -2145,7 +2333,10 @@ mod tests {
         assert_eq!(rows[1].expression, "30 USD × 4000 COP/USD");
         assert!(rows[1].is_ai);
         assert!(rows[1].ends_with_equals);
-        assert_eq!(&note[..rows[1].anchor_byte], "2 + 2 =\nHow much is 30 USD in COP?");
+        assert_eq!(
+            &note[..rows[1].anchor_byte],
+            "2 + 2 =\nHow much is 30 USD in COP?"
+        );
 
         // Line 2: AI fills uncovered line.
         assert_eq!(rows[2].line, 2);

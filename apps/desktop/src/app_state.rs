@@ -1,7 +1,7 @@
 mod replication;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     error::Error,
     ops::Range,
     path::Path,
@@ -10,7 +10,7 @@ use std::{
 use notes_ai::{AiRouter, CurlTransport, MockProvider, ViewSpecCompiler};
 use notes_domain::{
     AiRoutingConfig, CompiledInlineCalc, ControlValue, Folder, FolderId, InlineCalcKind, Note,
-    NoteId, ProactiveAnalysis, ProviderConfig, Suggestion, ViewSpec, ViewSpecId,
+    NoteId, ProactiveAnalysis, ProviderConfig, Suggestion, ViewPrimitive, ViewSpec, ViewSpecId,
 };
 use notes_eval::{
     EvalContext, EvalValue, EvaluatedView, annotate, detect_drift, detect_suggestion_opportunities,
@@ -21,6 +21,8 @@ use notes_runner::{
     CodeBlock, CodeRunner, ExecutionOutput, ExecutionTrigger, RunnerPolicy, extract_code_blocks,
 };
 use notes_storage::{NoteCandidate, NoteStore, SqliteNoteStore};
+
+use crate::bindings;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const BASH_SETTING: &str = "allow_desktop_bash";
@@ -620,8 +622,34 @@ impl Desktop {
 
     fn evaluate(&self, spec: &ViewSpec) -> Result<EvaluatedView> {
         let note = self.note.as_ref().ok_or("No note selected")?;
-        let mut ctx = EvalContext::default();
-        ctx.note_texts.insert(note.id, note.markdown.clone());
+        self.evaluate_text(spec, &note.markdown, BTreeMap::new())
+    }
+
+    pub fn evaluated_preview(
+        &self,
+        markdown: &str,
+        controls: BTreeMap<String, ControlValue>,
+    ) -> Result<EvaluatedView> {
+        self.evaluate_text(
+            self.view.as_ref().ok_or("No active Derived View")?,
+            markdown,
+            controls,
+        )
+    }
+
+    fn evaluate_text(
+        &self,
+        spec: &ViewSpec,
+        markdown: &str,
+        controls: BTreeMap<String, ControlValue>,
+    ) -> Result<EvaluatedView> {
+        let note = self.note.as_ref().ok_or("No note selected")?;
+        let mut ctx = EvalContext {
+            controls,
+            ..EvalContext::default()
+        };
+        bound_controls(&spec.primitive, markdown, &mut None, &mut ctx.controls);
+        ctx.note_texts.insert(note.id, markdown.to_owned());
         for &id in &spec.referenced_notes {
             if let Some(note) = self.store.get(id)? {
                 ctx.note_vars
@@ -630,7 +658,7 @@ impl Desktop {
             }
         }
         if !self.filters.is_empty() {
-            let fields = extract_vars(&note.markdown, &spec.extraction_rules);
+            let fields = extract_vars(markdown, &spec.extraction_rules);
             for (key, query) in &self.filters {
                 if let Some(EvalValue::List(values)) = fields.get(key) {
                     let query = query.to_lowercase();
@@ -770,6 +798,28 @@ impl Desktop {
             .save_setting(AI_SETTINGS, &serde_json::to_string(&config)?)?;
         self.settings = config;
         Ok(())
+    }
+}
+
+fn bound_controls(
+    primitive: &ViewPrimitive,
+    markdown: &str,
+    inputs: &mut Option<bindings::Inputs>,
+    controls: &mut BTreeMap<String, ControlValue>,
+) {
+    match primitive {
+        ViewPrimitive::Stack { children, .. } => {
+            for child in children {
+                bound_controls(child, markdown, inputs, controls);
+            }
+        }
+        ViewPrimitive::Slider { id, label, .. } => {
+            let inputs = inputs.get_or_insert_with(|| bindings::discover(markdown));
+            if let Some(input) = bindings::match_slider(inputs, id, label) {
+                controls.insert(id.clone(), ControlValue::Number(input.value));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1215,6 +1265,78 @@ mod live_regressions {
         let id = note.id;
         app.install(spec).unwrap();
         (app, id)
+    }
+
+    #[test]
+    fn scenario_evaluates_source_and_linked_controls_without_changing_the_note_or_view() {
+        use notes_domain::{LayoutDirection, ViewPrimitive};
+
+        let (mut app, id) = app_with_active_view();
+        app.edit("Count = 2".into()).unwrap();
+        let mut spec = app.view.clone().unwrap();
+        spec.extraction_rules = vec![ExtractionRule::KeyValueNumbers {
+            pattern: String::new(),
+            output_var: "counts".into(),
+        }];
+        spec.primitive = ViewPrimitive::Stack {
+            direction: LayoutDirection::Vertical,
+            children: vec![
+                ViewPrimitive::Slider {
+                    id: "count".into(),
+                    label: "Count".into(),
+                    min: 1.0,
+                    max: 10.0,
+                    step: 1.0,
+                    default_value: 1.0,
+                },
+                ViewPrimitive::Metric {
+                    label: "Result".into(),
+                    value: Expr::Add(
+                        Box::new(Expr::Add(
+                            Box::new(Expr::Sum(Box::new(Expr::Var("counts".into())))),
+                            Box::new(Expr::Control("count".into())),
+                        )),
+                        Box::new(Expr::Control("extra".into())),
+                    ),
+                    unit: None,
+                },
+                ViewPrimitive::Slider {
+                    id: "extra".into(),
+                    label: "Extra".into(),
+                    min: 1.0,
+                    max: 10.0,
+                    step: 1.0,
+                    default_value: 1.0,
+                },
+            ],
+        };
+        app.install(spec).unwrap();
+        app.pin(true).unwrap();
+        let expected_live = app.evaluated().unwrap();
+        let preview = app
+            .evaluated_preview(
+                "Count = 7",
+                [("extra".into(), ControlValue::Number(3.0))].into(),
+            )
+            .unwrap();
+        let result = |view| match view {
+            EvaluatedView::Stack { children, .. } => match &children[1] {
+                EvaluatedView::Metric { value, .. } => value.clone(),
+                other => panic!("expected metric, got {other:?}"),
+            },
+            other => panic!("expected stack, got {other:?}"),
+        };
+        assert_eq!(result(expected_live.clone()), EvalValue::Number(5.0));
+        assert_eq!(result(preview), EvalValue::Number(17.0));
+        assert_eq!(app.evaluated().unwrap(), expected_live);
+        assert_eq!(app.note.as_ref().unwrap().markdown, "Count = 2");
+        assert_eq!(app.store.get(id).unwrap().unwrap().markdown, "Count = 2");
+        assert!(
+            app.store.list_pinned_views(id).unwrap()[0]
+                .controls_state
+                .is_empty()
+        );
+        assert!(!app.is_dirty());
     }
 
     #[test]

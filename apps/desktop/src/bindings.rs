@@ -48,7 +48,20 @@ fn literal(text: &str) -> Option<f64> {
     text.parse::<f64>().ok().filter(|value| value.is_finite())
 }
 
-pub(crate) fn discover(source: &str) -> Vec<NumericBinding> {
+pub(crate) struct Inputs {
+    writable: Vec<NumericBinding>,
+    blocked: std::collections::HashSet<String>,
+}
+
+impl std::ops::Deref for Inputs {
+    type Target = [NumericBinding];
+
+    fn deref(&self) -> &Self::Target {
+        &self.writable
+    }
+}
+
+pub(crate) fn discover(source: &str) -> Inputs {
     let mut inputs = Vec::new();
     let mut counts = HashMap::new();
     let mut offset = 0;
@@ -153,15 +166,24 @@ pub(crate) fn discover(source: &str) -> Vec<NumericBinding> {
         });
     }
     inputs.retain(|input| counts[&input.key] == 1);
-    inputs
+    for input in &inputs {
+        counts.remove(&input.key);
+    }
+    Inputs {
+        writable: inputs,
+        blocked: counts.into_keys().collect(),
+    }
 }
 
 pub(crate) fn match_slider<'a>(
-    bindings: &'a [NumericBinding],
+    bindings: &'a Inputs,
     id: &str,
     label: &str,
 ) -> Option<&'a NumericBinding> {
     let (id, label) = (key(id), key(label));
+    if bindings.blocked.contains(&id) || bindings.blocked.contains(&label) {
+        return None;
+    }
     let mut candidates = bindings
         .iter()
         .filter(|input| input.key == id || input.key == label);
@@ -282,6 +304,9 @@ mod tests {
         assert_eq!(match_slider(&inputs, "price", "Price").unwrap().value, 6.0);
         assert!(match_slider(&inputs, "quantity", "Price").is_none());
         assert!(match_slider(&inputs, "unit-cost", "Unit cost").is_none());
+        assert!(match_slider(&inputs, "unit-cost", "Price").is_none());
+        assert!(match_slider(&inputs, "quantity", "Unit cost").is_none());
+        assert!(match_slider(&inputs, "slider-1", "Price").is_some());
     }
 
     #[test]

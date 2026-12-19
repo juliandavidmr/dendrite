@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use gpui::{AnyElement, Context, Entity, SharedString, Subscription, Window, div, prelude::*, px};
 use gpui_component::{
-    IndexPath, Sizable, StyledExt,
+    Disableable, IndexPath, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     chart::{BarChart, LineChart, PieChart},
     checkbox::Checkbox,
@@ -33,12 +33,9 @@ impl Controls {
 }
 
 impl Editor {
-    pub(super) fn derived(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    pub(super) fn derived(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_view = self.state.view.is_some();
+        let scenario = self.is_scenario();
         let header_title = self
             .state
             .view
@@ -54,24 +51,10 @@ impl Editor {
         let neutral_chip = theme::chip_button(false, cx);
         let suggestions = self.collected_suggestions();
         let has_pills = !self.state.pinned.is_empty() || !suggestions.is_empty();
-        let choice = self.choice.as_ref().map(|c| (c.mention.clone(), c.options.clone()));
-
-        let evaluated_body = if has_view {
-            Some(match self.state.evaluated() {
-                Ok(view) => self.primitive(view, "root", window, cx),
-                Err(error) => div()
-                    .bg(theme::tint_danger())
-                    .rounded(px(theme::RADIUS_LG))
-                    .px_3()
-                    .py_2p5()
-                    .text_sm()
-                    .text_color(theme::danger())
-                    .child(format!("Cannot evaluate view: {error}"))
-                    .into_any_element(),
-            })
-        } else {
-            None
-        };
+        let choice = self
+            .choice
+            .as_ref()
+            .map(|c| (c.mention.clone(), c.options.clone()));
 
         div()
             .id("derived")
@@ -176,6 +159,7 @@ impl Editor {
                                 .child(
                                     Button::new("recompile")
                                         .label("Recompile")
+                                        .disabled(scenario)
                                         .ghost()
                                         .xsmall()
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -185,6 +169,7 @@ impl Editor {
                                 .child(
                                     Button::new("apply")
                                         .label("Apply")
+                                        .disabled(scenario)
                                         .ghost()
                                         .xsmall()
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -194,6 +179,7 @@ impl Editor {
                                 .child(
                                     Button::new("dismiss")
                                         .label("Clear view")
+                                        .disabled(scenario)
                                         .ghost()
                                         .xsmall()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -207,7 +193,7 @@ impl Editor {
                         )
                     }),
             )
-            // Scrollable body: disambiguation, active view / empty guidance, refine + inspector, and chips
+            // Scrollable body: disambiguation, refine, inspector, and suggestions.
             .child(
                 div()
                     .id("derived-body")
@@ -298,9 +284,8 @@ impl Editor {
                                 )),
                         )
                     })
-                    .when_some(evaluated_body, |body, view_el| {
-                        body.child(view_el)
-                            .child(
+                    .when(has_view, |body| {
+                        body.child(
                                 div()
                                     .pt_2()
                                     .border_t_1()
@@ -327,12 +312,14 @@ impl Editor {
                                                     .flex_1()
                                                     .child(
                                                         Input::new(&self.refine)
+                                                            .disabled(scenario)
                                                             .appearance(false)
                                                             .small(),
                                                     ),
                                             )
                                             .child(
                                                 Button::new("refine")
+                                                    .disabled(scenario)
                                                     .label("Refine")
                                                     .primary()
                                                     .small()
@@ -394,6 +381,7 @@ impl Editor {
                                                 .child(
                                                     div().flex().justify_end().child(
                                                         Button::new("apply-spec")
+                                                            .disabled(scenario)
                                                             .label("Apply View Spec")
                                                             .custom(subtle)
                                                             .small()
@@ -443,6 +431,7 @@ impl Editor {
                                     let active = active_view_id == Some(id);
                                     Button::new(SharedString::from(format!("pinned-{}", id.0)))
                                         .label(spec.label.clone())
+                                        .disabled(scenario)
                                         .custom(if active { active_chip } else { neutral_chip })
                                         .shadow(theme::shadow_chip())
                                         .rounded(px(theme::RADIUS_MD))
@@ -451,11 +440,15 @@ impl Editor {
                                             this.cancel_job();
                                             this.controls.clear();
                                             this.inspecting = false;
-                                            report(
+                                            if report(
                                                 &mut this.status,
                                                 this.state.show_pinned(id),
                                                 "",
-                                            );
+                                            ).is_some() {
+                                                this.hidden_view = false;
+                                                this.collapsed = false;
+                                                this.views_panel = false;
+                                            }
                                             this.schedule_drift(window, cx);
                                             cx.notify();
                                         }))
@@ -463,6 +456,7 @@ impl Editor {
                                 .children(suggestions.into_iter().map(|suggestion| {
                                     let mut button = Button::new(SharedString::from(suggestion.id))
                                         .label(suggestion.label)
+                                        .disabled(scenario)
                                         .custom(neutral_chip)
                                         .shadow(theme::shadow_chip())
                                         .rounded(px(theme::RADIUS_MD))
@@ -471,11 +465,14 @@ impl Editor {
                                             this.cancel_job();
                                             this.controls.clear();
                                             this.inspecting = false;
-                                            report(
+                                            if report(
                                                 &mut this.status,
                                                 this.state.install(suggestion.view.clone()),
                                                 "",
-                                            );
+                                            ).is_some() {
+                                                this.collapsed = false;
+                                                this.hidden_view = false;
+                                            }
                                             cx.notify();
                                         }));
                                     if !suggestion.description.trim().is_empty() {
@@ -506,7 +503,7 @@ impl Editor {
                             .flex()
                             .flex_col()
                             .gap_1p5()
-                            .child(Input::new(&self.ask).appearance(false).small())
+                            .child(Input::new(&self.ask).disabled(scenario).appearance(false).small())
                             .child(
                                 div()
                                     .flex()
@@ -574,6 +571,7 @@ impl Editor {
                                     )
                                     .child(
                                         Button::new("generate")
+                                            .disabled(scenario)
                                             .custom(theme::primary_icon_button(cx))
                                             .small()
                                             .size(px(28.))
@@ -594,7 +592,7 @@ impl Editor {
             )
     }
 
-    fn primitive(
+    pub(super) fn primitive(
         &mut self,
         view: EvaluatedView,
         path: &str,
@@ -602,18 +600,21 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let panel = div().flex().flex_col().gap_2();
+        let scenario = self.is_scenario();
         match view {
             EvaluatedView::Stack {
                 direction,
                 children,
-            } => panel
-                .when(direction == LayoutDirection::Horizontal, |panel| {
-                    panel.flex_row().flex_wrap().gap_3()
-                })
-                .children(children.into_iter().enumerate().map(|(i, child)| {
-                    self.primitive(child, &format!("{path}-{i}"), window, cx)
-                }))
-                .into_any_element(),
+            } => {
+                panel
+                    .when(direction == LayoutDirection::Horizontal, |panel| {
+                        panel.flex_row().flex_wrap().gap_3()
+                    })
+                    .children(children.into_iter().enumerate().map(|(i, child)| {
+                        self.primitive(child, &format!("{path}-{i}"), window, cx)
+                    }))
+                    .into_any_element()
+            }
             EvaluatedView::Metric { label, value, unit } => div()
                 .bg(theme::canvas())
                 .border_1()
@@ -823,22 +824,26 @@ impl Editor {
                             .any(|point| kind != ChartKind::Pie || point.1 > 0.),
                         |panel| panel.child(div().h(px(150.)).child(graph)),
                     )
-                    .child(div().flex().flex_col().gap_1().children(
-                        points.into_iter().map(|(label, value)| {
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .text_xs()
-                                .child(div().text_color(theme::ink_muted()).child(label))
-                                .child(
-                                    div()
-                                        .font_medium()
-                                        .text_color(theme::ink())
-                                        .child(value.to_string()),
-                                )
-                        }),
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(points.into_iter().map(|(label, value)| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(div().text_color(theme::ink_muted()).child(label))
+                                    .child(
+                                        div()
+                                            .font_medium()
+                                            .text_color(theme::ink())
+                                            .child(value.to_string()),
+                                    )
+                            })),
+                    )
                     .into_any_element()
             }
             EvaluatedView::FilterBar {
@@ -864,6 +869,7 @@ impl Editor {
             EvaluatedView::Button { id, label, action } => {
                 Button::new(SharedString::from(format!("{path}-{id}")))
                     .label(label)
+                    .disabled(scenario)
                     .custom(theme::subtle_button(cx))
                     .small()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -899,6 +905,7 @@ impl Editor {
                     (ControlInput::Checkbox, ControlValue::Bool(value)) => {
                         Checkbox::new(SharedString::from(key))
                             .checked(value)
+                            .disabled(scenario)
                             .on_click(cx.listener(move |this, value: &bool, _, cx| {
                                 report(
                                     &mut this.status,
@@ -951,10 +958,14 @@ impl Editor {
                             );
                             (state, subscription)
                         });
-                        Select::new(state).small().into_any_element()
+                        Select::new(state)
+                            .disabled(scenario)
+                            .small()
+                            .into_any_element()
                     }
                     (ControlInput::RadioGroup { options }, ControlValue::Text(value)) => {
                         RadioGroup::vertical(SharedString::from(key.clone()))
+                            .disabled(scenario)
                             .selected_index(options.iter().position(|option| option == &value))
                             .children(options.iter().enumerate().map(|(index, option)| {
                                 Radio::new(SharedString::from(format!("{key}-{index}")))
@@ -976,12 +987,14 @@ impl Editor {
                             .into_any_element()
                     }
                     (ControlInput::Slider { min, max, step }, ControlValue::Number(value)) => {
+                        let original = (min, max, step);
                         let (min, max, step, initial) =
                             (min as f32, max as f32, step as f32, value as f32);
                         if [min, max, step, initial].into_iter().all(f32::is_finite)
                             && min < max
                             && step > 0.0
                         {
+                            let initial = initial.clamp(min, max);
                             let (state, _) =
                                 self.controls.sliders.entry(key).or_insert_with(|| {
                                     let state = cx.new(|_| {
@@ -989,25 +1002,35 @@ impl Editor {
                                             .max(max)
                                             .min(min)
                                             .step(step)
-                                            .default_value(initial.clamp(min, max))
+                                            .default_value(initial)
                                     });
-                                    let subscription = cx.subscribe(
+                                    let binding_label = label.clone();
+                                    let subscription = cx.subscribe_in(
                                         &state,
-                                        move |this, _, event: &SliderEvent, cx| {
+                                        window,
+                                        move |this, _, event: &SliderEvent, window, cx| {
                                             let SliderEvent::Change(value) = event;
-                                            report(
-                                                &mut this.status,
-                                                this.state.control(
-                                                    id.clone(),
-                                                    ControlValue::Number(value.start().into()),
-                                                ),
-                                                "",
-                                            );
-                                            cx.notify();
+                                            if let Some(value) = super::live::slider_number(
+                                                value.start(),
+                                                original.0,
+                                                original.1,
+                                                original.2,
+                                            ) {
+                                                this.change_number(
+                                                    Some(id.clone()),
+                                                    binding_label.clone(),
+                                                    value,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
                                         },
                                     );
                                     (state, subscription)
                                 });
+                            if state.read(cx).value().start() != initial {
+                                state.update(cx, |state, cx| state.set_value(initial, window, cx));
+                            }
                             div()
                                 .flex()
                                 .flex_col()
@@ -1038,7 +1061,12 @@ impl Editor {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_sm().text_color(theme::ink_secondary()).child(label))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::ink_secondary())
+                            .child(label),
+                    )
                     .child(control)
                     .into_any_element()
             }
@@ -1059,28 +1087,65 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scenario = self.is_scenario();
         let (state, _) = self.controls.text.entry(key).or_insert_with(|| {
             let state = field(&placeholder, window, cx);
             state.update(cx, |input, cx| input.set_value(value, window, cx));
-            let subscription = cx.subscribe(&state, move |this, input, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let value = input.read(cx).value().to_string();
-                    if filter {
-                        this.state.filters.insert(id.clone(), value);
-                    } else {
-                        report(
+            let subscription =
+                cx.subscribe_in(&state, window, move |this, input, event, window, cx| {
+                    if matches!(event, InputEvent::Change) && (!this.is_scenario() || filter) {
+                        let value = input.read(cx).value().to_string();
+                        if filter {
+                            this.state.filters.insert(id.clone(), value);
+                        } else if report(
                             &mut this.status,
-                            this.state.control(id.clone(), ControlValue::Text(value)),
+                            this.state
+                                .stage_control(id.clone(), ControlValue::Text(value)),
                             "",
-                        );
+                        )
+                        .is_some()
+                        {
+                            this.schedule_save(window, cx);
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
-                }
-            });
+                });
             (state, subscription)
         });
-        Input::new(state).small().into_any_element()
+        Input::new(state)
+            .disabled(scenario && !filter)
+            .small()
+            .into_any_element()
     }
+}
+
+pub(super) fn inline_summary(view: &EvaluatedView) -> Option<String> {
+    Some(match view {
+        EvaluatedView::Stack { children, .. } => children.iter().find_map(inline_summary)?,
+        EvaluatedView::Metric { label, value, unit } => {
+            let unit = unit.as_deref().unwrap_or_default();
+            format!("{label}: {} {unit}", scalar(value))
+                .trim_end()
+                .to_owned()
+        }
+        EvaluatedView::Table { rows, .. } => format!("{} rows", rows.len()),
+        EvaluatedView::GroupedList { groups } => {
+            let count = groups.values().map(Vec::len).sum::<usize>();
+            format!("{count} items in {} groups", groups.len())
+        }
+        EvaluatedView::Checklist { items } => {
+            let checked = items.iter().filter(|item| item.checked).count();
+            format!("{checked} of {} complete", items.len())
+        }
+        EvaluatedView::SimpleChart { title, points, .. } => {
+            if let Some((label, value)) = points.first() {
+                format!("{title}: {label} {value}")
+            } else {
+                format!("{title}: no data")
+            }
+        }
+        _ => return None,
+    })
 }
 
 fn table_row(values: impl IntoIterator<Item = String>) -> gpui::Div {
@@ -1089,4 +1154,36 @@ fn table_row(values: impl IntoIterator<Item = String>) -> gpui::Div {
             .into_iter()
             .map(|value| div().flex_1().min_w_0().truncate().child(value)),
     )
+}
+
+#[cfg(test)]
+mod inline_summary_tests {
+    use notes_domain::LayoutDirection;
+    use notes_eval::{EvalValue, EvaluatedView};
+
+    #[test]
+    fn collapsed_card_reports_current_evaluated_value() {
+        let evaluated = |value| EvaluatedView::Stack {
+            direction: LayoutDirection::Vertical,
+            children: vec![
+                EvaluatedView::FilterBar {
+                    target_var: "items".into(),
+                    placeholder: "Filter".into(),
+                },
+                EvaluatedView::Metric {
+                    label: "Total".into(),
+                    value: EvalValue::Number(value),
+                    unit: Some("USD".into()),
+                },
+            ],
+        };
+        assert_eq!(
+            super::inline_summary(&evaluated(21.0)).as_deref(),
+            Some("Total: 21 USD")
+        );
+        assert_eq!(
+            super::inline_summary(&evaluated(29.0)).as_deref(),
+            Some("Total: 29 USD")
+        );
+    }
 }
