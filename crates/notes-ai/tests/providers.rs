@@ -242,6 +242,20 @@ fn desktop_cli_uses_literal_arguments_and_identifies_missing_binary() {
             if cli == DesktopCli::Claude {
                 assert!(args.contains(&"--no-session-persistence".into()));
                 assert!(args.contains(&"--disable-slash-commands".into()));
+                assert!(args.contains(&"--strict-mcp-config".into()));
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--output-format", "stream-json"])
+                );
+                assert!(args.contains(&"--verbose".into()));
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair[0] == "--system-prompt" && pair[1].contains("system"))
+                );
+            }
+            if cli == DesktopCli::OpenCode {
+                assert!(args.contains(&"--archived".into()));
+                assert!(args.windows(2).any(|pair| pair == ["--format", "json"]));
             }
             if cli == DesktopCli::Grok {
                 assert!(args.contains(&"--disable-web-search".into()));
@@ -1088,4 +1102,153 @@ fn process_runner_returns_immediately_on_codex_json_turn_completed() {
         elapsed < Duration::from_millis(1500),
         "expected early return before sleep 5, took {elapsed:?}"
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn claude_and_opencode_json_output_extract_text_and_errors() {
+    let req = request(TaskCategory::ViewCompilation);
+
+    // Claude stream-json success
+    let claude_jsonl = concat!(
+        r#"{"type":"system","subtype":"init","session_id":"s-1"}"#,
+        "\n",
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"{\"ok\":true}"}"#,
+        "\n"
+    );
+    let claude_res = DesktopCliProvider::new(
+        DesktopCli::Claude,
+        Some("claude-opus-5-5".into()),
+        vec![],
+        |_: &str, _: &[String]| Ok(claude_jsonl.to_owned()),
+    )
+    .complete(&req)
+    .unwrap();
+    assert_eq!(claude_res.text, r#"{"ok":true}"#);
+
+    // Claude stream-json fast-mode error triggers single retry without --settings
+    let claude_calls = RefCell::new(Vec::<Vec<String>>::new());
+    let claude_retry = DesktopCliProvider::new(
+        DesktopCli::Claude,
+        Some("claude-opus-5-5".into()),
+        vec![],
+        |_: &str, args: &[String]| {
+            let mut log = claude_calls.borrow_mut();
+            log.push(args.to_vec());
+            if log.len() == 1 {
+                Ok(concat!(
+                    r#"{"type":"result","subtype":"error","is_error":true,"result":"fastMode requires extra usage credits"}"#,
+                    "\n"
+                )
+                .to_owned())
+            } else {
+                Ok(concat!(
+                    r#"{"type":"result","subtype":"success","is_error":false,"result":"recovered"}"#,
+                    "\n"
+                )
+                .to_owned())
+            }
+        },
+    )
+    .complete(&req)
+    .unwrap();
+    assert_eq!(claude_retry.text, "recovered");
+    assert_eq!(claude_calls.borrow().len(), 2);
+    assert!(!claude_calls.borrow()[1].iter().any(|a| a == "--settings"));
+
+    // OpenCode JSONL concatenates text chunks and surfaces errors
+    let opencode_jsonl = concat!(
+        r#"{"type":"step_start","part":{"type":"step-start"}}"#,
+        "\n",
+        r#"{"type":"text","part":{"type":"text","text":"{\"ok\":"}}"#,
+        "\n",
+        r#"{"type":"text","part":{"type":"text","text":"true}"}}"#,
+        "\n",
+        r#"{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}"#,
+        "\n"
+    );
+    let opencode_res = DesktopCliProvider::new(
+        DesktopCli::OpenCode,
+        Some("opencode/big-pickle".into()),
+        vec![],
+        |_: &str, _: &[String]| Ok(opencode_jsonl.to_owned()),
+    )
+    .complete(&req)
+    .unwrap();
+    assert_eq!(opencode_res.text, r#"{"ok":true}"#);
+
+    let opencode_err = DesktopCliProvider::new(
+        DesktopCli::OpenCode,
+        Some("opencode/big-pickle".into()),
+        vec![],
+        |_: &str, _: &[String]| {
+            Ok(concat!(
+                r#"{"type":"error","error":{"type":"provider.free-limit","message":"Free usage limit reached"}}"#,
+                "\n"
+            )
+            .to_owned())
+        },
+    )
+    .complete(&req)
+    .unwrap_err();
+    assert_eq!(
+        opencode_err,
+        AiError::CliFailed("Free usage limit reached".into())
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[test]
+fn process_runner_returns_immediately_for_claude_and_opencode_json_streams() {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    for (name, args, lines) in [
+        (
+            "claude",
+            vec!["-p".into(), "--output-format".into(), "stream-json".into()],
+            "#!/bin/sh\n\
+             printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'\n\
+             sleep 5\n",
+        ),
+        (
+            "opencode",
+            vec!["run".into(), "--format".into(), "json".into()],
+            "#!/bin/sh\n\
+             printf '%s\\n' '{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"done\"}}'\n\
+             printf '%s\\n' '{\"type\":\"step_finish\",\"part\":{\"type\":\"step-finish\",\"reason\":\"stop\"}}'\n\
+             sleep 5\n",
+        ),
+    ] {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "dendrite-{name}-early-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join(name);
+        fs::write(&script, lines).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let start = Instant::now();
+        let result =
+            ProcessRunner::with_timeout(Duration::from_secs(5)).run(script.to_str().unwrap(), &args);
+        let elapsed = start.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+
+        let output = result.unwrap();
+        assert!(output.contains("done"), "{name}: {output}");
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "{name} expected early return before sleep 5, took {elapsed:?}"
+        );
+    }
 }

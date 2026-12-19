@@ -177,6 +177,126 @@ fn prepare_isolated_codex_home() -> Option<PathBuf> {
     Some(isolated_dir)
 }
 
+fn is_early_completion_event(
+    cli_name: &str,
+    val: &serde_json::Value,
+    saw_text: &mut bool,
+) -> bool {
+    match cli_name {
+        "codex" => {
+            if val["type"] == "item.completed"
+                && val["item"]["type"] == "agent_message"
+                && val["item"]["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+            {
+                *saw_text = true;
+            }
+            val["type"] == "turn.completed" && *saw_text
+        }
+        "claude" => {
+            val["type"] == "result"
+                && val["is_error"] != true
+                && val["result"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+        }
+        "opencode" => {
+            if val["type"] == "text"
+                && val["part"]["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+            {
+                *saw_text = true;
+            }
+            val["type"] == "step_finish" && val["part"]["reason"] == "stop" && *saw_text
+        }
+        _ => false,
+    }
+}
+
+fn extract_claude_json_output(raw: &str) -> io::Result<String> {
+    let mut saw_event = false;
+    let mut result_text: Option<String> = None;
+    let mut error_message: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(event_type) = value.get("type").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        saw_event = true;
+        if event_type == "result" {
+            if value["is_error"] == true {
+                error_message = value["result"]
+                    .as_str()
+                    .or_else(|| value["error"].as_str())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| Some("Claude run failed".into()));
+            } else if let Some(text) = value["result"].as_str() {
+                result_text = Some(text.to_owned());
+            }
+        }
+    }
+    if let Some(text) = result_text {
+        Ok(text)
+    } else if let Some(err) = error_message {
+        Err(io::Error::other(err))
+    } else if saw_event {
+        Ok(String::new())
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+
+fn extract_opencode_json_output(raw: &str) -> io::Result<String> {
+    let mut saw_event = false;
+    let mut text = String::new();
+    let mut error_message: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(event_type) = value.get("type").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        saw_event = true;
+        match event_type {
+            "text" => {
+                if let Some(chunk) = value["part"]["text"].as_str() {
+                    text.push_str(chunk);
+                }
+            }
+            "error" if error_message.is_none() => {
+                error_message = value["error"]["message"]
+                    .as_str()
+                    .or_else(|| value["message"].as_str())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| Some("OpenCode run failed".into()));
+            }
+            _ => {}
+        }
+    }
+    if !text.trim().is_empty() {
+        Ok(text)
+    } else if let Some(err) = error_message {
+        Err(io::Error::other(err))
+    } else if saw_event {
+        Ok(String::new())
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+
 fn extract_codex_json_output(raw: &str) -> io::Result<String> {
     let mut saw_event = false;
     let mut last_message: Option<String> = None;
@@ -271,9 +391,13 @@ impl CommandRunner for ProcessRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<String> {
         let is_codex = is_program_name(program, "codex");
         let is_claude = is_program_name(program, "claude");
+        let is_opencode = is_program_name(program, "opencode");
+        let is_grok = is_program_name(program, "grok");
         let mut command = Command::new(program);
-        if is_program_name(program, "opencode") {
+        if is_opencode {
             command.env("OPENCODE_PERMISSION", r#""deny""#);
+            command.env("OPENCODE_DISABLE_CLAUDE_CODE", "1");
+            command.current_dir(std::env::temp_dir());
         }
         if is_codex {
             command.current_dir(std::env::temp_dir());
@@ -281,10 +405,27 @@ impl CommandRunner for ProcessRunner {
                 command.env("CODEX_HOME", isolated_home);
             }
         }
-        if is_claude {
+        if is_claude || is_grok {
             command.current_dir(std::env::temp_dir());
         }
-        let early_return_json = is_codex && args.iter().any(|arg| arg == "--json");
+        let streaming_cli: Option<&'static str> = if is_codex && args.iter().any(|arg| arg == "--json")
+        {
+            Some("codex")
+        } else if is_claude
+            && args
+                .windows(2)
+                .any(|pair| pair[0] == "--output-format" && pair[1] == "stream-json")
+        {
+            Some("claude")
+        } else if is_opencode
+            && args
+                .windows(2)
+                .any(|pair| pair[0] == "--format" && pair[1] == "json")
+        {
+            Some("opencode")
+        } else {
+            None
+        };
         let mut child = command
             .args(args)
             .stdin(Stdio::null())
@@ -301,14 +442,14 @@ impl CommandRunner for ProcessRunner {
         });
 
         let deadline = Instant::now() + self.timeout;
-        if early_return_json {
+        if let Some(cli_name) = streaming_cli {
             let (tx, rx) = mpsc::channel();
             let stdout_handle = child.stdout.take().map(|pipe| {
                 thread::spawn(move || {
                     let mut reader = BufReader::new(pipe);
                     let mut all_bytes = Vec::new();
                     let mut line = Vec::new();
-                    let mut saw_agent_message = false;
+                    let mut saw_text = false;
                     loop {
                         line.clear();
                         match reader.read_until(b'\n', &mut line) {
@@ -316,19 +457,10 @@ impl CommandRunner for ProcessRunner {
                             Ok(_) => {
                                 all_bytes.extend_from_slice(&line);
                                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&line)
+                                    && is_early_completion_event(cli_name, &val, &mut saw_text)
                                 {
-                                    if val["type"] == "item.completed"
-                                        && val["item"]["type"] == "agent_message"
-                                        && val["item"]["text"]
-                                            .as_str()
-                                            .is_some_and(|text| !text.trim().is_empty())
-                                    {
-                                        saw_agent_message = true;
-                                    }
-                                    if val["type"] == "turn.completed" && saw_agent_message {
-                                        let _ = tx.send(StdoutDone::Early(all_bytes));
-                                        return;
-                                    }
+                                    let _ = tx.send(StdoutDone::Early(all_bytes));
+                                    return;
                                 }
                             }
                         }
@@ -497,6 +629,10 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
                     "",
                     "--no-session-persistence",
                     "--disable-slash-commands",
+                    "--strict-mcp-config",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
                 ],
             ),
             DesktopCli::Codex => (
@@ -524,14 +660,18 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
                     "read-only",
                 ],
             ),
-            DesktopCli::OpenCode => ("opencode", &["run"]),
+            DesktopCli::OpenCode => ("opencode", &["run", "--archived", "--format", "json"]),
         };
         let support = cli_fast_mode_support(self.cli, self.model.as_deref());
         let codex_overridden = extra_args_set_codex_service_tier(&self.extra_args);
         let claude_overridden = extra_args_set_claude_settings(&self.extra_args);
-        let prompt = format!("{}\n\n{}", request.system_with_hint(), request.user_prompt);
+        let system_prompt = request.system_with_hint();
+        let prompt = format!("{system_prompt}\n\n{}", request.user_prompt);
         let build_args = |fast_override: Option<bool>| {
             let mut args: Vec<String> = flags.iter().map(|arg| (*arg).into()).collect();
+            if self.cli == DesktopCli::Claude {
+                args.extend(["--system-prompt".into(), system_prompt.clone()]);
+            }
             if let Some(fast_enabled) = fast_override {
                 match (self.cli, support) {
                     (DesktopCli::Codex, FastModeSupport::Supported(_)) if !codex_overridden => {
@@ -562,6 +702,8 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
             args.extend(self.extra_args.iter().cloned());
             if self.cli == DesktopCli::Grok {
                 args.push(format!("--single={prompt}"));
+            } else if self.cli == DesktopCli::Claude {
+                args.extend(["--".into(), request.user_prompt.clone()]);
             } else {
                 args.extend(["--".into(), prompt.clone()]);
             }
@@ -576,10 +718,11 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
             };
         let invoke = |args: &[String]| -> io::Result<String> {
             let output = self.runner.run(program, args)?;
-            if self.cli == DesktopCli::Codex {
-                extract_codex_json_output(&output)
-            } else {
-                Ok(output)
+            match self.cli {
+                DesktopCli::Codex => extract_codex_json_output(&output),
+                DesktopCli::Claude => extract_claude_json_output(&output),
+                DesktopCli::OpenCode => extract_opencode_json_output(&output),
+                DesktopCli::Grok => Ok(output),
             }
         };
         let result = match invoke(&build_args(Some(self.fast_mode))) {

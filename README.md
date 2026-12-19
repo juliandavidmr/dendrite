@@ -38,4 +38,22 @@ cargo run --locked --release -p notes-graph --example dirty_invalidation
 cargo run --locked --release -p notes-storage --example fts5_search
 ```
 
+## Releases & Packaging
+
+Dendrite uses automated SemVer releases driven by Conventional Commits (`release-plz.toml` and `.github/workflows/release.yml`):
+
+1. Pushing Conventional Commits to `master` or `main` opens or updates a Release PR that bumps the workspace version and updates `CHANGELOG.md`.
+2. Merging the Release PR creates a `vX.Y.Z` tag and a draft GitHub Release, builds native installers across macOS (Apple Silicon and Intel `.dmg`), Windows (`.exe` NSIS and `.msi`), and Linux (`.deb` and `.AppImage`), attaches `SHA256SUMS.txt`, and publishes the release.
+3. Manual `v*` tag pushes and `workflow_dispatch` runs (with an optional existing tag for publishing, or empty for a packaging dry run) are also supported.
+
+One-time GitHub repository setup: enable **Settings -> Actions -> General -> Workflow permissions -> Allow GitHub Actions to create and approve pull requests**.
+
+When launched without a CLI database path, the installed desktop app stores its SQLite database in the OS data directory (and creates the directory automatically):
+
+- **macOS:** `~/Library/Application Support/Dendrite/dendrite.sqlite3`
+- **Windows:** `%APPDATA%\Dendrite\dendrite.sqlite3`
+- **Linux:** `$XDG_DATA_HOME/dendrite/dendrite.sqlite3` (or `~/.local/share/dendrite/dendrite.sqlite3`)
+
+Passing an explicit database path (`notes-desktop ./dendrite.sqlite3`) overrides the default location. Release installers are initially unsigned, so macOS Gatekeeper and Windows SmartScreen may show warnings until code-signing certificates and notarization secrets are configured.
+
 See [Product decisions](docs/discovery.md), [Stack comparison](docs/stack-comparison.md), and the [Glossary](GLOSSARY.md).

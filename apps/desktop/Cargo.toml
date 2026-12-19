@@ -3,6 +3,9 @@ name = "notes-desktop"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+description = "Local-first notebook for Markdown, inline calculations, linked notes, and reactive views"
+homepage = "https://github.com/juliandavidmr/Dendrite"
+repository = "https://github.com/juliandavidmr/Dendrite"
 
 [dependencies]
 notes-domain.workspace = true
@@ -16,3 +19,19 @@ notes-sync = { workspace = true }
 gpui = "=0.2.2"
 gpui-component = "=0.5.1"
 uuid = { workspace = true, features = ["v4"] }
+
+[package.metadata.packager]
+productName = "Dendrite"
+identifier = "dev.juliandavidmr.dendrite"
+category = "Productivity"
+description = "Local-first notebook for Markdown, inline calculations, linked notes, and reactive views"
+homepage = "https://github.com/juliandavidmr/Dendrite"
+publisher = "Dendrite"
+icons = ["assets/icon.png", "assets/icon.ico", "assets/icon.icns"]
+
+[package.metadata.packager.macos]
+minimumSystemVersion = "13.0"
+
+[package.metadata.packager.nsis]
+installMode = "currentUser"
+appdataPaths = ["$APPDATA/$PRODUCTNAME"]
