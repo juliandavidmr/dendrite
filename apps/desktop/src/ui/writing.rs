@@ -1,6 +1,6 @@
 use super::*;
 use gpui::{AnyElement, Focusable};
-use gpui_component::checkbox::Checkbox;
+use gpui_component::{checkbox::Checkbox, input::Position};
 
 pub(super) struct Heading {
     pub(super) row: usize,
@@ -126,20 +126,135 @@ impl Format {
     }
 }
 
+fn split_row(anchor: usize, row: usize) -> (usize, usize) {
+    if row <= anchor {
+        (0, row)
+    } else {
+        (2, row - anchor - 1)
+    }
+}
+
 impl Editor {
+    pub(super) fn jump_to_note_row(
+        &mut self,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (target, local, segment) = if let Some(split) = &self.split_canvas {
+            let (segment, local) = split_row(split.anchor_line, row);
+            (
+                if segment == 0 {
+                    split.top.clone()
+                } else {
+                    split.bottom.clone()
+                },
+                local,
+                Some(segment),
+            )
+        } else {
+            (self.input.clone(), row, None)
+        };
+        target.update(cx, |input, cx| {
+            if local > input.text().offset_to_point(input.text().len()).row {
+                return;
+            }
+            input.set_cursor_position(Position::new(local as u32, 0), window, cx);
+        });
+        if let Some(segment) = segment {
+            let scroll = self.writing_scroll.clone();
+            window.on_next_frame(move |window, cx| {
+                let Some(child) = scroll.bounds_for_item(segment) else {
+                    return;
+                };
+                let y = target
+                    .update(cx, |input, cx| {
+                        let byte = input.text().line_start_offset(local);
+                        let anchor = input.text().offset_to_offset_utf16(byte);
+                        let first = input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
+                        let target = input.bounds_for_range(
+                            anchor..anchor,
+                            Bounds::default(),
+                            window,
+                            cx,
+                        )?;
+                        Some(target.origin.y - first.origin.y)
+                    })
+                    .unwrap_or(px(0.));
+                let view = scroll.bounds();
+                let offset =
+                    (view.top() - child.top() - y).clamp(-scroll.max_offset().height, px(0.));
+                scroll.set_offset(point(px(0.), offset));
+                window.refresh();
+            });
+        }
+        self.selection = None;
+        self.inspected_annotation = None;
+        self.exact_number = None;
+        self.annotations_dirty = true;
+        cx.notify();
+    }
+
+    pub(super) fn note_outline(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.ensure_doc_cache();
+        let headings = &self.doc_cache.as_ref()?.headings;
+        if headings.is_empty() {
+            return None;
+        }
+        let open = self.outline_open;
+        Some(
+            div()
+                .mx_4()
+                .mb_1()
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(
+                    Button::new("toggle-note-outline")
+                        .label(if open { "Hide outline" } else { "Show outline" })
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.outline_open = !this.outline_open;
+                            cx.notify();
+                        })),
+                )
+                .when(open, |body| {
+                    body.child(
+                        div()
+                            .id("note-outline")
+                            .w_full()
+                            .max_h(px(120.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .children(headings.iter().map(|heading| {
+                                let row = heading.row;
+                                div().pl(px(8. + 12. * (heading.level - 1) as f32)).child(
+                                    Button::new(("outline-row", row))
+                                        .label(heading.title.clone())
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.jump_to_note_row(row, window, cx)
+                                        })),
+                                )
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn continue_list(
         &mut self,
         target: &InputEntity,
         row_offset: usize,
-        event: &KeyDownEvent,
+        event: &gpui_component::input::Enter,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let stroke = &event.keystroke;
-        if stroke.key != "enter"
-            || stroke.modifiers != gpui::Modifiers::default()
-            || self.links.is_some()
-        {
+        if event.secondary || self.links.is_some() {
             return;
         }
         let Some(note) = &self.state.note else { return };
@@ -152,7 +267,7 @@ impl Editor {
         else {
             return;
         };
-        if byte - start != full_line.len() || rope.slice(start..byte).to_string() != full_line {
+        if byte - start != full_line.len() || rope.slice(start..byte) != full_line {
             return;
         }
         let Some((remove, replacement)) = list_enter(full_line) else {
@@ -291,9 +406,10 @@ impl Editor {
                 let utf16 = input
                     .text()
                     .offset_to_offset_utf16(input.text().line_start_offset(row - offset) + column);
-                let b = input.bounds_for_range(utf16..utf16, Bounds::default(), window, cx)?;
+                let b = input.bounds_for_range(utf16..utf16 + 1, Bounds::default(), window, cx)?;
                 let y = b.origin.y - origin?.origin.y;
-                (y >= px(0.)).then_some((px(EDITOR_PAD_X) + b.origin.x, px(EDITOR_PAD_Y) + y))
+                (y >= px(0.) && b.size.width > px(0.))
+                    .then_some((px(EDITOR_PAD_X) + b.origin.x, px(EDITOR_PAD_Y) + y))
             };
             let headings = rows
                 .into_iter()
@@ -345,7 +461,7 @@ impl Editor {
                     .absolute()
                     .left(left)
                     .top(top)
-                    .w(px(22.))
+                    .w(px(17.))
                     .h(px(20.))
                     .bg(theme::canvas())
                     .flex()
@@ -365,6 +481,14 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_keeps_document_rows_across_an_embedded_view() {
+        assert_eq!(split_row(5, 2), (0, 2));
+        assert_eq!(split_row(5, 5), (0, 5));
+        assert_eq!(split_row(5, 6), (2, 0));
+        assert_eq!(split_row(5, 14), (2, 8));
+    }
 
     #[test]
     fn enter_continues_lists_and_exits_empty_items() {

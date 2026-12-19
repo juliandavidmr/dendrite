@@ -232,23 +232,36 @@ impl Editor {
     }
 
     pub(super) fn scenario_control_changes(&self) -> Vec<String> {
-        let Some(preview) = self.live.scenario.as_ref().filter(|p| p.current(&self.state)) else {
+        let Some(preview) = self
+            .live
+            .scenario
+            .as_ref()
+            .filter(|p| p.current(&self.state))
+        else {
             return Vec::new();
         };
-        let Some(view) = &self.state.view else { return Vec::new() };
+        let Some(view) = &self.state.view else {
+            return Vec::new();
+        };
         let display = |value: &ControlValue| match value {
             ControlValue::Text(s) => s.clone(),
             ControlValue::Number(n) => n.to_string(),
             ControlValue::Bool(b) => if *b { "On" } else { "Off" }.into(),
         };
-        preview.controls.iter().filter_map(|(id, value)| {
-            let old = view.controls_state.get(id);
-            (old != Some(value)).then(|| format!(
-                "{id}: {} → {}",
-                old.map(display).unwrap_or_else(|| "Default".into()),
-                display(value)
-            ))
-        }).collect()
+        preview
+            .controls
+            .iter()
+            .filter_map(|(id, value)| {
+                let old = view.controls_state.get(id);
+                (old != Some(value)).then(|| {
+                    format!(
+                        "{id}: {} → {}",
+                        old.map(display).unwrap_or_else(|| "Default".into()),
+                        display(value)
+                    )
+                })
+            })
+            .collect()
     }
 
     pub(super) fn is_scenario(&self) -> bool {
@@ -555,7 +568,11 @@ fn compute_what_if_diffs(source: &str, updated: &str) -> Vec<WhatIfDiff> {
             let old_tok = &source[old_input.range.clone()];
             let new_tok = &updated[new_input.range.clone()];
             if old_tok != new_tok {
-                let prefix = old_input.format.currency.map(String::from).unwrap_or_default();
+                let prefix = old_input
+                    .format
+                    .currency
+                    .map(String::from)
+                    .unwrap_or_default();
                 diffs.push(WhatIfDiff {
                     line: old_input.line,
                     label: old_input.label.clone(),
@@ -685,7 +702,10 @@ mod tests {
         assert_eq!(step_number(1.2, -1.0, "1.2"), Some(0.2));
         assert_eq!(step_number(0.1, 0.2, "0.1"), Some(0.3));
         assert_eq!(step_number(0.65, -0.05, "0.65"), Some(0.6));
-        assert_eq!(step_number(820_000.0, -10_000.0, "820.000"), Some(810_000.0));
+        assert_eq!(
+            step_number(820_000.0, -10_000.0, "820.000"),
+            Some(810_000.0)
+        );
         let zero = step_number(-1.0, 1.0, "-1").unwrap();
         assert_eq!(zero, 0.0);
         assert!(!zero.is_sign_negative());

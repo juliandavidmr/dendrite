@@ -13,12 +13,18 @@ cargo run --locked -p notes-desktop -- ./dendrite.sqlite3
 - **Code blocks:** Use **Run** next to a fenced `js`, `javascript`, `bash`, or `sh` block. Editing, opening, and AI actions never run blocks. JavaScript uses a restricted interpreter. Bash is off by default and runs with your account permissions if you enable **Allow Desktop Bash Execution** in Settings.
 - **Encrypted file sync:** In Settings, enter the same randomly generated 32-byte key (64 hex digits) on each device. Use **Export Encrypted Sync Bundle** to save a bundle and **Import & Merge Sync Bundle** to merge it into another database. Transfer the key separately and only import from trusted peers. Sync uses last-writer-wins at the note, pinned-view, and edge-list level; it does not merge text line by line. There is no account, relay, or automatic transfer. Bundles include sync history (including earlier versions and deletions), and files are limited to 16 MiB.
 
+## Writing on desktop
+
+- In an empty note, choose **Try an interactive note** to open a separate recipe with a live calculation. No AI setup is required.
+- Select text for **Bold**, **Link**, **Heading**, or **Checklist** actions. Markdown stays editable. Enter continues lists; Enter on an empty item exits the list. Click a checkbox to toggle it.
+- Use **Show outline** in notes with headings to jump between sections. **Go to source** on a result or a view jumps to its source line when one is known.
+
 ## Live views on desktop
 
-Write a named number such as `Nights: 5` or `Price: $120.00`. Place the caret on its line to adjust it with **−** or **+**. Use **Ask Dendrite** to create a view or open a pinned one. The card appears below the text. **Collapse** keeps a live summary; **Hide** leaves a **Show view** button.
+Write a named number such as `Nights: 5` or `Price: $120.00`. Place the caret on its line to adjust it with **−** or **+**, or choose **Edit** to enter a specific value. Use **Ask Dendrite** to create a view or open a pinned one. The card appears below the text. **Collapse** keeps a live summary; **Hide** leaves a **Show view** button.
 
 - **Live**: a slider linked to a unique number updates the original text on release. Typing a new number updates the view. Formulas, duplicate names, and code blocks are not writable inputs. Unlinked sliders only affect the view.
-- **What if**: preview numeric changes without writing to the note. **Commit** applies the scenario; **Discard** drops it. Editing the source or leaving the note cancels the preview. **Apply** in the management panel is different: it appends a snapshot of the results.
+- **What if**: preview numeric changes without writing to the note. **Apply** writes the changes listed under **Will apply**; **Discard** drops them. **Result preview** shows how metrics respond without storing their calculated values. Editing the source or leaving the note cancels the preview. **Apply** outside the scenario controls is different: it appends a snapshot of the results.
 
 ## Architecture
 

@@ -6,8 +6,8 @@ mod inline;
 mod live;
 mod settings;
 mod sidebar;
-mod writing;
 pub mod theme;
+mod writing;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -24,7 +24,7 @@ use gpui::{
 use gpui_component::{
     InteractiveElementExt as _, RopeExt as _, Sizable, StyledExt,
     button::{Button, ButtonVariants},
-    input::{Input, InputEvent, InputState},
+    input::{Enter, Input, InputEvent, InputState},
     tooltip::Tooltip,
 };
 use notes_ai::{AiError, CompileOutcome};
@@ -44,7 +44,7 @@ use sidebar::FolderDraftMode;
 
 type InputEntity = Entity<InputState>;
 
-const EDITOR_PAD_X: f32 = 20.0;
+const EDITOR_PAD_X: f32 = 26.0;
 const EDITOR_PAD_Y: f32 = 8.0;
 const ANNOTATION_GAP_X: f32 = 12.0;
 const ANALYSIS_HISTORY_LIMIT: usize = 8;
@@ -163,6 +163,8 @@ pub struct Editor {
     sidebar: bool,
     views_panel: bool,
     exact_number: Option<inline::ExactNumberEdit>,
+    outline_open: bool,
+    writing_scroll: gpui::ScrollHandle,
     inspecting: bool,
     show_settings: bool,
     annotations_dirty: bool,
@@ -275,6 +277,8 @@ impl Editor {
             sidebar: true,
             views_panel: false,
             exact_number: None,
+            outline_open: false,
+            writing_scroll: gpui::ScrollHandle::new(),
             inspecting: false,
             show_settings: false,
             annotations_dirty: true,
@@ -338,10 +342,7 @@ impl Editor {
         self.last_open_lens = inline::LensMode::Embedded;
         self.split_canvas = None;
         self.doc_cache = None;
-        self.views_panel = matches!(
-            self.effective_lens_mode(),
-            Some(inline::LensMode::Drawer)
-        );
+        self.views_panel = matches!(self.effective_lens_mode(), Some(inline::LensMode::Drawer));
         self.annotations_dirty = true;
     }
 
@@ -358,6 +359,8 @@ impl Editor {
         self.code_output.clear();
         self.selection = None;
         self.exact_number = None;
+        self.outline_open = false;
+        self.writing_scroll = gpui::ScrollHandle::new();
         self.ai_suggestions.clear();
         self.ai_inline_calcs.clear();
         self.ai_calc_snapshots = InlineCalcSnapshot::default();
@@ -373,10 +376,7 @@ impl Editor {
         self.inspected_annotation = None;
         self.inspecting = false;
         self.controls.clear();
-        self.views_panel = matches!(
-            self.effective_lens_mode(),
-            Some(inline::LensMode::Drawer)
-        );
+        self.views_panel = matches!(self.effective_lens_mode(), Some(inline::LensMode::Drawer));
         let text = self
             .state
             .note
@@ -522,7 +522,9 @@ impl Editor {
             }
             let job_settings = settings.clone();
             let (linked_candidates, linked_texts) = this
-                .update_in(cx, |editor, _, _| editor.state.linked_candidates_with_texts())
+                .update_in(cx, |editor, _, _| {
+                    editor.state.linked_candidates_with_texts()
+                })
                 .unwrap_or_default();
             let result = executor
                 .spawn(async move {
@@ -550,9 +552,10 @@ impl Editor {
                         Ok(JobResult::Analysis(analysis)) => {
                             if !analysis.inline_calcs.is_empty() || !analysis.suggestions.is_empty()
                             {
-                                let _ = editor
-                                    .state
-                                    .save_ai_cache(note_id, &note_markdown, &analysis);
+                                let _ =
+                                    editor
+                                        .state
+                                        .save_ai_cache(note_id, &note_markdown, &analysis);
                             }
                             editor.remember_analysis(note_id, note_markdown, analysis);
                         }
@@ -774,9 +777,7 @@ impl Editor {
         self.busy = true;
         let settings = self.state.settings.clone();
         let (extra_candidates, extra_texts) = match &job {
-            Job::Compile { candidates, .. } => {
-                (Vec::new(), self.state.candidate_texts(candidates))
-            }
+            Job::Compile { candidates, .. } => (Vec::new(), self.state.candidate_texts(candidates)),
             Job::Analyze(_) => self.state.linked_candidates_with_texts(),
             Job::Revise { view, .. } => {
                 let ids: Vec<(NoteId, String)> = view
@@ -805,13 +806,7 @@ impl Editor {
             let job_settings = settings.clone();
             let result = executor
                 .spawn(async move {
-                    run_job_with_candidates(
-                        job_settings,
-                        &note,
-                        job,
-                        extra_candidates,
-                        extra_texts,
-                    )
+                    run_job_with_candidates(job_settings, &note, job, extra_candidates, extra_texts)
                 })
                 .await;
             let _ = this.update_in(cx, |editor, _, cx| {
@@ -851,9 +846,10 @@ impl Editor {
                             editor.install_analysis(&note_markdown, analysis);
                         } else {
                             if !empty {
-                                let _ = editor
-                                    .state
-                                    .save_ai_cache(note_id, &note_markdown, &analysis);
+                                let _ =
+                                    editor
+                                        .state
+                                        .save_ai_cache(note_id, &note_markdown, &analysis);
                             }
                             editor.remember_analysis(note_id, note_markdown, analysis);
                         }
@@ -1045,8 +1041,7 @@ impl Editor {
             let model = self.live_model()?;
             inline::resolve_anchor_line(&spec, &markdown, &model.0)
         };
-        let Some((top_text, bottom_text, sep_len)) =
-            split_markdown_at_line(&markdown, anchor_line)
+        let Some((top_text, bottom_text, sep_len)) = split_markdown_at_line(&markdown, anchor_line)
         else {
             self.split_canvas = None;
             return None;
@@ -1573,6 +1568,7 @@ impl Editor {
                         left,
                         top,
                         pill.kind,
+                        target_line,
                         pill.expression.clone(),
                         pill.display.clone(),
                         pill.is_error,
@@ -1607,6 +1603,9 @@ impl Editor {
         } else {
             self.selection_tools(&self.input, window, cx)
         };
+        if let Some(outline) = self.note_outline(cx) {
+            root = root.child(outline);
+        }
         if let Some(prompt) = self.exact_number_prompt(cx) {
             root = root.child(prompt);
         }
@@ -1681,27 +1680,23 @@ impl Editor {
             let top_diffs = self.render_what_if_diff_pills(
                 &top_entity,
                 0,
-                anchor_line + 1,
+                top_micro.is_some(),
                 &top_positioned,
                 window,
                 cx,
             );
-            let bottom_line_count = bottom_entity
-                .read(cx)
-                .text()
-                .offset_to_point(bottom_entity.read(cx).text().len())
-                .row
-                + 1;
             let bottom_diffs = self.render_what_if_diff_pills(
                 &bottom_entity,
                 anchor_line + 1,
-                bottom_line_count,
+                bottom_micro.is_some(),
                 &bottom_positioned,
                 window,
                 cx,
             );
             let top_marks = self.writing_marks(&top_entity, 0, window, cx);
             let bottom_marks = self.writing_marks(&bottom_entity, anchor_line + 1, window, cx);
+            let top_for_enter = top_entity.clone();
+            let bottom_for_enter = bottom_entity.clone();
             let top_for_key = top_entity.clone();
             let bottom_for_key = bottom_entity.clone();
             let top_for_key2 = top_entity.clone();
@@ -1712,6 +1707,7 @@ impl Editor {
                 .min_h_0()
                 .w_full()
                 .overflow_y_scroll()
+                .track_scroll(&self.writing_scroll)
                 .flex()
                 .flex_col()
                 .child(
@@ -1720,30 +1716,34 @@ impl Editor {
                         .relative()
                         .w_full()
                         .flex_shrink_0()
-                        .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                            this.continue_list(&top_for_key, 0, event, window, cx);
-                            if event.keystroke.key == "down" {
-                                let at_last = {
-                                    let input = top_for_key.read(cx);
-                                    let rope = input.text();
-                                    let cur_row = rope.offset_to_point(input.cursor()).row;
-                                    let end_row = rope.offset_to_point(rope.len()).row;
-                                    cur_row >= end_row
-                                };
-                                if at_last {
-                                    bottom_for_key.update(cx, |b, cx| {
-                                        b.set_cursor_position(
-                                            gpui_component::input::Position::new(0, 0),
-                                            window,
-                                            cx,
-                                        );
-                                        b.focus(window, cx);
-                                    });
-                                    cx.stop_propagation();
-                                    window.prevent_default();
-                                }
-                            }
+                        .capture_action(cx.listener(move |this, event: &Enter, window, cx| {
+                            this.continue_list(&top_for_enter, 0, event, window, cx);
                         }))
+                        .capture_key_down(cx.listener(
+                            move |_, event: &KeyDownEvent, window, cx| {
+                                if event.keystroke.key == "down" {
+                                    let at_last = {
+                                        let input = top_for_key.read(cx);
+                                        let rope = input.text();
+                                        let cur_row = rope.offset_to_point(input.cursor()).row;
+                                        let end_row = rope.offset_to_point(rope.len()).row;
+                                        cur_row >= end_row
+                                    };
+                                    if at_last {
+                                        bottom_for_key.update(cx, |b, cx| {
+                                            b.set_cursor_position(
+                                                gpui_component::input::Position::new(0, 0),
+                                                window,
+                                                cx,
+                                            );
+                                            b.focus(window, cx);
+                                        });
+                                        cx.stop_propagation();
+                                        window.prevent_default();
+                                    }
+                                }
+                            },
+                        ))
                         .child(
                             Input::new(&top_entity)
                                 .appearance(false)
@@ -1754,7 +1754,7 @@ impl Editor {
                         .on_mouse_up(MouseButton::Left, cx.listener(|_, _, _, cx| cx.notify()))
                         .child(top_marks)
                         .when(!top_positioned.is_empty(), |wrap| {
-                            wrap.child(render_static_annotation_pills(top_positioned))
+                            wrap.child(render_split_annotation_pills(top_positioned, cx))
                         })
                         .when_some(top_diffs, |wrap, pills| wrap.child(pills))
                         .when_some(top_micro, |wrap, overlay| wrap.child(overlay)),
@@ -1768,8 +1768,10 @@ impl Editor {
                     .relative()
                     .w_full()
                     .flex_shrink_0()
-                    .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                        this.continue_list(&bottom_for_key2, anchor_line + 1, event, window, cx);
+                    .capture_action(cx.listener(move |this, event: &Enter, window, cx| {
+                        this.continue_list(&bottom_for_enter, anchor_line + 1, event, window, cx);
+                    }))
+                    .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "up" {
                             let at_first = {
                                 let input = bottom_for_key2.read(cx);
@@ -1803,19 +1805,13 @@ impl Editor {
                     .on_mouse_up(MouseButton::Left, cx.listener(|_, _, _, cx| cx.notify()))
                     .child(bottom_marks)
                     .when(!bottom_positioned.is_empty(), |wrap| {
-                        wrap.child(render_static_annotation_pills(bottom_positioned))
+                        wrap.child(render_split_annotation_pills(bottom_positioned, cx))
                     })
                     .when_some(bottom_diffs, |wrap, pills| wrap.child(pills))
                     .when_some(bottom_micro, |wrap, overlay| wrap.child(overlay)),
             )
         } else {
             let input_entity = self.input.clone();
-            let line_count = input_entity
-                .read(cx)
-                .text()
-                .offset_to_point(input_entity.read(cx).text().len())
-                .row
-                + 1;
             let micro = self.render_numeric_overlay_for_input(
                 &input_entity,
                 0,
@@ -1827,7 +1823,7 @@ impl Editor {
             let diff_pills = self.render_what_if_diff_pills(
                 &input_entity,
                 0,
-                line_count,
+                micro.is_some(),
                 &positioned_annotations,
                 window,
                 cx,
@@ -1851,16 +1847,15 @@ impl Editor {
                             window,
                             cx,
                         )?;
-                        compute_content_height(
-                            trimmed_len,
-                            rows,
-                            first,
-                            last,
-                            note_layout_pending,
-                        )
+                        compute_content_height(trimmed_len, rows, first, last, note_layout_pending)
                     })
                 })
                 .flatten();
+            let empty_note = self
+                .state
+                .note
+                .as_ref()
+                .is_some_and(|note| note.markdown.is_empty());
             let mut single = div()
                 .id("writing-canvas")
                 .flex_1()
@@ -1875,12 +1870,15 @@ impl Editor {
                         .relative()
                         .flex_1()
                         .when_some(content_height, |editor, h| editor.max_h(h))
+                        .when(empty_note, |editor| editor.max_h(px(44.)))
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
-                        .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        .capture_action(cx.listener(move |this, event: &Enter, window, cx| {
+                            this.continue_list(&input_entity, 0, event, window, cx);
+                        }))
+                        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             let Some(links) = this.links.as_ref() else {
-                                this.continue_list(&input_entity, 0, event, window, cx);
                                 return;
                             };
                             match event.keystroke.key.as_str() {
@@ -2063,6 +2061,7 @@ impl Editor {
                                             left,
                                             top,
                                             kind,
+                                            source_row,
                                             expression,
                                             display,
                                             is_error,
@@ -2103,6 +2102,12 @@ impl Editor {
                                                                         ),
                                                                     ),
                                                             )
+                                                            .child(Button::new("formula-source")
+                                                                .label("Go to source")
+                                                                .ghost().xsmall()
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                    this.jump_to_note_row(source_row, window, cx);
+                                                                })))
                                                             .child(
                                                                 Button::new(
                                                                     "close-formula-inspector",
@@ -2289,14 +2294,9 @@ impl Editor {
                         }),
                 );
 
-            if self
-                .state
-                .note
-                .as_ref()
-                .is_some_and(|note| note.markdown.is_empty())
-            {
+            if empty_note {
                 single = single.child(
-                    div().px(px(EDITOR_PAD_X)).pb_3().child(
+                    div().absolute().top(px(40.)).left(px(EDITOR_PAD_X)).child(
                         Button::new("try-recipe-example")
                             .label("Try an interactive note")
                             .ghost()
@@ -2724,7 +2724,10 @@ fn position_annotations_in_input(
     })
 }
 
-fn render_static_annotation_pills(pills: Vec<PositionedAnnotation>) -> impl IntoElement {
+fn render_split_annotation_pills(
+    pills: Vec<PositionedAnnotation>,
+    cx: &mut Context<Editor>,
+) -> impl IntoElement {
     div()
         .absolute()
         .inset_0()
@@ -2749,8 +2752,16 @@ fn render_static_annotation_pills(pills: Vec<PositionedAnnotation>) -> impl Into
                     theme::tint_warm_border(),
                 )
             };
+            let row = pill.line;
             div()
                 .id(("split-ann-pill", idx))
+                .when(!pill.is_loading, |pill| {
+                    pill.cursor_pointer()
+                        .tooltip(move |window, cx| Tooltip::new("Go to source").build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.jump_to_note_row(row, window, cx)
+                        }))
+                })
                 .absolute()
                 .left(pill.left)
                 .top(pill.top)
@@ -3338,7 +3349,9 @@ mod tests {
     fn status_is_error_flags_failures_and_ignores_routine_messages() {
         assert!(status_is_error(&"AI: timed out".into()));
         assert!(status_is_error(&"Could not generate the view: boom".into()));
-        assert!(status_is_error(&"This value cannot be written to the note".into()));
+        assert!(status_is_error(
+            &"This value cannot be written to the note".into()
+        ));
         assert!(!status_is_error(&"".into()));
         assert!(!status_is_error(&"Saved locally".into()));
         assert!(!status_is_error(&"Unsaved…".into()));
