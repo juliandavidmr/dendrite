@@ -605,3 +605,34 @@ fn example_4_cross_note_tarifas_link_discovery_pin_and_recompute() {
         }
     );
 }
+
+#[test]
+fn recipe_example_is_separate_and_updates_without_ai() {
+    let mut app = app();
+    app.create().unwrap();
+    let original = app.note.as_ref().unwrap().id;
+    let example = app.create_recipe_example().unwrap();
+    assert_ne!(original, example);
+
+    for (servings, expected) in [(4, 500.0), (6, 750.0)] {
+        let markdown = app
+            .note
+            .as_ref()
+            .unwrap()
+            .markdown
+            .replace("Servings: 4", &format!("Servings: {servings}"));
+        app.edit(markdown).unwrap();
+        let EvaluatedView::Metric { value, .. } = app.evaluated().unwrap() else {
+            panic!("expected a live recipe total");
+        };
+        assert_eq!(value, EvalValue::Number(expected));
+    }
+
+    app.open(original).unwrap();
+    assert!(app.note.as_ref().unwrap().markdown.is_empty());
+    app.open(example).unwrap();
+    assert!(
+        app.view.is_some(),
+        "example view remains available when reopened"
+    );
+}

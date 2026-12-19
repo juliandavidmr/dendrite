@@ -2257,6 +2257,30 @@ impl Editor {
                         }),
                 );
 
+            if self
+                .state
+                .note
+                .as_ref()
+                .is_some_and(|note| note.markdown.is_empty())
+            {
+                single = single.child(
+                    div().px(px(EDITOR_PAD_X)).pb_3().child(
+                        Button::new("try-recipe-example")
+                            .label("Try an interactive note")
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.flush_editor(cx) {
+                                    let result = this.state.create_recipe_example();
+                                    report(&mut this.status, result, "");
+                                    this.load_editor(window, cx);
+                                    this.cancel_suggest_job();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                );
+            }
             if let Some(card) = embedded_card {
                 single = single.child(card);
             } else if let Some(strip) = suggestion_strip {
