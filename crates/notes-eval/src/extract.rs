@@ -98,9 +98,85 @@ fn scalar(text: &str) -> EvalValue {
     }
 }
 
+fn is_grouped_thousands(text: &str, sep: char) -> bool {
+    let mut parts = text.split(sep);
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut count = 0usize;
+    for part in parts {
+        if part.len() != 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
 fn number(text: &str) -> Option<f64> {
-    text.trim()
-        .trim_start_matches(['$', '€', '£'])
+    let trimmed = text.trim();
+    let without_currency = trimmed.trim_start_matches(['$', '€', '£']);
+    let has_currency = without_currency.len() != trimmed.len();
+    let (sign, body) = if let Some(rest) = without_currency.strip_prefix('-') {
+        ("-", rest)
+    } else if let Some(rest) = without_currency.strip_prefix('+') {
+        ("+", rest)
+    } else {
+        ("", without_currency)
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let has_dot = body.contains('.');
+    let has_comma = body.contains(',');
+    let normalized = match (has_dot, has_comma) {
+        (true, true) => {
+            let last_dot = body.rfind('.').unwrap();
+            let last_comma = body.rfind(',').unwrap();
+            let (thousands, decimal) = if last_comma > last_dot {
+                ('.', ',')
+            } else {
+                (',', '.')
+            };
+            let (int_part, frac_part) = body.rsplit_once(decimal)?;
+            if !is_grouped_thousands(int_part, thousands)
+                || frac_part.is_empty()
+                || !frac_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            format!("{sign}{}.{frac_part}", int_part.replace(thousands, ""))
+        }
+        (false, true) => {
+            if is_grouped_thousands(body, ',') {
+                format!("{sign}{}", body.replace(',', ""))
+            } else if body.matches(',').count() == 1 {
+                format!("{sign}{}", body.replace(',', "."))
+            } else {
+                return None;
+            }
+        }
+        (true, false) => {
+            let dots = body.matches('.').count();
+            if dots > 1 && is_grouped_thousands(body, '.') {
+                format!("{sign}{}", body.replace('.', ""))
+            } else if dots == 1
+                && is_grouped_thousands(body, '.')
+                && let Some((int_part, frac_part)) = body.split_once('.')
+                && !int_part.starts_with('0')
+                && (has_currency || frac_part == "000")
+            {
+                format!("{sign}{int_part}{frac_part}")
+            } else {
+                format!("{sign}{body}")
+            }
+        }
+        (false, false) => format!("{sign}{body}"),
+    };
+    normalized
         .parse::<f64>()
         .ok()
         .filter(|n| n.is_finite())
@@ -260,4 +336,26 @@ fn table(markdown: &str, columns: &[String]) -> Vec<EvalValue> {
         }
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::number;
+
+    #[test]
+    fn parses_thousands_separators_and_decimals_without_ambiguity() {
+        assert_eq!(number("$820.000"), Some(820_000.0));
+        assert_eq!(number("$500.000"), Some(500_000.0));
+        assert_eq!(number("$250.000"), Some(250_000.0));
+        assert_eq!(number("$200000"), Some(200_000.0));
+        assert_eq!(number("$1.250"), Some(1_250.0));
+        assert_eq!(number("$12.50"), Some(12.5));
+        assert_eq!(number("820.000"), Some(820_000.0));
+        assert_eq!(number("1.200.000"), Some(1_200_000.0));
+        assert_eq!(number("1,200,000"), Some(1_200_000.0));
+        assert_eq!(number("1.234,56"), Some(1_234.56));
+        assert_eq!(number("1,234.56"), Some(1_234.56));
+        assert_eq!(number("1.125"), Some(1.125));
+        assert_eq!(number("0.005"), Some(0.005));
+    }
 }

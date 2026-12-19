@@ -15,6 +15,10 @@ silently replaced with another provider.
   or OpenCode executable. Only configure trusted binaries and extra arguments. The
   configured CLI may retain or transmit prompt text under its own policies; these
   adapters are not a sandbox. CLI adapters are unavailable on WASM.
+- `AiRoutingConfig.fast_mode` defaults to `true`, enabling each provider's native fast mode
+  whenever the selected model is compatible (OpenAI/xAI/Gemini priority tier, Anthropic/Claude
+  fast mode, Codex fast service tier, Ollama thinking reduction) and falling back once to
+  standard speed when a provider rejects the fast-mode option.
 - The offline provider is a demonstration, not general natural-language understanding.
   Live providers receive the note and selected-text context, but only validated declarative
   View Specs are returned. Suggestions do not pin a view; updates preserve its identity

@@ -89,6 +89,24 @@ fn routing_is_persisted_and_inline_credentials_are_rejected() {
 }
 
 #[test]
+fn fast_mode_defaults_on_for_new_and_legacy_stores_and_persists_when_disabled() {
+    let app = app();
+    assert!(app.settings.fast_mode);
+
+    let mut legacy_store = SqliteNoteStore::open(":memory:").unwrap();
+    legacy_store
+        .save_setting(AI_SETTINGS, r#"{"routes":{},"default_provider":null}"#)
+        .unwrap();
+    let mut legacy_app = Desktop::new(legacy_store).unwrap();
+    assert!(legacy_app.settings.fast_mode);
+
+    let mut updated = legacy_app.settings.clone();
+    updated.fast_mode = false;
+    legacy_app.save_settings(updated).unwrap();
+    assert!(!Desktop::new(legacy_app.store).unwrap().settings.fast_mode);
+}
+
+#[test]
 fn derived_view_reads_updated_referenced_note_without_recompiling() {
     use notes_domain::{Expr, ViewPrimitive};
     let mut app = app();
@@ -338,4 +356,46 @@ fn staging_edits_updates_live_annotations_and_views_without_disk_writes_until_fl
     assert_eq!(stored_after.sync.revision, initial_revision + 1);
     assert_eq!(stored_after.markdown, "Budget Q2\n\nLunch: 40\n10 + 15 =");
     assert_eq!(stored_after.title, "Budget Q2");
+}
+
+#[test]
+fn desktop_manages_folders_nested_notes_paths_and_background_delete() {
+    let mut app = app();
+    let root_folder = app.create_folder("Work", None).unwrap();
+    let sub_folder = app.create_folder("Projects", Some(root_folder.id)).unwrap();
+    assert_eq!(app.folder_depth(root_folder.id), 1);
+    assert_eq!(app.folder_depth(sub_folder.id), 2);
+    assert_eq!(app.folder_path(sub_folder.id), "Work / Projects");
+
+    let renamed = app.rename_folder(sub_folder.id, "Active").unwrap();
+    assert_eq!(renamed.name, "Active");
+    assert_eq!(app.folder_path(sub_folder.id), "Work / Active");
+
+    let parent_id = app.create_in(Some(sub_folder.id), None).unwrap();
+    app.edit("Roadmap\n\nQ1 plan".into()).unwrap();
+    let child_id = app.create_in(None, Some(parent_id)).unwrap();
+    app.edit("Launch\n\nChecklist".into()).unwrap();
+
+    assert_eq!(app.note_path(parent_id), "Work / Active");
+    assert_eq!(app.note_path(child_id), "Work / Active / Roadmap");
+    assert_eq!(app.note_folder_name(child_id).as_deref(), Some("Active"));
+
+    // Move parent to root; child follows out of folder.
+    app.move_note(parent_id, None, None).unwrap();
+    assert_eq!(app.note_path(parent_id), "");
+    assert_eq!(app.note_path(child_id), "Roadmap");
+    assert_eq!(app.note_folder_name(child_id), None);
+
+    // Move folder to root and delete parent folder; child folder survives at root.
+    app.move_folder(sub_folder.id, None).unwrap();
+    assert_eq!(app.folder_depth(sub_folder.id), 1);
+    app.delete_folder(root_folder.id).unwrap();
+    assert_eq!(app.folders().len(), 1);
+
+    // Delete inactive parent note; active child note stays open and is promoted to root.
+    assert_eq!(app.note.as_ref().unwrap().id, child_id);
+    app.delete_note_by_id(parent_id).unwrap();
+    assert_eq!(app.note.as_ref().unwrap().id, child_id);
+    assert_eq!(app.note.as_ref().unwrap().parent_note_id, None);
+    assert_eq!(app.note_path(child_id), "");
 }

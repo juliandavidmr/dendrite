@@ -28,10 +28,10 @@ impl Editor {
                     let note_id = self.state.note.as_ref().map(|note| note.id);
                     let result = self.code_output.get(&id);
                     div()
-                        .bg(theme::paper_2())
+                        .bg(theme::surface_subtle())
                         .border_1()
-                        .border_color(theme::rule())
-                        .rounded(px(theme::RADIUS_MD))
+                        .border_color(theme::border_subtle())
+                        .rounded(px(theme::RADIUS_LG))
                         .p_3()
                         .flex()
                         .flex_col()
@@ -57,7 +57,7 @@ impl Editor {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(theme::muted())
+                                                .text_color(theme::ink_muted())
                                                 .child(format!("Line {}", block.line + 1)),
                                         ),
                                 )
@@ -140,14 +140,14 @@ impl Editor {
                                     .id(("code-output", id))
                                     .max_h(px(180.))
                                     .overflow_y_scroll()
-                                    .bg(theme::paper())
+                                    .bg(theme::canvas())
                                     .border_1()
-                                    .border_color(theme::rule())
-                                    .rounded(px(theme::RADIUS_SM))
-                                    .p_2()
+                                    .border_color(theme::border_subtle())
+                                    .rounded(px(theme::RADIUS_MD))
+                                    .p_2p5()
                                     .text_xs()
-                                    .text_color(theme::ink_2())
-                                    .font_family(SharedString::from("monospace"))
+                                    .text_color(theme::ink_secondary())
+                                    .font_family(SharedString::from(theme::FONT_MONO))
                                     .child(output.clone()),
                             )
                         })

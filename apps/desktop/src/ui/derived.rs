@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use gpui::{AnyElement, Context, Entity, SharedString, Subscription, Window, div, prelude::*, px};
 use gpui_component::{
-    IndexPath, Sizable, StyledExt,
+    Disableable, IndexPath, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     chart::{BarChart, LineChart, PieChart},
     checkbox::Checkbox,
@@ -14,7 +14,7 @@ use gpui_component::{
 use notes_domain::{ButtonAction, ChartKind, ControlValue, LayoutDirection};
 use notes_eval::{ControlInput, EvaluatedView};
 
-use super::{Editor, InputEntity, field, report, theme};
+use super::{Editor, InputEntity, Job, field, icons, inline, live, report, theme};
 use crate::app_state::scalar;
 
 type Dropdown = SelectState<SearchableVec<SharedString>>;
@@ -38,43 +38,62 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let spec = self.state.view.as_ref().expect("active view");
-        let (label, pinned) = (spec.label.clone(), spec.pinned);
-        let drifted = self.state.drift();
+        let has_view = self.state.view.is_some();
+        let scenario = self.is_scenario();
+        let placement = self.effective_view_placement();
+        let docked_view = if placement == Some(inline::ViewPlacement::Drawer) {
+            Some(self.live_evaluated())
+        } else {
+            None
+        };
+        let docked_content = docked_view.map(|evaluated| match evaluated {
+            Ok(view) => self.primitive(view, "root", window, cx),
+            Err(error) => {
+                self.controls.clear();
+                div()
+                    .text_xs()
+                    .text_color(theme::danger())
+                    .child(format!("Cannot evaluate view: {error}"))
+                    .into_any_element()
+            }
+        });
+        let header_title = self
+            .state
+            .view
+            .as_ref()
+            .map(|spec| spec.label.clone())
+            .unwrap_or_else(|| "Ask Dendrite".to_owned());
+        let pinned = self.state.view.as_ref().is_some_and(|spec| spec.pinned);
+        let active_view_id = self.state.view.as_ref().map(|spec| spec.id);
+        let drifted = has_view && self.state.drift();
         let busy = self.busy;
         let subtle = theme::subtle_button(cx);
-
-        let evaluated_body = match self.state.evaluated() {
-            Ok(view) => self.primitive(view, "root", window, cx),
-            Err(error) => div()
-                .bg(theme::tint_clay())
-                .rounded(px(theme::RADIUS_MD))
-                .px_3()
-                .py_2()
-                .text_sm()
-                .text_color(theme::clay_ink())
-                .child(format!("Cannot evaluate view: {error}"))
-                .into_any_element(),
-        };
+        let active_chip = theme::chip_button(true, cx);
+        let neutral_chip = theme::chip_button(false, cx);
+        let suggestions = self.collected_suggestions();
+        let has_pills = !self.state.pinned.is_empty() || !suggestions.is_empty();
+        let choice = self
+            .choice
+            .as_ref()
+            .map(|c| (c.mention.clone(), c.options.clone()));
 
         div()
             .id("derived")
             .w(px(theme::DRAWER_WIDTH))
             .h_full()
             .flex_shrink_0()
-            .bg(theme::paper_2())
+            .bg(theme::sidebar_bg_solid())
             .border_l_1()
-            .border_color(theme::rule())
-            .p_4()
+            .border_color(theme::border_sidebar())
             .flex()
             .flex_col()
-            .gap_3()
-            // Drawer header
+            // Panel header
             .child(
                 div()
-                    .pb_3()
+                    .px_4()
+                    .py_3()
                     .border_b_1()
-                    .border_color(theme::rule())
+                    .border_color(theme::border_subtle())
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -89,16 +108,16 @@ impl Editor {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(17.))
-                                    .font_semibold()
+                                    .font_family(SharedString::from(theme::FONT_SERIF))
+                                    .text_size(px(19.))
                                     .text_color(theme::ink())
-                                    .child(label),
+                                    .child(header_title),
                             )
                             .when(busy, |header| {
                                 header.child(
                                     div()
-                                        .bg(theme::tint_moss())
-                                        .text_color(theme::accent())
+                                        .bg(theme::tint_warm())
+                                        .text_color(theme::claude_warm())
                                         .rounded(px(theme::RADIUS_PILL))
                                         .px_2()
                                         .py_0p5()
@@ -110,8 +129,8 @@ impl Editor {
                             .when(!busy && drifted, |header| {
                                 header.child(
                                     div()
-                                        .bg(theme::tint_clay())
-                                        .text_color(theme::clay_ink())
+                                        .bg(theme::tint_danger())
+                                        .text_color(theme::danger())
                                         .rounded(px(theme::RADIUS_PILL))
                                         .px_2()
                                         .py_0p5()
@@ -119,163 +138,574 @@ impl Editor {
                                         .font_medium()
                                         .child("Structure changed"),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1()
+                            })
                             .child(
-                                Button::new("pin")
-                                    .label(if pinned { "Unpin" } else { "Pin" })
-                                    .custom(theme::pill_button(pinned, cx))
-                                    .xsmall()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cancel_job();
-                                        if this.flush_editor(cx) {
-                                            report(&mut this.status, this.state.pin(!pinned), "");
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("recompile")
-                                    .label("Recompile")
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.revise(None, false, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("apply")
-                                    .label("Apply")
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.apply_view(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("dismiss")
+                                Button::new("close-views-panel")
                                     .label("Close")
                                     .ghost()
                                     .xsmall()
+                                    .compact()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_job();
-                                        this.inspecting = false;
-                                        this.controls.clear();
-                                        report(&mut this.status, this.state.dismiss(), "");
+                                        this.views_panel = false;
+                                        this.annotations_dirty = true;
                                         cx.notify();
                                     })),
                             ),
-                    ),
+                    )
+                    .when(has_view, |header| {
+                        header.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("pin")
+                                        .label(if pinned { "Unpin" } else { "Pin" })
+                                        .custom(theme::chip_button(pinned, cx))
+                                        .rounded(px(theme::RADIUS_MD))
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cancel_job();
+                                            if this.flush_editor(cx) {
+                                                report(
+                                                    &mut this.status,
+                                                    this.state.pin(!pinned),
+                                                    "",
+                                                );
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("recompile")
+                                        .label("Recompile")
+                                        .disabled(scenario)
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.revise(None, false, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("apply")
+                                        .label("Apply")
+                                        .disabled(scenario)
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.apply_view(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("toggle-view-placement")
+                                        .label(if placement == Some(inline::ViewPlacement::Drawer) {
+                                            "Inline"
+                                        } else {
+                                            "Dock"
+                                        })
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let next =
+                                                if placement == Some(inline::ViewPlacement::Drawer) {
+                                                    inline::ViewPlacement::Inline
+                                                } else {
+                                                    inline::ViewPlacement::Drawer
+                                                };
+                                            this.set_view_placement(next);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("dismiss")
+                                        .label("Clear view")
+                                        .disabled(scenario)
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_job();
+                                            this.inspecting = false;
+                                            this.controls.clear();
+                                            this.discard_live_changes();
+                                            this.view_placement_override = None;
+                                            report(&mut this.status, this.state.dismiss(), "");
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    }),
             )
-            // Scrollable evaluated primitives
+            // Scrollable body: disambiguation, refine, inspector, and suggestions.
             .child(
                 div()
                     .id("derived-body")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .px_4()
+                    .py_3()
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(evaluated_body),
-            )
-            // Footer refinement & opt-in View Spec inspector
-            .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(theme::rule())
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(div().min_w_0().flex_1().child(Input::new(&self.refine).small()))
-                            .child(
-                                Button::new("refine")
-                                    .label("Refine")
-                                    .primary()
-                                    .small()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.refine(window, cx)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div().flex().items_center().child(
-                            Button::new("inspect")
-                                .label(if self.inspecting {
-                                    "Hide View Spec"
-                                } else {
-                                    "Inspect View Spec"
-                                })
-                                .ghost()
-                                .xsmall()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.inspecting = !this.inspecting;
-                                    if this.inspecting
-                                        && let Some(view) = &this.state.view
-                                    {
-                                        match serde_json::to_string_pretty(view) {
-                                            Ok(json) => this.inspector.update(cx, |input, cx| {
-                                                input.set_value(json, window, cx)
-                                            }),
-                                            Err(error) => this.status = error.to_string().into(),
-                                        }
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .when(self.inspecting, |footer| {
-                        footer.child(
+                    .when_some(docked_content, |body, content| {
+                        body.child(
                             div()
-                                .bg(theme::paper())
-                                .border_1()
-                                .border_color(theme::rule())
-                                .rounded(px(theme::RADIUS_MD))
-                                .p_2()
+                                .id("docked-live-view")
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(Input::new(&self.inspector).appearance(false))
                                 .child(
-                                    div().flex().justify_end().child(
-                                        Button::new("apply-spec")
-                                            .label("Apply View Spec")
-                                            .custom(subtle)
-                                            .small()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.cancel_job();
-                                                let json = this.inspector.read(cx).value();
-                                                if report(
-                                                    &mut this.status,
-                                                    this.state.inspect(&json),
-                                                    "View Spec updated",
-                                                )
-                                                .is_some()
-                                                {
-                                                    this.controls.clear();
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_xs()
+                                                .text_color(if scenario {
+                                                    theme::claude_warm()
+                                                } else {
+                                                    theme::ink_muted()
+                                                })
+                                                .child(if scenario {
+                                                    "What if preview"
+                                                } else {
+                                                    "Live"
+                                                }),
+                                        )
+                                        .when(scenario, |row| {
+                                            row.child(
+                                                Button::new("docked-commit-preview")
+                                                    .label("Commit")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .compact()
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.commit_scenario(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("docked-discard-preview")
+                                                    .label("Discard")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .compact()
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.discard_scenario(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(!scenario, |row| {
+                                            row.child(
+                                                Button::new("docked-start-preview")
+                                                    .label("What if")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .compact()
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.toggle_scenario(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                                .child(content),
+                        )
+                    })
+                    .when_some(choice, |body, (mention, options)| {
+                        body.child(
+                            div()
+                                .bg(theme::surface_elevated())
+                                .border_1()
+                                .border_color(theme::border_card())
+                                .rounded(px(theme::RADIUS_LG))
+                                .shadow(theme::shadow_card())
+                                .p_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(theme::ink())
+                                        .child(format!("Which note is “{mention}”?")),
+                                )
+                                .child(div().flex().flex_col().gap_1().children(
+                                    options.into_iter().map(|(id, title)| {
+                                        let short_id = id.0.to_string()[..8].to_owned();
+                                        div()
+                                            .id(SharedString::from(format!("choose-{}", id.0)))
+                                            .cursor_pointer()
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .px_2()
+                                            .py_1p5()
+                                            .hover(|style| style.bg(theme::sidebar_hover()))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(choice) = this.choice.take() {
+                                                    let candidates = choice
+                                                        .candidates
+                                                        .into_iter()
+                                                        .filter(|(candidate, _)| {
+                                                            *candidate == id
+                                                                || !choice
+                                                                    .options
+                                                                    .iter()
+                                                                    .any(|(other, _)| {
+                                                                        other == candidate
+                                                                    })
+                                                        })
+                                                        .collect();
+                                                    this.run(
+                                                        Job::Compile {
+                                                            intent: choice.intent,
+                                                            selection: choice.selection,
+                                                            candidates,
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
                                                 }
-                                                cx.notify();
-                                            })),
-                                    ),
-                                ),
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(theme::ink())
+                                                    .truncate()
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family(SharedString::from(
+                                                        theme::FONT_MONO,
+                                                    ))
+                                                    .text_color(theme::ink_muted())
+                                                    .child(short_id),
+                                            )
+                                    }),
+                                )),
+                        )
+                    })
+                    .when(has_view, |body| {
+                        body.child(
+                                div()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .bg(theme::surface_elevated())
+                                            .border_1()
+                                            .border_color(theme::border_card())
+                                            .rounded(px(theme::RADIUS_LG))
+                                            .shadow(theme::shadow_chip())
+                                            .pl_2p5()
+                                            .pr_1p5()
+                                            .py_1()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(
+                                                        Input::new(&self.refine)
+                                                            .disabled(scenario)
+                                                            .appearance(false)
+                                                            .small(),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("refine")
+                                                    .disabled(scenario)
+                                                    .label("Refine")
+                                                    .primary()
+                                                    .small()
+                                                    .rounded(px(theme::RADIUS_MD))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.refine(window, cx)
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div().flex().items_center().child(
+                                            Button::new("inspect")
+                                                .label(if self.inspecting {
+                                                    "Hide View Spec"
+                                                } else {
+                                                    "Inspect View Spec"
+                                                })
+                                                .ghost()
+                                                .xsmall()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.inspecting = !this.inspecting;
+                                                    if this.inspecting
+                                                        && let Some(view) = &this.state.view
+                                                    {
+                                                        match serde_json::to_string_pretty(view) {
+                                                            Ok(json) => {
+                                                                this.inspector.update(
+                                                                    cx,
+                                                                    |input, cx| {
+                                                                        input.set_value(
+                                                                            json, window, cx,
+                                                                        )
+                                                                    },
+                                                                )
+                                                            }
+                                                            Err(error) => {
+                                                                this.status =
+                                                                    error.to_string().into()
+                                                            }
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    )
+                                    .when(self.inspecting, |footer| {
+                                        footer.child(
+                                            div()
+                                                .bg(theme::canvas())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .rounded(px(theme::RADIUS_LG))
+                                                .shadow(theme::shadow_chip())
+                                                .p_2p5()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
+                                                .child(Input::new(&self.inspector).appearance(false))
+                                                .child(
+                                                    div().flex().justify_end().child(
+                                                        Button::new("apply-spec")
+                                                            .disabled(scenario)
+                                                            .label("Apply View Spec")
+                                                            .custom(subtle)
+                                                            .small()
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.cancel_job();
+                                                                    let json = this
+                                                                        .inspector
+                                                                        .read(cx)
+                                                                        .value();
+                                                                    if report(
+                                                                        &mut this.status,
+                                                                        this.state.inspect(&json),
+                                                                        "View Spec updated",
+                                                                    )
+                                                                    .is_some()
+                                                                    {
+                                                                        this.controls.clear();
+                                                                        this.live.invalidate_eval();
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                                ),
+                                        )
+                                    }),
+                            )
+                    })
+                    .when(!has_view && self.choice.is_none(), |body| {
+                        body.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(theme::ink_muted())
+                                .child("Ask Dendrite to project a table, chart, checklist, or summary from this note, or run Suggest."),
+                        )
+                    })
+                    .when(has_pills, |body| {
+                        body.child(
+                            div()
+                                .pt_2()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .children(self.state.pinned.iter().map(|spec| {
+                                    let id = spec.id;
+                                    let active = active_view_id == Some(id);
+                                    Button::new(SharedString::from(format!("pinned-{}", id.0)))
+                                        .label(spec.label.clone())
+                                        .disabled(scenario)
+                                        .custom(if active { active_chip } else { neutral_chip })
+                                        .shadow(theme::shadow_chip())
+                                        .rounded(px(theme::RADIUS_MD))
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cancel_job();
+                                            if report(
+                                                &mut this.status,
+                                                this.state.show_pinned(id),
+                                                "",
+                                            )
+                                            .is_some()
+                                            {
+                                                this.activate_view_ui();
+                                            }
+                                            this.schedule_drift(window, cx);
+                                            cx.notify();
+                                        }))
+                                }))
+                                .children(suggestions.into_iter().map(|suggestion| {
+                                    let mut button = Button::new(SharedString::from(suggestion.id))
+                                        .label(suggestion.label)
+                                        .disabled(scenario)
+                                        .custom(neutral_chip)
+                                        .shadow(theme::shadow_chip())
+                                        .rounded(px(theme::RADIUS_MD))
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cancel_job();
+                                            if report(
+                                                &mut this.status,
+                                                this.state.install(suggestion.view.clone()),
+                                                "",
+                                            )
+                                            .is_some()
+                                            {
+                                                this.activate_view_ui();
+                                            }
+                                            cx.notify();
+                                        }));
+                                    if !suggestion.description.trim().is_empty() {
+                                        button = button.tooltip(suggestion.description);
+                                    }
+                                    button
+                                })),
                         )
                     }),
             )
+            // Bottom-anchored Ask Dendrite composer card
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_3p5()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .child(
+                        div()
+                            .bg(theme::surface_elevated())
+                            .border_1()
+                            .border_color(theme::border_card())
+                            .rounded(px(theme::RADIUS_XL))
+                            .shadow(theme::shadow_card())
+                            .px_3p5()
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(Input::new(&self.ask).disabled(scenario).appearance(false).small())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                Button::new("suggest-ai")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .compact()
+                                                    .px_2()
+                                                    .rounded(px(theme::RADIUS_MD))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .text_size(px(12.))
+                                                            .text_color(theme::ink_secondary())
+                                                            .child(icons::icon_sized(
+                                                                icons::SPARKLES,
+                                                                13.0,
+                                                                theme::ink_muted(),
+                                                            ))
+                                                            .child("Suggest"),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        if this.flush_editor(cx) {
+                                                            this.run(
+                                                                Job::Analyze(
+                                                                    this.selection.clone(),
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    })),
+                                            )
+                                            .when(self.suggest_busy, |row| {
+                                                row.child(
+                                                    Button::new("cancel-suggest")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .compact()
+                                                        .cursor_pointer()
+                                                        .tooltip("Cancel AI analysis")
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme::ink_muted())
+                                                                .child("Thinking… ×"),
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.cancel_suggest_job();
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("generate")
+                                            .disabled(scenario)
+                                            .custom(theme::primary_icon_button(cx))
+                                            .small()
+                                            .size(px(28.))
+                                            .px_0()
+                                            .rounded(px(theme::RADIUS_MD))
+                                            .tooltip("Generate view")
+                                            .child(icons::icon_sized(
+                                                icons::ARROW_UP,
+                                                14.5,
+                                                theme::accent_ink(),
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.generate(window, cx)
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
     }
 
-    fn primitive(
+    pub(super) fn primitive(
         &mut self,
         view: EvaluatedView,
         path: &str,
@@ -283,26 +713,32 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let panel = div().flex().flex_col().gap_2();
+        let scenario = self.is_scenario();
         match view {
             EvaluatedView::Stack {
                 direction,
                 children,
-            } => panel
-                .when(direction == LayoutDirection::Horizontal, |panel| {
-                    panel.flex_row().flex_wrap().gap_3()
-                })
-                .children(children.into_iter().enumerate().map(|(i, child)| {
-                    self.primitive(child, &format!("{path}-{i}"), window, cx)
-                }))
-                .into_any_element(),
+            } => {
+                panel
+                    .when(direction == LayoutDirection::Horizontal, |panel| {
+                        panel.flex_row().flex_wrap().gap_3()
+                    })
+                    .children(children.into_iter().enumerate().map(|(i, child)| {
+                        self.primitive(child, &format!("{path}-{i}"), window, cx)
+                    }))
+                    .into_any_element()
+            }
             EvaluatedView::Metric { label, value, unit } => div()
-                .pb_3()
-                .border_b_1()
-                .border_color(theme::rule())
+                .bg(theme::canvas())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .rounded(px(theme::RADIUS_LG))
+                .shadow(theme::shadow_chip())
+                .p_3p5()
                 .flex()
                 .flex_col()
                 .gap_0p5()
-                .child(div().text_xs().text_color(theme::muted()).child(label))
+                .child(div().text_xs().text_color(theme::ink_muted()).child(label))
                 .child(
                     div()
                         .flex()
@@ -316,7 +752,7 @@ impl Editor {
                                 .child(scalar(&value)),
                         )
                         .when_some(unit.filter(|u| !u.is_empty()), |row, unit| {
-                            row.child(div().text_sm().text_color(theme::muted()).child(unit))
+                            row.child(div().text_sm().text_color(theme::ink_muted()).child(unit))
                         }),
                 )
                 .into_any_element(),
@@ -338,10 +774,11 @@ impl Editor {
                         )
                         .child(
                             div()
-                                .bg(theme::paper())
+                                .bg(theme::canvas())
                                 .border_1()
-                                .border_color(theme::rule())
-                                .rounded(px(theme::RADIUS_MD))
+                                .border_color(theme::border_subtle())
+                                .rounded(px(theme::RADIUS_LG))
+                                .shadow(theme::shadow_chip())
                                 .overflow_hidden()
                                 .flex()
                                 .flex_col()
@@ -350,9 +787,9 @@ impl Editor {
                                         .px_3()
                                         .py_2()
                                         .text_sm()
-                                        .text_color(theme::ink_2())
+                                        .text_color(theme::ink_secondary())
                                         .when(index > 0, |row| {
-                                            row.border_t_1().border_color(theme::rule())
+                                            row.border_t_1().border_color(theme::border_subtle())
                                         })
                                         .child(scalar(item))
                                 })),
@@ -360,10 +797,11 @@ impl Editor {
                 }))
                 .into_any_element(),
             EvaluatedView::Table { columns, rows } => div()
-                .bg(theme::paper())
+                .bg(theme::canvas())
                 .border_1()
-                .border_color(theme::rule())
-                .rounded(px(theme::RADIUS_MD))
+                .border_color(theme::border_subtle())
+                .rounded(px(theme::RADIUS_LG))
+                .shadow(theme::shadow_chip())
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -371,11 +809,12 @@ impl Editor {
                     table_row(columns.into_iter().map(|column| column.label))
                         .px_3()
                         .py_2()
+                        .bg(theme::surface_subtle())
                         .border_b_1()
-                        .border_color(theme::rule_2())
+                        .border_color(theme::border_subtle())
                         .text_xs()
                         .font_medium()
-                        .text_color(theme::muted()),
+                        .text_color(theme::ink_muted()),
                 )
                 .children(rows.into_iter().enumerate().map(|(index, row)| {
                     table_row(row.iter().map(scalar))
@@ -384,15 +823,16 @@ impl Editor {
                         .text_sm()
                         .text_color(theme::ink())
                         .when(index > 0, |row| {
-                            row.border_t_1().border_color(theme::rule())
+                            row.border_t_1().border_color(theme::border_subtle())
                         })
                 }))
                 .into_any_element(),
             EvaluatedView::Checklist { items } => div()
-                .bg(theme::paper())
+                .bg(theme::canvas())
                 .border_1()
-                .border_color(theme::rule())
-                .rounded(px(theme::RADIUS_MD))
+                .border_color(theme::border_subtle())
+                .rounded(px(theme::RADIUS_LG))
+                .shadow(theme::shadow_chip())
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -405,30 +845,30 @@ impl Editor {
                         .items_center()
                         .gap_2()
                         .when(index > 0, |row| {
-                            row.border_t_1().border_color(theme::rule())
+                            row.border_t_1().border_color(theme::border_subtle())
                         })
                         .child(
                             div()
                                 .w(px(14.))
                                 .h(px(14.))
                                 .flex_shrink_0()
-                                .rounded(px(3.))
+                                .rounded(px(4.))
                                 .border_1()
                                 .border_color(if checked {
                                     theme::accent()
                                 } else {
-                                    theme::rule_2()
+                                    theme::border_strong()
                                 })
                                 .bg(if checked {
-                                    theme::tint_moss()
+                                    theme::accent()
                                 } else {
-                                    theme::paper()
+                                    theme::canvas()
                                 })
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_xs()
-                                .text_color(theme::accent())
+                                .text_color(theme::accent_ink())
                                 .child(if checked { "✓" } else { "" }),
                         )
                         .child(
@@ -437,7 +877,7 @@ impl Editor {
                                 .min_w_0()
                                 .text_sm()
                                 .text_color(if checked {
-                                    theme::muted()
+                                    theme::ink_muted()
                                 } else {
                                     theme::ink()
                                 })
@@ -475,10 +915,11 @@ impl Editor {
                     .into_any_element(),
                 };
                 div()
-                    .bg(theme::paper())
+                    .bg(theme::canvas())
                     .border_1()
-                    .border_color(theme::rule())
-                    .rounded(px(theme::RADIUS_MD))
+                    .border_color(theme::border_subtle())
+                    .rounded(px(theme::RADIUS_LG))
+                    .shadow(theme::shadow_chip())
                     .p_3()
                     .flex()
                     .flex_col()
@@ -496,22 +937,26 @@ impl Editor {
                             .any(|point| kind != ChartKind::Pie || point.1 > 0.),
                         |panel| panel.child(div().h(px(150.)).child(graph)),
                     )
-                    .child(div().flex().flex_col().gap_1().children(
-                        points.into_iter().map(|(label, value)| {
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .text_xs()
-                                .child(div().text_color(theme::muted()).child(label))
-                                .child(
-                                    div()
-                                        .font_medium()
-                                        .text_color(theme::ink())
-                                        .child(value.to_string()),
-                                )
-                        }),
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(points.into_iter().map(|(label, value)| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(div().text_color(theme::ink_muted()).child(label))
+                                    .child(
+                                        div()
+                                            .font_medium()
+                                            .text_color(theme::ink())
+                                            .child(value.to_string()),
+                                    )
+                            })),
+                    )
                     .into_any_element()
             }
             EvaluatedView::FilterBar {
@@ -537,6 +982,7 @@ impl Editor {
             EvaluatedView::Button { id, label, action } => {
                 Button::new(SharedString::from(format!("{path}-{id}")))
                     .label(label)
+                    .disabled(scenario)
                     .custom(theme::subtle_button(cx))
                     .small()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -572,6 +1018,7 @@ impl Editor {
                     (ControlInput::Checkbox, ControlValue::Bool(value)) => {
                         Checkbox::new(SharedString::from(key))
                             .checked(value)
+                            .disabled(scenario)
                             .on_click(cx.listener(move |this, value: &bool, _, cx| {
                                 report(
                                     &mut this.status,
@@ -624,10 +1071,14 @@ impl Editor {
                             );
                             (state, subscription)
                         });
-                        Select::new(state).small().into_any_element()
+                        Select::new(state)
+                            .disabled(scenario)
+                            .small()
+                            .into_any_element()
                     }
                     (ControlInput::RadioGroup { options }, ControlValue::Text(value)) => {
                         RadioGroup::vertical(SharedString::from(key.clone()))
+                            .disabled(scenario)
                             .selected_index(options.iter().position(|option| option == &value))
                             .children(options.iter().enumerate().map(|(index, option)| {
                                 Radio::new(SharedString::from(format!("{key}-{index}")))
@@ -649,12 +1100,14 @@ impl Editor {
                             .into_any_element()
                     }
                     (ControlInput::Slider { min, max, step }, ControlValue::Number(value)) => {
+                        let original = (min, max, step);
                         let (min, max, step, initial) =
                             (min as f32, max as f32, step as f32, value as f32);
                         if [min, max, step, initial].into_iter().all(f32::is_finite)
                             && min < max
                             && step > 0.0
                         {
+                            let initial = initial.clamp(min, max);
                             let (state, _) =
                                 self.controls.sliders.entry(key).or_insert_with(|| {
                                     let state = cx.new(|_| {
@@ -662,25 +1115,42 @@ impl Editor {
                                             .max(max)
                                             .min(min)
                                             .step(step)
-                                            .default_value(initial.clamp(min, max))
+                                            .default_value(initial)
                                     });
-                                    let subscription = cx.subscribe(
+                                    let binding_label = label.clone();
+                                    let subscription = cx.subscribe_in(
                                         &state,
-                                        move |this, _, event: &SliderEvent, cx| {
+                                        window,
+                                        move |this, _, event: &SliderEvent, window, cx| {
+                                            if this.syncing_controls {
+                                                return;
+                                            }
                                             let SliderEvent::Change(value) = event;
-                                            report(
-                                                &mut this.status,
-                                                this.state.control(
-                                                    id.clone(),
-                                                    ControlValue::Number(value.start().into()),
-                                                ),
-                                                "",
-                                            );
-                                            cx.notify();
+                                            if let Some(value) = live::slider_number(
+                                                value.start(),
+                                                original.0,
+                                                original.1,
+                                                original.2,
+                                            ) {
+                                                this.change_number(
+                                                    live::NumberTarget::Slider {
+                                                        id: id.clone(),
+                                                        label: binding_label.clone(),
+                                                    },
+                                                    value,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
                                         },
                                     );
                                     (state, subscription)
                                 });
+                            if state.read(cx).value().start() != initial {
+                                self.syncing_controls = true;
+                                state.update(cx, |state, cx| state.set_value(initial, window, cx));
+                                self.syncing_controls = false;
+                            }
                             div()
                                 .flex()
                                 .flex_col()
@@ -689,21 +1159,21 @@ impl Editor {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(theme::muted())
+                                        .text_color(theme::ink_muted())
                                         .child(value.to_string()),
                                 )
                                 .into_any_element()
                         } else {
                             div()
                                 .text_xs()
-                                .text_color(theme::clay_ink())
+                                .text_color(theme::danger())
                                 .child("Invalid slider range")
                                 .into_any_element()
                         }
                     }
                     _ => div()
                         .text_xs()
-                        .text_color(theme::clay_ink())
+                        .text_color(theme::danger())
                         .child("Invalid control value")
                         .into_any_element(),
                 };
@@ -711,7 +1181,12 @@ impl Editor {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_sm().text_color(theme::ink_2()).child(label))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::ink_secondary())
+                            .child(label),
+                    )
                     .child(control)
                     .into_any_element()
             }
@@ -732,28 +1207,65 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scenario = self.is_scenario();
         let (state, _) = self.controls.text.entry(key).or_insert_with(|| {
             let state = field(&placeholder, window, cx);
             state.update(cx, |input, cx| input.set_value(value, window, cx));
-            let subscription = cx.subscribe(&state, move |this, input, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let value = input.read(cx).value().to_string();
-                    if filter {
-                        this.state.filters.insert(id.clone(), value);
-                    } else {
-                        report(
+            let subscription =
+                cx.subscribe_in(&state, window, move |this, input, event, window, cx| {
+                    if matches!(event, InputEvent::Change) && (!this.is_scenario() || filter) {
+                        let value = input.read(cx).value().to_string();
+                        if filter {
+                            this.state.filters.insert(id.clone(), value);
+                        } else if report(
                             &mut this.status,
-                            this.state.control(id.clone(), ControlValue::Text(value)),
+                            this.state
+                                .stage_control(id.clone(), ControlValue::Text(value)),
                             "",
-                        );
+                        )
+                        .is_some()
+                        {
+                            this.schedule_save(window, cx);
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
-                }
-            });
+                });
             (state, subscription)
         });
-        Input::new(state).small().into_any_element()
+        Input::new(state)
+            .disabled(scenario && !filter)
+            .small()
+            .into_any_element()
     }
+}
+
+pub(super) fn inline_summary(view: &EvaluatedView) -> Option<String> {
+    Some(match view {
+        EvaluatedView::Stack { children, .. } => children.iter().find_map(inline_summary)?,
+        EvaluatedView::Metric { label, value, unit } => {
+            let unit = unit.as_deref().unwrap_or_default();
+            format!("{label}: {} {unit}", scalar(value))
+                .trim_end()
+                .to_owned()
+        }
+        EvaluatedView::Table { rows, .. } => format!("{} rows", rows.len()),
+        EvaluatedView::GroupedList { groups } => {
+            let count = groups.values().map(Vec::len).sum::<usize>();
+            format!("{count} items in {} groups", groups.len())
+        }
+        EvaluatedView::Checklist { items } => {
+            let checked = items.iter().filter(|item| item.checked).count();
+            format!("{checked} of {} complete", items.len())
+        }
+        EvaluatedView::SimpleChart { title, points, .. } => {
+            if let Some((label, value)) = points.first() {
+                format!("{title}: {label} {value}")
+            } else {
+                format!("{title}: no data")
+            }
+        }
+        _ => return None,
+    })
 }
 
 fn table_row(values: impl IntoIterator<Item = String>) -> gpui::Div {
@@ -762,4 +1274,36 @@ fn table_row(values: impl IntoIterator<Item = String>) -> gpui::Div {
             .into_iter()
             .map(|value| div().flex_1().min_w_0().truncate().child(value)),
     )
+}
+
+#[cfg(test)]
+mod inline_summary_tests {
+    use notes_domain::LayoutDirection;
+    use notes_eval::{EvalValue, EvaluatedView};
+
+    #[test]
+    fn collapsed_card_reports_current_evaluated_value() {
+        let evaluated = |value| EvaluatedView::Stack {
+            direction: LayoutDirection::Vertical,
+            children: vec![
+                EvaluatedView::FilterBar {
+                    target_var: "items".into(),
+                    placeholder: "Filter".into(),
+                },
+                EvaluatedView::Metric {
+                    label: "Total".into(),
+                    value: EvalValue::Number(value),
+                    unit: Some("USD".into()),
+                },
+            ],
+        };
+        assert_eq!(
+            super::inline_summary(&evaluated(21.0)).as_deref(),
+            Some("Total: 21 USD")
+        );
+        assert_eq!(
+            super::inline_summary(&evaluated(29.0)).as_deref(),
+            Some("Total: 29 USD")
+        );
+    }
 }

@@ -14,6 +14,7 @@ fn routes_only_configured_operation_groups() {
         AiRoutingConfig {
             routes: [(TaskCategory::ViewCompilation, specific.clone())].into(),
             default_provider: None,
+            ..Default::default()
         },
         notes_ai::CurlTransport,
     );
@@ -49,6 +50,7 @@ fn domain_routes_prefer_the_task_provider_then_the_default() {
     let config = AiRoutingConfig {
         routes: [(TaskCategory::ViewRefinement, specific.clone())].into(),
         default_provider: Some(fallback.clone()),
+        ..Default::default()
     };
     assert_eq!(config.route(TaskCategory::ViewRefinement), Some(&specific));
     assert_eq!(
@@ -59,4 +61,17 @@ fn domain_routes_prefer_the_task_provider_then_the_default() {
         AiRoutingConfig::default().route(TaskCategory::Suggestion),
         None
     );
+}
+
+#[test]
+fn fast_mode_defaults_to_true_for_new_and_legacy_configs() {
+    assert!(AiRoutingConfig::default().fast_mode);
+
+    let legacy: AiRoutingConfig =
+        serde_json::from_str(r#"{"routes":{},"default_provider":null}"#).unwrap();
+    assert!(legacy.fast_mode);
+
+    let disabled: AiRoutingConfig =
+        serde_json::from_str(r#"{"routes":{},"default_provider":null,"fast_mode":false}"#).unwrap();
+    assert!(!disabled.fast_mode);
 }

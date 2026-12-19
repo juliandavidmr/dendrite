@@ -9,6 +9,8 @@ fn note() -> Note {
         id: NoteId::from_u128(1),
         title: "Sample".into(),
         markdown: "Café: 30\nTaxi: 40".into(),
+        folder_id: None,
+        parent_note_id: None,
         sync: SyncMeta {
             revision: 1,
             created_at_ms: 0,
@@ -372,6 +374,8 @@ fn analyze_note_decodes_equality_projection_and_notice_kinds() {
         id: NoteId::from_u128(10),
         title: "Pancakes".into(),
         markdown: "Pancakes para 4 personas:\n- 200 g harina\n- 2 huevos\nQuiero hacer para 10 personas.\nTotal costo: 5000 + 3000".into(),
+        folder_id: None,
+        parent_note_id: None,
         sync: SyncMeta {
             revision: 1,
             created_at_ms: 0,

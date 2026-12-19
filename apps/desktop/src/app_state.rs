@@ -1,7 +1,7 @@
 mod replication;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     error::Error,
     ops::Range,
     path::Path,
@@ -9,8 +9,8 @@ use std::{
 
 use notes_ai::{AiRouter, CurlTransport, MockProvider, ViewSpecCompiler};
 use notes_domain::{
-    AiRoutingConfig, CompiledInlineCalc, ControlValue, InlineCalcKind, Note, NoteId,
-    ProactiveAnalysis, ProviderConfig, Suggestion, ViewSpec, ViewSpecId,
+    AiRoutingConfig, CompiledInlineCalc, ControlValue, Folder, FolderId, InlineCalcKind, Note,
+    NoteId, ProactiveAnalysis, ProviderConfig, Suggestion, ViewPrimitive, ViewSpec, ViewSpecId,
 };
 use notes_eval::{
     EvalContext, EvalValue, EvaluatedView, annotate, detect_drift, detect_suggestion_opportunities,
@@ -22,22 +22,34 @@ use notes_runner::{
 };
 use notes_storage::{NoteCandidate, NoteStore, SqliteNoteStore};
 
+use crate::bindings;
+
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const BASH_SETTING: &str = "allow_desktop_bash";
 const AI_SETTINGS: &str = "ai_routing";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NoteHeader {
+    pub id: NoteId,
+    pub title: String,
+    pub folder_id: Option<FolderId>,
+    pub parent_note_id: Option<NoteId>,
+    pub modified_at_ms: i64,
+}
 
 pub struct Desktop {
     store: SqliteNoteStore,
     pub note: Option<Note>,
     pub view: Option<ViewSpec>,
     pub pinned: Vec<ViewSpec>,
+    pub folders: Vec<Folder>,
     pub graph: DependencyGraph,
     pub cycles: Vec<CycleDiagnostic>,
     pub settings: AiRoutingConfig,
     pub filters: HashMap<String, String>,
     edges: HashMap<NoteId, HashSet<NoteId>>,
     live_edges: HashMap<NoteId, HashSet<NoteId>>,
-    headers: Vec<(NoteId, String, i64)>,
+    headers: Vec<NoteHeader>,
     previews: HashMap<NoteId, String>,
     dirty: bool,
 }
@@ -53,13 +65,20 @@ impl Desktop {
             .map(|json| serde_json::from_str(&json))
             .transpose()?
             .unwrap_or_default();
+        let folders = store.list_folders()?;
         let stored_notes = store.list_notes()?;
         let mut previews = HashMap::with_capacity(stored_notes.len());
         let headers = stored_notes
             .into_iter()
             .map(|note| {
                 previews.insert(note.id, preview_from_markdown(&note.markdown));
-                (note.id, note.title, note.sync.modified_at_ms)
+                NoteHeader {
+                    id: note.id,
+                    title: note.title,
+                    folder_id: note.folder_id,
+                    parent_note_id: note.parent_note_id,
+                    modified_at_ms: note.sync.modified_at_ms,
+                }
             })
             .collect();
         let mut app = Self {
@@ -68,6 +87,7 @@ impl Desktop {
             note: None,
             view: None,
             pinned: vec![],
+            folders,
             graph: DependencyGraph::default(),
             cycles: vec![],
             filters: HashMap::new(),
@@ -128,13 +148,13 @@ impl Desktop {
         self.live_edges = self
             .edges
             .iter()
-            .filter(|(note, _)| self.headers.iter().any(|row| row.0 == **note))
+            .filter(|(note, _)| self.headers.iter().any(|row| row.id == **note))
             .map(|(&note, dependencies)| {
                 (
                     note,
                     dependencies
                         .iter()
-                        .filter(|id| self.headers.iter().any(|row| row.0 == **id))
+                        .filter(|id| self.headers.iter().any(|row| row.id == **id))
                         .copied()
                         .collect(),
                 )
@@ -156,29 +176,154 @@ impl Desktop {
         Ok(self
             .headers
             .iter()
-            .filter(|(id, _, _)| matched.as_ref().is_none_or(|matched| matched.contains(id)))
-            .map(|(id, title, _)| (*id, title.clone()))
+            .filter(|row| {
+                matched
+                    .as_ref()
+                    .is_none_or(|matched| matched.contains(&row.id))
+            })
+            .map(|row| (row.id, row.title.clone()))
             .collect())
+    }
+
+    pub fn note_headers(&self) -> &[NoteHeader] {
+        &self.headers
+    }
+
+    pub fn folders(&self) -> &[Folder] {
+        &self.folders
+    }
+
+    pub fn folder_depth(&self, id: FolderId) -> usize {
+        let map: HashMap<FolderId, Option<FolderId>> =
+            self.folders.iter().map(|f| (f.id, f.parent_id)).collect();
+        let mut depth = 0usize;
+        let mut current = Some(id);
+        let mut seen = HashSet::new();
+        while let Some(fid) = current {
+            if !seen.insert(fid) || !map.contains_key(&fid) {
+                break;
+            }
+            depth += 1;
+            current = map.get(&fid).copied().flatten();
+        }
+        depth
+    }
+
+    pub fn folder_path(&self, id: FolderId) -> String {
+        let map: HashMap<FolderId, &Folder> = self.folders.iter().map(|f| (f.id, f)).collect();
+        let mut parts = Vec::new();
+        let mut current = Some(id);
+        let mut seen = HashSet::new();
+        while let Some(fid) = current {
+            if !seen.insert(fid) {
+                break;
+            }
+            let Some(folder) = map.get(&fid) else {
+                break;
+            };
+            parts.push(folder.name.as_str());
+            current = folder.parent_id;
+        }
+        parts.reverse();
+        parts.join(" / ")
+    }
+
+    pub fn note_folder_name(&self, id: NoteId) -> Option<String> {
+        let folder_id = self.headers.iter().find(|h| h.id == id)?.folder_id?;
+        self.folders
+            .iter()
+            .find(|f| f.id == folder_id)
+            .map(|f| f.name.clone())
+    }
+
+    pub fn note_path(&self, id: NoteId) -> String {
+        let note_map: HashMap<NoteId, &NoteHeader> =
+            self.headers.iter().map(|h| (h.id, h)).collect();
+        let Some(target) = note_map.get(&id) else {
+            return String::new();
+        };
+        let mut ancestor_titles = Vec::new();
+        let mut current = target.parent_note_id;
+        let mut seen = HashSet::new();
+        seen.insert(id);
+        while let Some(pid) = current {
+            if !seen.insert(pid) {
+                break;
+            }
+            let Some(parent) = note_map.get(&pid) else {
+                break;
+            };
+            ancestor_titles.push(parent.title.as_str());
+            current = parent.parent_note_id;
+        }
+        ancestor_titles.reverse();
+        let mut parts = Vec::new();
+        if let Some(fid) = target.folder_id {
+            let folder_path = self.folder_path(fid);
+            if !folder_path.is_empty() {
+                parts.push(folder_path);
+            }
+        }
+        for title in ancestor_titles {
+            parts.push(title.to_owned());
+        }
+        parts.join(" / ")
     }
 
     pub fn note_preview(&self, id: NoteId) -> &str {
         self.previews.get(&id).map_or("", String::as_str)
     }
 
+    fn reload_hierarchy(&mut self) -> Result<()> {
+        self.folders = self.store.list_folders()?;
+        let stored_notes = self.store.list_notes()?;
+        self.previews.clear();
+        self.headers = stored_notes
+            .into_iter()
+            .map(|note| {
+                self.previews
+                    .insert(note.id, preview_from_markdown(&note.markdown));
+                NoteHeader {
+                    id: note.id,
+                    title: note.title,
+                    folder_id: note.folder_id,
+                    parent_note_id: note.parent_note_id,
+                    modified_at_ms: note.sync.modified_at_ms,
+                }
+            })
+            .collect();
+        if let Some(active) = self.note.as_mut()
+            && let Some(fresh) = self.headers.iter().find(|h| h.id == active.id)
+        {
+            active.folder_id = fresh.folder_id;
+            active.parent_note_id = fresh.parent_note_id;
+        }
+        Ok(())
+    }
+
     fn update_header(&mut self, note: &Note) {
-        self.headers.retain(|(id, _, _)| *id != note.id);
+        self.headers.retain(|row| row.id != note.id);
         let time = note.sync.modified_at_ms;
         let index = self
             .headers
-            .partition_point(|(_, _, modified)| *modified > time);
-        self.headers
-            .insert(index, (note.id, note.title.clone(), time));
+            .partition_point(|row| row.modified_at_ms > time);
+        self.headers.insert(
+            index,
+            NoteHeader {
+                id: note.id,
+                title: note.title.clone(),
+                folder_id: note.folder_id,
+                parent_note_id: note.parent_note_id,
+                modified_at_ms: time,
+            },
+        );
         self.previews
             .insert(note.id, preview_from_markdown(&note.markdown));
     }
 
     pub fn open(&mut self, id: NoteId) -> Result<()> {
         let note = self.store.get(id)?.ok_or("Note no longer exists")?;
+        self.flush_controls()?;
         let pinned = self.store.list_pinned_views(id)?;
         self.leave()?;
         self.note = Some(note);
@@ -197,25 +342,88 @@ impl Desktop {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn create(&mut self) -> Result<()> {
-        let note = self.store.create_note("Untitled", "")?;
-        self.update_header(&note);
-        self.open(note.id)
+        let _ = self.create_in(None, None)?;
+        Ok(())
     }
 
+    pub fn create_in(
+        &mut self,
+        folder_id: Option<FolderId>,
+        parent_note_id: Option<NoteId>,
+    ) -> Result<NoteId> {
+        let note = self
+            .store
+            .create_note_in("Untitled", "", folder_id, parent_note_id)?;
+        let id = note.id;
+        self.update_header(&note);
+        self.open(id)?;
+        Ok(id)
+    }
+
+    pub fn create_folder(&mut self, name: &str, parent_id: Option<FolderId>) -> Result<Folder> {
+        let folder = self.store.create_folder(name, parent_id)?;
+        self.folders = self.store.list_folders()?;
+        Ok(folder)
+    }
+
+    pub fn rename_folder(&mut self, id: FolderId, name: &str) -> Result<Folder> {
+        let folder = self.store.rename_folder(id, name)?;
+        self.folders = self.store.list_folders()?;
+        Ok(folder)
+    }
+
+    pub fn move_folder(&mut self, id: FolderId, new_parent: Option<FolderId>) -> Result<Folder> {
+        let folder = self.store.move_folder(id, new_parent)?;
+        self.folders = self.store.list_folders()?;
+        Ok(folder)
+    }
+
+    pub fn delete_folder(&mut self, id: FolderId) -> Result<()> {
+        self.store.delete_folder(id)?;
+        self.reload_hierarchy()?;
+        Ok(())
+    }
+
+    pub fn move_note(
+        &mut self,
+        id: NoteId,
+        folder_id: Option<FolderId>,
+        parent_note_id: Option<NoteId>,
+    ) -> Result<()> {
+        let updated = self.store.move_note(id, folder_id, parent_note_id)?;
+        self.reload_hierarchy()?;
+        if let Some(active) = self.note.as_mut()
+            && active.id == id
+        {
+            active.sync = updated.sync;
+            active.folder_id = updated.folder_id;
+            active.parent_note_id = updated.parent_note_id;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn delete(&mut self) -> Result<()> {
         let id = self.note.as_ref().ok_or("No note selected")?.id;
+        self.delete_note_by_id(id)
+    }
+
+    pub fn delete_note_by_id(&mut self, id: NoteId) -> Result<()> {
+        let was_active = self.note.as_ref().is_some_and(|note| note.id == id);
         self.store.soft_delete_note(id)?;
-        self.headers.retain(|row| row.0 != id);
-        self.previews.remove(&id);
-        self.note = None;
-        self.dirty = false;
-        self.filters.clear();
-        self.view = None;
-        self.pinned.clear();
+        self.reload_hierarchy()?;
+        if was_active {
+            self.note = None;
+            self.dirty = false;
+            self.filters.clear();
+            self.view = None;
+            self.pinned.clear();
+        }
         self.load_edges()?;
-        if let Some((id, _)) = self.notes("")?.first() {
-            self.open(*id)?;
+        if was_active && let Some((next_id, _)) = self.notes("")?.first() {
+            self.open(*next_id)?;
         }
         Ok(())
     }
@@ -229,8 +437,8 @@ impl Desktop {
         if note.markdown != markdown {
             note.title = title_from_markdown(&markdown);
             note.markdown = markdown;
-            if let Some((_, title, _)) = self.headers.iter_mut().find(|(id, _, _)| *id == note.id) {
-                *title = note.title.clone();
+            if let Some(header) = self.headers.iter_mut().find(|row| row.id == note.id) {
+                header.title = note.title.clone();
             }
             self.previews
                 .insert(note.id, preview_from_markdown(&note.markdown));
@@ -296,7 +504,7 @@ impl Desktop {
                 .iter()
                 .flat_map(|view| view.referenced_notes.iter().copied()),
         );
-        let exists = |id: &NoteId| self.headers.iter().any(|row| &row.0 == id);
+        let exists = |id: &NoteId| self.headers.iter().any(|row| &row.id == id);
         persisted.retain(exists);
         live.retain(exists);
         let previous = self.edges.entry(note.id).or_default();
@@ -360,6 +568,7 @@ impl Desktop {
             return Err("The View Spec must name this note and have a label".into());
         }
         if self.view.as_ref().is_none_or(|view| view.id != spec.id) {
+            self.flush_controls()?;
             self.filters.clear();
         }
         spec.pinned |= self.pinned.iter().any(|pinned| pinned.id == spec.id);
@@ -386,18 +595,19 @@ impl Desktop {
     }
 
     pub fn show_pinned(&mut self, id: ViewSpecId) -> Result<()> {
+        let index = self
+            .pinned
+            .iter()
+            .position(|spec| spec.id == id)
+            .ok_or("Pinned view no longer exists")?;
+        self.flush_controls()?;
         self.filters.clear();
-        self.view = Some(
-            self.pinned
-                .iter()
-                .find(|spec| spec.id == id)
-                .cloned()
-                .ok_or("Pinned view no longer exists")?,
-        );
+        self.view = Some(self.pinned[index].clone());
         self.update_edges()
     }
 
     pub fn dismiss(&mut self) -> Result<()> {
+        self.flush_controls()?;
         self.view = None;
         self.filters.clear();
         self.update_edges()
@@ -412,8 +622,53 @@ impl Desktop {
 
     fn evaluate(&self, spec: &ViewSpec) -> Result<EvaluatedView> {
         let note = self.note.as_ref().ok_or("No note selected")?;
-        let mut ctx = EvalContext::default();
-        ctx.note_texts.insert(note.id, note.markdown.clone());
+        self.evaluate_text(spec, &note.markdown, BTreeMap::new(), None)
+    }
+
+    pub(crate) fn evaluated_with_bindings(
+        &self,
+        markdown: &str,
+        controls: BTreeMap<String, ControlValue>,
+        bindings: Option<&bindings::Inputs>,
+    ) -> Result<EvaluatedView> {
+        self.evaluate_text(
+            self.view.as_ref().ok_or("No active Derived View")?,
+            markdown,
+            controls,
+            bindings,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn evaluated_preview(
+        &self,
+        markdown: &str,
+        controls: BTreeMap<String, ControlValue>,
+    ) -> Result<EvaluatedView> {
+        self.evaluated_with_bindings(markdown, controls, None)
+    }
+
+    fn evaluate_text(
+        &self,
+        spec: &ViewSpec,
+        markdown: &str,
+        controls: BTreeMap<String, ControlValue>,
+        cached_bindings: Option<&bindings::Inputs>,
+    ) -> Result<EvaluatedView> {
+        let note = self.note.as_ref().ok_or("No note selected")?;
+        let mut ctx = EvalContext {
+            controls,
+            ..EvalContext::default()
+        };
+        let mut discovered = None;
+        bound_controls(
+            &spec.primitive,
+            markdown,
+            cached_bindings,
+            &mut discovered,
+            &mut ctx.controls,
+        );
+        ctx.note_texts.insert(note.id, markdown.to_owned());
         for &id in &spec.referenced_notes {
             if let Some(note) = self.store.get(id)? {
                 ctx.note_vars
@@ -422,7 +677,7 @@ impl Desktop {
             }
         }
         if !self.filters.is_empty() {
-            let fields = extract_vars(&note.markdown, &spec.extraction_rules);
+            let fields = extract_vars(markdown, &spec.extraction_rules);
             for (key, query) in &self.filters {
                 if let Some(EvalValue::List(values)) = fields.get(key) {
                     let query = query.to_lowercase();
@@ -442,6 +697,7 @@ impl Desktop {
         Ok(evaluate_view(spec, &ctx)?)
     }
 
+    #[cfg(test)]
     pub fn evaluated(&self) -> Result<EvaluatedView> {
         self.evaluate(self.view.as_ref().ok_or("No active Derived View")?)
     }
@@ -468,15 +724,53 @@ impl Desktop {
     }
 
     pub fn control(&mut self, id: String, value: ControlValue) -> Result<()> {
-        let mut view = self.view.clone().ok_or("No active Derived View")?;
-        view.controls_state.insert(id, value);
-        self.install(view)
+        self.stage_control(id, value)?;
+        self.flush_controls()
+    }
+
+    pub fn stage_control(&mut self, id: String, value: ControlValue) -> Result<()> {
+        self.control_view()?.controls_state.insert(id, value);
+        Ok(())
     }
 
     pub fn reset_controls(&mut self) -> Result<()> {
-        let mut view = self.view.clone().ok_or("No active Derived View")?;
-        view.controls_state.clear();
-        self.install(view)
+        self.control_view()?.controls_state.clear();
+        self.flush_controls()
+    }
+
+    fn control_view(&mut self) -> Result<&mut ViewSpec> {
+        let view = self.view.as_mut().ok_or("No active Derived View")?;
+        let note = self.note.as_ref().ok_or("No note selected")?;
+        if view.source_note != note.id || view.label.trim().is_empty() {
+            return Err("The View Spec must name this note and have a label".into());
+        }
+        Ok(view)
+    }
+
+    pub fn has_unflushed_controls(&self) -> bool {
+        let Some(view) = self.view.as_ref().filter(|view| view.pinned) else {
+            return false;
+        };
+        self.pinned
+            .iter()
+            .find(|pinned| pinned.id == view.id)
+            .is_some_and(|stored| stored.controls_state != view.controls_state)
+    }
+
+    pub fn flush_controls(&mut self) -> Result<()> {
+        let Some(view) = self.view.as_ref().filter(|view| view.pinned) else {
+            return Ok(());
+        };
+        let stored = self
+            .pinned
+            .iter_mut()
+            .find(|pinned| pinned.id == view.id)
+            .ok_or("Pinned view no longer exists")?;
+        if stored.controls_state != view.controls_state {
+            self.store.save_pinned_view(view)?;
+            stored.controls_state.clone_from(&view.controls_state);
+        }
+        Ok(())
     }
 
     pub fn apply(&mut self) -> Result<()> {
@@ -537,6 +831,32 @@ impl Desktop {
     }
 }
 
+fn bound_controls(
+    primitive: &ViewPrimitive,
+    markdown: &str,
+    cached: Option<&bindings::Inputs>,
+    discovered: &mut Option<bindings::Inputs>,
+    controls: &mut BTreeMap<String, ControlValue>,
+) {
+    match primitive {
+        ViewPrimitive::Stack { children, .. } => {
+            for child in children {
+                bound_controls(child, markdown, cached, discovered, controls);
+            }
+        }
+        ViewPrimitive::Slider { id, label, .. } => {
+            let inputs = match cached {
+                Some(inputs) => inputs,
+                None => discovered.get_or_insert_with(|| bindings::discover(markdown)),
+            };
+            if let Some(input) = bindings::match_slider(inputs, id, label) {
+                controls.insert(id.clone(), ControlValue::Number(input.value));
+            }
+        }
+        _ => {}
+    }
+}
+
 pub struct AnnotationRow {
     pub line: usize,
     pub anchor_byte: usize,
@@ -587,27 +907,58 @@ pub fn annotations(text: &str) -> Vec<AnnotationRow> {
         .collect()
 }
 
-pub fn capture_line_snapshots(
-    text: &str,
-    ai_calcs: &[CompiledInlineCalc],
-) -> HashMap<usize, String> {
-    let lines: Vec<&str> = text
-        .split_inclusive('\n')
-        .map(|raw| raw.trim_end_matches(['\r', '\n']).trim())
-        .collect();
-    let mut snapshots = HashMap::with_capacity(ai_calcs.len());
-    for calc in ai_calcs {
-        if let Some(&line_text) = lines.get(calc.line) {
-            snapshots.insert(calc.line, line_text.to_owned());
-        }
+#[derive(Default)]
+pub struct InlineCalcSnapshot {
+    source: String,
+    lines: HashMap<usize, Range<usize>>,
+    ambiguous: HashSet<usize>,
+}
+
+fn line_spans(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    text.split_inclusive('\n').scan(0, |start, raw| {
+        let span = *start..(*start + raw.trim_end_matches(['\r', '\n']).len());
+        *start += raw.len();
+        Some(span)
+    })
+}
+
+fn ambiguous_lines(text: &str) -> HashSet<&str> {
+    let mut seen = HashSet::new();
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !seen.insert(*line))
+        .collect()
+}
+
+pub fn capture_line_snapshots(text: &str, ai_calcs: &[CompiledInlineCalc]) -> InlineCalcSnapshot {
+    if ai_calcs.is_empty() {
+        return InlineCalcSnapshot::default();
     }
-    snapshots
+    let spans: Vec<_> = line_spans(text).collect();
+    let duplicates = ambiguous_lines(text);
+    let lines: HashMap<_, _> = ai_calcs
+        .iter()
+        .filter_map(|calc| Some((calc.line, spans.get(calc.line)?.clone())))
+        .collect();
+    let ambiguous = lines
+        .iter()
+        .filter_map(|(&line, span)| {
+            duplicates
+                .contains(text[span.clone()].trim())
+                .then_some(line)
+        })
+        .collect();
+    InlineCalcSnapshot {
+        source: text.to_owned(),
+        lines,
+        ambiguous,
+    }
 }
 
 pub fn merged_annotations(
     text: &str,
     ai_calcs: &[CompiledInlineCalc],
-    snapshots: &HashMap<usize, String>,
+    snapshot: &InlineCalcSnapshot,
     ai_pending: bool,
 ) -> Vec<AnnotationRow> {
     let mut rows = annotations(text);
@@ -615,13 +966,17 @@ pub fn merged_annotations(
         return rows;
     }
     let mut covered: HashSet<usize> = rows.iter().map(|row| row.line).collect();
-    let mut line_spans = Vec::new();
-    let mut offset = 0;
-    for raw in text.split_inclusive('\n') {
-        let line_end = offset + raw.trim_end_matches(['\r', '\n']).len();
-        line_spans.push((offset, line_end));
-        offset += raw.len();
-    }
+    let unchanged = snapshot.source == text;
+    let spans: Vec<_> = if unchanged {
+        Vec::new()
+    } else {
+        line_spans(text).collect()
+    };
+    let duplicates = if unchanged {
+        HashSet::new()
+    } else {
+        ambiguous_lines(text)
+    };
     for calc in ai_calcs {
         if covered.contains(&calc.line)
             || calc.formula.trim().is_empty()
@@ -629,30 +984,49 @@ pub fn merged_annotations(
         {
             continue;
         }
-        let Some(&(line_start, line_end)) = line_spans.get(calc.line) else {
+        let Some(original) = snapshot.lines.get(&calc.line) else {
             continue;
         };
-        let trimmed_line = text[line_start..line_end].trim_end();
+        let Some(span) = (if unchanged {
+            Some(original)
+        } else {
+            spans.get(calc.line)
+        }) else {
+            continue;
+        };
+        let trimmed_line = text[span.clone()].trim_end();
         if trimmed_line.is_empty() {
             continue;
         }
-        let current_trimmed = trimmed_line.trim();
-        let line_changed = snapshots
-            .get(&calc.line)
-            .is_some_and(|snapshot| snapshot != current_trimmed);
-        let (display, is_loading) = if line_changed && calc.extraction_rules.is_empty() {
-            if ai_pending {
-                ("Updating…".to_owned(), true)
-            } else {
-                continue;
-            }
+        let line_changed = snapshot.source[original.clone()].trim() != trimmed_line.trim();
+        if !unchanged
+            && (snapshot.ambiguous.contains(&calc.line) || duplicates.contains(trimmed_line.trim()))
+        {
+            continue;
+        }
+        // A changed anchor may show pending only if the edit is confined to that line.
+        if line_changed
+            && (!ai_pending
+                || snapshot.source[..original.start] != text[..span.start]
+                || snapshot.source[original.end..] != text[span.end..])
+        {
+            continue;
+        }
+        let display = if line_changed
+            || (!unchanged && (calc.expr.is_none() || calc.extraction_rules.is_empty()))
+        {
+            None
+        } else if calc.expr.is_some() {
+            evaluate_inline_calc(text, calc)
         } else {
-            (
-                evaluate_inline_calc(text, calc).unwrap_or_else(|| calc.display.clone()),
-                false,
-            )
+            Some(calc.display.clone())
         };
-        let anchor_byte = line_start + trimmed_line.len();
+        let (display, is_loading) = match display {
+            Some(display) => (display, false),
+            None if ai_pending => ("Updating…".to_owned(), true),
+            None => continue,
+        };
+        let anchor_byte = span.start + trimmed_line.len();
         let ends_with_equals = trimmed_line.ends_with('=') || line_ends_with_prompt(trimmed_line);
         covered.insert(calc.line);
         rows.push(AnnotationRow {
@@ -825,3 +1199,216 @@ fn summary(view: &EvaluatedView) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod live_regressions {
+    use super::*;
+    use notes_domain::{Expr, ExtractionRule};
+
+    fn ratio() -> [CompiledInlineCalc; 1] {
+        [CompiledInlineCalc {
+            line: 2,
+            kind: InlineCalcKind::Equality,
+            formula: "100 / count".into(),
+            display: "50".into(),
+            value: Some(50.0),
+            extraction_rules: vec![ExtractionRule::KeyValueNumbers {
+                pattern: String::new(),
+                output_var: "items".into(),
+            }],
+            expr: Some(Expr::Div(
+                Box::new(Expr::Number(100.0)),
+                Box::new(Expr::Sum(Box::new(Expr::Var("items".into())))),
+            )),
+        }]
+    }
+
+    #[test]
+    fn failed_inline_calculation_never_shows_the_old_value() {
+        let calcs = ratio();
+        let original = "Inventory\nCount: 2\nPer item:";
+        let snapshots = capture_line_snapshots(original, &calcs);
+        assert_eq!(
+            merged_annotations(original, &calcs, &snapshots, false)[0].display,
+            "50"
+        );
+        assert!(
+            merged_annotations("Inventory\nCount: 0\nPer item:", &calcs, &snapshots, false)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn moved_inline_calculation_never_anchors_to_the_line_in_its_old_slot() {
+        let calcs = ratio();
+        let snapshots = capture_line_snapshots("Inventory\nCount: 2\nPer item:", &calcs);
+        let updated =
+            merged_annotations("Inventory\nCount: 4\nPer item:", &calcs, &snapshots, false);
+        assert_eq!(updated[0].display, "25");
+        let moved = "Inventory\nCount: 4\nUnrelated text\nPer item:";
+        assert!(merged_annotations(moved, &calcs, &snapshots, true).is_empty());
+        let ambiguous = "Inventory\nCount: 4\nPer item:\nPer item:";
+        assert!(merged_annotations(ambiguous, &calcs, &snapshots, true).is_empty());
+    }
+
+    #[test]
+    fn frozen_inline_calculation_hides_when_any_source_input_changes() {
+        let mut calcs = ratio();
+        calcs[0].expr = None;
+        let original = "Inventory\nCount: 2\nPer item:";
+        let snapshots = capture_line_snapshots(original, &calcs);
+        assert_eq!(
+            merged_annotations(original, &calcs, &snapshots, false)[0].display,
+            "50"
+        );
+        assert!(
+            merged_annotations("Inventory\nCount: 4\nPer item:", &calcs, &snapshots, false)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn control_changes_do_not_refresh_edges_or_clear_filters() {
+        let (mut app, id) = app_with_active_view();
+        app.filters.insert("items".into(), "apple".into());
+        app.live_edges.remove(&id);
+
+        app.control("count".into(), ControlValue::Number(2.0))
+            .unwrap();
+        assert_eq!(
+            app.view.as_ref().unwrap().controls_state["count"],
+            ControlValue::Number(2.0)
+        );
+        assert!(!app.live_edges.contains_key(&id));
+        app.reset_controls().unwrap();
+        assert!(app.view.as_ref().unwrap().controls_state.is_empty());
+        assert!(!app.live_edges.contains_key(&id));
+        assert_eq!(app.filters["items"], "apple");
+    }
+
+    fn app_with_active_view() -> (Desktop, NoteId) {
+        let mut app = Desktop::new(SqliteNoteStore::open(":memory:").unwrap()).unwrap();
+        app.create().unwrap();
+        let note = app.note.as_ref().unwrap();
+        let notes_ai::CompileOutcome::Compiled(spec) = compiler(Default::default())
+            .compile_view_spec(note, "total", None, &[])
+            .unwrap()
+        else {
+            panic!("expected a compiled view");
+        };
+        let id = note.id;
+        app.install(spec).unwrap();
+        (app, id)
+    }
+
+    #[test]
+    fn scenario_evaluates_source_and_linked_controls_without_changing_the_note_or_view() {
+        use notes_domain::{LayoutDirection, ViewPrimitive};
+
+        let (mut app, id) = app_with_active_view();
+        app.edit("Count = 2".into()).unwrap();
+        let mut spec = app.view.clone().unwrap();
+        spec.extraction_rules = vec![ExtractionRule::KeyValueNumbers {
+            pattern: String::new(),
+            output_var: "counts".into(),
+        }];
+        spec.primitive = ViewPrimitive::Stack {
+            direction: LayoutDirection::Vertical,
+            children: vec![
+                ViewPrimitive::Slider {
+                    id: "count".into(),
+                    label: "Count".into(),
+                    min: 1.0,
+                    max: 10.0,
+                    step: 1.0,
+                    default_value: 1.0,
+                },
+                ViewPrimitive::Metric {
+                    label: "Result".into(),
+                    value: Expr::Add(
+                        Box::new(Expr::Add(
+                            Box::new(Expr::Sum(Box::new(Expr::Var("counts".into())))),
+                            Box::new(Expr::Control("count".into())),
+                        )),
+                        Box::new(Expr::Control("extra".into())),
+                    ),
+                    unit: None,
+                },
+                ViewPrimitive::Slider {
+                    id: "extra".into(),
+                    label: "Extra".into(),
+                    min: 1.0,
+                    max: 10.0,
+                    step: 1.0,
+                    default_value: 1.0,
+                },
+            ],
+        };
+        app.install(spec).unwrap();
+        app.pin(true).unwrap();
+        let expected_live = app.evaluated().unwrap();
+        let preview = app
+            .evaluated_preview(
+                "Count = 7",
+                [("extra".into(), ControlValue::Number(3.0))].into(),
+            )
+            .unwrap();
+        let result = |view| match view {
+            EvaluatedView::Stack { children, .. } => match &children[1] {
+                EvaluatedView::Metric { value, .. } => value.clone(),
+                other => panic!("expected metric, got {other:?}"),
+            },
+            other => panic!("expected stack, got {other:?}"),
+        };
+        assert_eq!(result(expected_live.clone()), EvalValue::Number(5.0));
+        assert_eq!(result(preview), EvalValue::Number(17.0));
+        assert_eq!(app.evaluated().unwrap(), expected_live);
+        assert_eq!(app.note.as_ref().unwrap().markdown, "Count = 2");
+        assert_eq!(app.store.get(id).unwrap().unwrap().markdown, "Count = 2");
+        assert!(
+            app.store.list_pinned_views(id).unwrap()[0]
+                .controls_state
+                .is_empty()
+        );
+        assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn pinned_control_preview_persists_only_the_final_value() {
+        let (mut app, id) = app_with_active_view();
+        app.pin(true).unwrap();
+        app.stage_control("count".into(), ControlValue::Number(2.0))
+            .unwrap();
+        app.stage_control("count".into(), ControlValue::Number(3.0))
+            .unwrap();
+        assert_eq!(
+            app.view.as_ref().unwrap().controls_state["count"],
+            ControlValue::Number(3.0)
+        );
+        assert!(
+            app.store.list_pinned_views(id).unwrap()[0]
+                .controls_state
+                .is_empty()
+        );
+
+        app.flush_controls().unwrap();
+        assert_eq!(
+            app.store.list_pinned_views(id).unwrap()[0].controls_state["count"],
+            ControlValue::Number(3.0)
+        );
+
+        app.stage_control("count".into(), ControlValue::Number(4.0))
+            .unwrap();
+        app.open(id).unwrap();
+        assert_eq!(
+            app.view.as_ref().unwrap().controls_state["count"],
+            ControlValue::Number(4.0)
+        );
+        app.reset_controls().unwrap();
+        assert!(
+            app.store.list_pinned_views(id).unwrap()[0]
+                .controls_state
+                .is_empty()
+        );
+    }
+}

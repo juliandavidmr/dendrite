@@ -1,0 +1,256 @@
+name: Release
+
+on:
+  push:
+    branches: [main, master]
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional existing tag (e.g. v0.1.0) to build and publish installers for; leave empty for a dry run"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release-plz-release:
+    name: Release-plz release
+    if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      releases_created: ${{ steps.release-plz.outputs.releases_created }}
+      tag: ${{ steps.extract-tag.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup default 1.96.0
+      - name: Run release-plz release
+        id: release-plz
+        uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract released tag
+        id: extract-tag
+        shell: bash
+        env:
+          RELEASES_JSON: ${{ steps.release-plz.outputs.releases }}
+        run: |
+          tag="$(jq -r '.[0].tag // empty' <<< "${RELEASES_JSON:-[]}")"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  release-plz-pr:
+    name: Release-plz PR
+    needs: [release-plz-release]
+    if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-plz-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup default 1.96.0
+      - name: Run release-plz release-pr
+        uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  resolve-target:
+    name: Resolve packaging target
+    needs: [release-plz-release]
+    if: ${{ always() && (needs.release-plz-release.result == 'success' || needs.release-plz-release.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    outputs:
+      should_package: ${{ steps.resolve.outputs.should_package }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      git_ref: ${{ steps.resolve.outputs.git_ref }}
+    steps:
+      - name: Resolve release target
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          RELEASES_CREATED: ${{ needs.release-plz-release.outputs.releases_created }}
+          RELEASE_PLZ_TAG: ${{ needs.release-plz-release.outputs.tag }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          should_package=false
+          release_tag=""
+          git_ref=""
+          if [[ "$RELEASES_CREATED" == "true" && -n "$RELEASE_PLZ_TAG" ]]; then
+            should_package=true
+            release_tag="$RELEASE_PLZ_TAG"
+            git_ref="refs/tags/$RELEASE_PLZ_TAG"
+          elif [[ "$EVENT_NAME" == "push" && "$REF" == refs/tags/v* ]]; then
+            should_package=true
+            release_tag="$REF_NAME"
+            git_ref="$REF"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            should_package=true
+            if [[ -n "$INPUT_TAG" ]]; then
+              release_tag="$INPUT_TAG"
+              git_ref="refs/tags/$INPUT_TAG"
+            else
+              git_ref="$SHA"
+            fi
+          fi
+          {
+            echo "should_package=${should_package}"
+            echo "release_tag=${release_tag}"
+            echo "git_ref=${git_ref}"
+          } >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Package (${{ matrix.name }})
+    needs: [resolve-target]
+    if: ${{ needs.resolve-target.outputs.should_package == 'true' }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            formats: dmg
+          - name: macos-x64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            formats: dmg
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            formats: "nsis,wix"
+          - name: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            formats: "deb,appimage"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve-target.outputs.git_ref }}
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libx11-xcb-dev \
+            libasound2-dev \
+            libvulkan-dev \
+            libssl-dev \
+            libzstd-dev \
+            file
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup default 1.96.0
+          rustup target add "${{ matrix.target }}"
+      - name: Install Metal toolchain
+        if: runner.os == 'macOS'
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Install cargo-packager
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager
+      - name: Build release binary
+        shell: bash
+        run: cargo build --locked --release -p notes-desktop --target "${{ matrix.target }}"
+      - name: Package installers
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          cargo packager --release \
+            --packages notes-desktop \
+            --target "${{ matrix.target }}" \
+            --formats "${{ matrix.formats }}" \
+            --out-dir dist
+          ls -la dist
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [resolve-target, package]
+    if: ${{ needs.resolve-target.outputs.release_tag != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: installers-*
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+      - name: Upload installers and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-target.outputs.release_tag }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Dendrite $TAG" --generate-notes --draft
+          fi
+          gh release upload "$TAG" release-assets/* --clobber
+          if [[ "$TAG" == *-* ]]; then
+            gh release edit "$TAG" --draft=false --prerelease
+          else
+            gh release edit "$TAG" --draft=false --latest
+          fi

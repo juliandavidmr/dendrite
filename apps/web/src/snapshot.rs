@@ -76,6 +76,8 @@ impl DendriteWebEngine {
                 id,
                 title,
                 markdown,
+                folder_id: None,
+                parent_note_id: None,
                 sync,
             });
             engine

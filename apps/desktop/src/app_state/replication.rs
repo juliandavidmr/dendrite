@@ -6,14 +6,14 @@ use std::{
 };
 
 use notes_domain::{Note, SyncMeta};
-use notes_storage::{NoteStore, SyncSnapshot};
+use notes_storage::SyncSnapshot;
 use notes_sync::{
     EncryptedSyncEnvelope, ReplicaId, SyncBundle, SyncOp, SyncReplica, decrypt_bundle,
     encrypt_bundle,
 };
 use uuid::Uuid;
 
-use super::{Desktop, Result, preview_from_markdown};
+use super::{Desktop, Result};
 
 const MAX_ENVELOPE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -69,16 +69,7 @@ impl Desktop {
                 merged.new_ops,
             ))
         })?;
-        let stored_notes = self.store.list_notes()?;
-        self.previews.clear();
-        self.headers = stored_notes
-            .into_iter()
-            .map(|note| {
-                self.previews
-                    .insert(note.id, preview_from_markdown(&note.markdown));
-                (note.id, note.title, note.sync.modified_at_ms)
-            })
-            .collect();
+        self.reload_hierarchy()?;
         // Opening normally dismisses the outgoing view, which would rewrite synced edges.
         self.note = None;
         self.view = None;
@@ -86,8 +77,8 @@ impl Desktop {
         self.filters.clear();
         self.load_edges()?;
         if let Some(id) = active
-            .filter(|id| self.headers.iter().any(|row| row.0 == *id))
-            .or_else(|| self.headers.first().map(|row| row.0))
+            .filter(|id| self.headers.iter().any(|row| row.id == *id))
+            .or_else(|| self.headers.first().map(|row| row.id))
         {
             self.open(id)?;
         }
@@ -186,6 +177,8 @@ fn project(bundle: &SyncBundle, current: &SyncSnapshot) -> SyncSnapshot {
                     id: *note_id,
                     title: String::new(),
                     markdown: String::new(),
+                    folder_id: None,
+                    parent_note_id: None,
                     sync: SyncMeta {
                         revision: 0,
                         created_at_ms: ts.physical_ms,

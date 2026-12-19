@@ -11,6 +11,8 @@ fn note(value: u128, title: &str, markdown: &str) -> Note {
         id: id(value),
         title: title.into(),
         markdown: markdown.into(),
+        folder_id: None,
+        parent_note_id: None,
         sync: SyncMeta {
             revision: 1,
             created_at_ms: 2,
