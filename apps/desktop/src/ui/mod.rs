@@ -163,6 +163,7 @@ pub struct Editor {
     inspecting: bool,
     show_settings: bool,
     annotations_dirty: bool,
+    note_layout_pending: bool,
     inspected_annotation: Option<usize>,
     status: SharedString,
     code_output: HashMap<usize, (bool, SharedString)>,
@@ -273,6 +274,7 @@ impl Editor {
             inspecting: false,
             show_settings: false,
             annotations_dirty: true,
+            note_layout_pending: true,
             inspected_annotation: None,
             status: "".into(),
             code_output: HashMap::new(),
@@ -362,6 +364,7 @@ impl Editor {
         self.mention_selected = 0;
         self.context_menu = None;
         self.annotations_dirty = true;
+        self.note_layout_pending = true;
         self.inspected_annotation = None;
         self.inspecting = false;
         self.controls.clear();
@@ -1459,8 +1462,10 @@ impl Editor {
             );
         }
 
-        if self.annotations_dirty {
+        let note_layout_pending = self.note_layout_pending;
+        if self.annotations_dirty || self.note_layout_pending {
             self.annotations_dirty = false;
+            self.note_layout_pending = false;
             let entity = cx.entity().downgrade();
             window.on_next_frame(move |_, cx| {
                 let _ = entity.update(cx, |_, cx| cx.notify());
@@ -1801,25 +1806,31 @@ impl Editor {
             let suggestion_strip = self.render_suggestion_strip(cx);
             // Keep a short document's card or suggestion strip directly after its
             // last non-empty line, even when the note ends with a trailing newline.
-            let content_height =
-                (embedded_card.is_some() || suggestion_strip.is_some()).then(|| {
+            let content_height = (embedded_card.is_some() || suggestion_strip.is_some())
+                .then(|| {
                     self.input.update(cx, |input, cx| {
                         let rope = input.text();
-                        let text_len = rope.to_string().trim_end_matches(['\r', '\n']).len();
-                        let last_u16 = rope.offset_to_offset_utf16(text_len);
-                        let first =
-                            input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
+                        let trimmed = rope.to_string();
+                        let trimmed_len = trimmed.trim_end_matches(['\r', '\n']).len();
+                        let rows = rope.offset_to_point(trimmed_len).row + 1;
+                        let last_u16 = rope.offset_to_offset_utf16(trimmed_len);
+                        let first = input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
                         let last = input.bounds_for_range(
                             last_u16..last_u16,
                             Bounds::default(),
                             window,
                             cx,
                         )?;
-                        let height = last.origin.y - first.origin.y + last.size.height;
-                        (height >= last.size.height)
-                            .then_some(height + px(2. * EDITOR_PAD_Y + 12.))
+                        compute_content_height(
+                            trimmed_len,
+                            rows,
+                            first,
+                            last,
+                            note_layout_pending,
+                        )
                     })
-                }).flatten();
+                })
+                .flatten();
             let mut single = div()
                 .id("writing-canvas")
                 .flex_1()
@@ -2567,6 +2578,22 @@ fn status_is_error(status: &SharedString) -> bool {
         || lower.contains("cannot be written")
 }
 
+fn compute_content_height(
+    trimmed_len: usize,
+    rows: usize,
+    first: Bounds<Pixels>,
+    last: Bounds<Pixels>,
+    note_layout_pending: bool,
+) -> Option<Pixels> {
+    if note_layout_pending || trimmed_len == 0 || last.origin.x <= px(0.) {
+        return None;
+    }
+    let line_h = last.size.height.max(first.size.height);
+    let height = last.origin.y - first.origin.y + line_h;
+    let min_expected = line_h * rows as f32 - px(1.);
+    (line_h > px(0.) && height >= min_expected).then_some(height + px(2. * EDITOR_PAD_Y + 12.))
+}
+
 fn split_markdown_at_line(markdown: &str, anchor_line: usize) -> Option<(String, String, usize)> {
     let mut offset = 0usize;
     for (idx, raw) in markdown.split_inclusive('\n').enumerate() {
@@ -3259,5 +3286,40 @@ mod tests {
         assert!(!status_is_error(&"".into()));
         assert!(!status_is_error(&"Saved locally".into()));
         assert!(!status_is_error(&"Unsaved…".into()));
+    }
+
+    #[test]
+    fn content_height_never_clamps_unlaid_out_or_stale_multiline_notes() {
+        let line_h = px(22.);
+        let first = Bounds::new(point(px(0.), px(0.)), size(px(0.), line_h));
+        let laid_out_8_rows = Bounds::new(point(px(140.), px(22. * 7.)), size(px(0.), line_h));
+        let stale_1_row = Bounds::new(point(px(120.), px(0.)), size(px(0.), line_h));
+        let fallback_origin = Bounds::new(point(px(0.), px(0.)), size(px(0.), line_h));
+
+        // Never clamp while initial note layout is still pending.
+        assert_eq!(
+            compute_content_height(100, 8, first, laid_out_8_rows, true),
+            None
+        );
+        // Never clamp empty notes.
+        assert_eq!(
+            compute_content_height(0, 1, first, laid_out_8_rows, false),
+            None
+        );
+        // Reject fallback (0, 0) bounds and stale 1-row bounds for an 8-row note.
+        assert_eq!(
+            compute_content_height(100, 8, first, fallback_origin, false),
+            None
+        );
+        assert_eq!(
+            compute_content_height(100, 8, first, stale_1_row, false),
+            None
+        );
+        // Accept full 8-row bounds (including notes with a trailing newline trimmed by caller).
+        let expected = line_h * 8. + px(2. * EDITOR_PAD_Y + 12.);
+        assert_eq!(
+            compute_content_height(100, 8, first, laid_out_8_rows, false),
+            Some(expected)
+        );
     }
 }
