@@ -31,6 +31,7 @@ fn view() -> ViewSpec {
         referenced_notes: vec![],
         extraction_rules: vec![],
         drift_signature: String::new(),
+        anchor_line: None,
         primitive: ViewPrimitive::Stack {
             direction: LayoutDirection::Vertical,
             children: vec![],

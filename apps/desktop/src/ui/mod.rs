@@ -10,6 +10,7 @@ pub mod theme;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     time::Duration,
 };
@@ -28,8 +29,9 @@ use gpui_component::{
 use notes_ai::{AiError, CompileOutcome};
 use notes_domain::{
     AiRoutingConfig, CompiledInlineCalc, FolderId, InlineCalcKind, Note, NoteId, ProactiveAnalysis,
-    ProviderConfig, Suggestion, TaskCategory, ViewSpec,
+    ProviderConfig, Suggestion, TaskCategory, ViewSpec, ViewSpecId,
 };
+use notes_runner::CodeBlock;
 use notes_storage::NoteCandidate;
 
 use crate::app_state::{
@@ -62,6 +64,23 @@ struct CachedAnalysis {
     markdown: String,
     settings: AiRoutingConfig,
     analysis: ProactiveAnalysis,
+}
+
+struct EditorDocCache {
+    note_id: NoteId,
+    markdown_hash: u64,
+    view_id: Option<ViewSpecId>,
+    selection: Option<Range<usize>>,
+    drifted: bool,
+    local_suggestions: Vec<Suggestion>,
+    code_blocks: Vec<CodeBlock>,
+}
+
+struct SplitCanvas {
+    anchor_line: usize,
+    top: InputEntity,
+    bottom: InputEntity,
+    _subs: Vec<Subscription>,
 }
 
 struct PositionedAnnotation {
@@ -117,8 +136,11 @@ pub struct Editor {
     settings: settings::Settings,
     controls: derived::Controls,
     live: live::LiveState,
-    view_visibility: inline::ViewVisibility,
-    view_placement_override: Option<inline::ViewPlacement>,
+    lens_mode: Option<inline::LensMode>,
+    last_open_lens: inline::LensMode,
+    split_canvas: Option<SplitCanvas>,
+    syncing_split: bool,
+    suppress_ai_reset: bool,
     syncing_controls: bool,
     selection: Option<Range<usize>>,
     links: Option<Vec<NoteCandidate>>,
@@ -130,6 +152,8 @@ pub struct Editor {
     ai_calc_snapshots: InlineCalcSnapshot,
     analysis_history: VecDeque<CachedAnalysis>,
     annotation_cache: Option<AnnotationCache>,
+    doc_cache: Option<EditorDocCache>,
+    sidebar_search_cache: Option<(String, u64, Option<HashSet<NoteId>>)>,
     expanded_folders: HashSet<FolderId>,
     expanded_notes: HashSet<NoteId>,
     folder_draft: Option<FolderDraftMode>,
@@ -222,8 +246,11 @@ impl Editor {
             settings,
             controls: Default::default(),
             live: Default::default(),
-            view_visibility: inline::ViewVisibility::Expanded,
-            view_placement_override: None,
+            lens_mode: None,
+            last_open_lens: inline::LensMode::Embedded,
+            split_canvas: None,
+            syncing_split: false,
+            suppress_ai_reset: false,
             syncing_controls: false,
             selection: None,
             links: None,
@@ -235,6 +262,8 @@ impl Editor {
             ai_calc_snapshots: InlineCalcSnapshot::default(),
             analysis_history: VecDeque::new(),
             annotation_cache: None,
+            doc_cache: None,
+            sidebar_search_cache: None,
             expanded_folders: HashSet::new(),
             expanded_notes: HashSet::new(),
             folder_draft: None,
@@ -299,19 +328,23 @@ impl Editor {
         self.inspecting = false;
         self.controls.clear();
         self.discard_live_changes();
-        self.view_visibility = inline::ViewVisibility::Expanded;
-        self.view_placement_override = None;
+        self.lens_mode = None;
+        self.last_open_lens = inline::LensMode::Embedded;
+        self.split_canvas = None;
+        self.doc_cache = None;
         self.views_panel = matches!(
-            self.effective_view_placement(),
-            Some(inline::ViewPlacement::Drawer)
+            self.effective_lens_mode(),
+            Some(inline::LensMode::Drawer)
         );
         self.annotations_dirty = true;
     }
 
     fn load_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.discard_live_changes();
-        self.view_visibility = inline::ViewVisibility::Expanded;
-        self.view_placement_override = None;
+        self.lens_mode = None;
+        self.last_open_lens = inline::LensMode::Embedded;
+        self.split_canvas = None;
+        self.doc_cache = None;
         self.cancel_save_job();
         self.dirty_save = false;
         self.cancel_job();
@@ -332,6 +365,10 @@ impl Editor {
         self.inspected_annotation = None;
         self.inspecting = false;
         self.controls.clear();
+        self.views_panel = matches!(
+            self.effective_lens_mode(),
+            Some(inline::LensMode::Drawer)
+        );
         let text = self
             .state
             .note
@@ -343,10 +380,12 @@ impl Editor {
         {
             self.remember_analysis(note_id, text.clone(), analysis);
         }
+        self.syncing_split = true;
         self.input.update(cx, |input, cx| {
             input.set_value(text, window, cx);
             input.focus(window, cx);
         });
+        self.syncing_split = false;
         self.schedule_drift(window, cx);
         self.schedule_proactive_suggest(window, cx);
         cx.notify();
@@ -473,8 +512,19 @@ impl Editor {
                 return;
             }
             let job_settings = settings.clone();
+            let (linked_candidates, linked_texts) = this
+                .update_in(cx, |editor, _, _| editor.state.linked_candidates_with_texts())
+                .unwrap_or_default();
             let result = executor
-                .spawn(async move { run_job(job_settings, &note, Job::Analyze(None)) })
+                .spawn(async move {
+                    run_job_with_candidates(
+                        job_settings,
+                        &note,
+                        Job::Analyze(None),
+                        linked_candidates,
+                        linked_texts,
+                    )
+                })
                 .await;
             let _ = this.update_in(cx, |editor, _, cx| {
                 editor.suggest_busy = false;
@@ -524,21 +574,32 @@ impl Editor {
     }
 
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.syncing_split {
+            return;
+        }
         let text = self.input.read(cx).value();
         let Some(note) = &self.state.note else { return };
         if note.markdown == text.as_ref() {
             return;
         }
+        let preserve_ai = self.suppress_ai_reset;
         self.discard_live_changes();
-        self.cancel_job();
-        self.cancel_suggest_job();
+        self.doc_cache = None;
+        if !preserve_ai {
+            self.cancel_job();
+            self.cancel_suggest_job();
+            self.ai_suggestions.clear();
+        }
         self.code_output.clear();
-        self.ai_suggestions.clear();
         self.annotation_cache = None;
         self.annotations_dirty = true;
         let result = self.state.stage_edit(text.to_string());
         if report(&mut self.status, result, "Unsaved…").is_some() {
-            self.restore_analysis();
+            if !preserve_ai {
+                self.restore_analysis();
+            } else if let Some(note_id) = self.state.note.as_ref().map(|n| n.id) {
+                self.last_suggested = Some((note_id, text.to_string()));
+            }
             self.dirty_save = true;
             self.schedule_save(window, cx);
             let cursor = self.input.read(cx).cursor();
@@ -552,7 +613,9 @@ impl Editor {
             });
             self.mention_selected = 0;
             self.schedule_drift(window, cx);
-            self.schedule_proactive_suggest(window, cx);
+            if !preserve_ai {
+                self.schedule_proactive_suggest(window, cx);
+            }
         }
         self.capture_selection(window, cx);
         cx.notify();
@@ -697,6 +760,30 @@ impl Editor {
         }
         self.busy = true;
         let settings = self.state.settings.clone();
+        let (extra_candidates, extra_texts) = match &job {
+            Job::Compile { candidates, .. } => {
+                (Vec::new(), self.state.candidate_texts(candidates))
+            }
+            Job::Analyze(_) => self.state.linked_candidates_with_texts(),
+            Job::Revise { view, .. } => {
+                let ids: Vec<(NoteId, String)> = view
+                    .referenced_notes
+                    .iter()
+                    .map(|&id| {
+                        let title = self
+                            .state
+                            .note_headers()
+                            .iter()
+                            .find(|h| h.id == id)
+                            .map(|h| h.title.clone())
+                            .unwrap_or_default();
+                        (id, title)
+                    })
+                    .collect();
+                let texts = self.state.candidate_texts(&ids);
+                (ids, texts)
+            }
+        };
         let executor = cx.background_executor().clone();
         self.job = Some(cx.spawn_in(window, async move |this, cx| {
             if matches!(job, Job::Revise { debounce: true, .. }) {
@@ -704,7 +791,15 @@ impl Editor {
             }
             let job_settings = settings.clone();
             let result = executor
-                .spawn(async move { run_job(job_settings, &note, job) })
+                .spawn(async move {
+                    run_job_with_candidates(
+                        job_settings,
+                        &note,
+                        job,
+                        extra_candidates,
+                        extra_texts,
+                    )
+                })
                 .await;
             let _ = this.update_in(cx, |editor, _, cx| {
                 editor.busy = false;
@@ -831,8 +926,55 @@ impl Editor {
         cx.notify();
     }
 
-    pub(super) fn collected_suggestions(&self) -> Vec<Suggestion> {
-        let mut suggestions = self.state.suggestions(self.selection.clone());
+    fn ensure_doc_cache(&mut self) {
+        let Some(note) = self.state.note.as_ref() else {
+            self.doc_cache = None;
+            return;
+        };
+        let markdown_hash = hash_str(&note.markdown);
+        let view_id = self.state.view.as_ref().map(|v| v.id);
+        let valid = self.doc_cache.as_ref().is_some_and(|cache| {
+            cache.note_id == note.id
+                && cache.markdown_hash == markdown_hash
+                && cache.view_id == view_id
+                && cache.selection == self.selection
+        });
+        if !valid {
+            let drifted = self.state.drift();
+            let local_suggestions = self.state.suggestions(self.selection.clone());
+            let code_blocks = self.state.code_blocks();
+            self.doc_cache = Some(EditorDocCache {
+                note_id: note.id,
+                markdown_hash,
+                view_id,
+                selection: self.selection.clone(),
+                drifted,
+                local_suggestions,
+                code_blocks,
+            });
+        }
+    }
+
+    pub(super) fn cached_drifted(&mut self) -> bool {
+        self.ensure_doc_cache();
+        self.doc_cache.as_ref().is_some_and(|cache| cache.drifted)
+    }
+
+    pub(super) fn cached_code_blocks(&mut self) -> Vec<CodeBlock> {
+        self.ensure_doc_cache();
+        self.doc_cache
+            .as_ref()
+            .map(|cache| cache.code_blocks.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn collected_suggestions(&mut self) -> Vec<Suggestion> {
+        self.ensure_doc_cache();
+        let mut suggestions = self
+            .doc_cache
+            .as_ref()
+            .map(|cache| cache.local_suggestions.clone())
+            .unwrap_or_default();
         for suggestion in &self.ai_suggestions {
             let label = suggestion.label.trim();
             let duplicate = suggestions.iter().any(|item| {
@@ -843,6 +985,112 @@ impl Editor {
             }
         }
         suggestions
+    }
+
+    pub(super) fn sync_split_texts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(split) = self.split_canvas.as_ref() else {
+            return;
+        };
+        let Some(markdown) = self.state.note.as_ref().map(|n| n.markdown.clone()) else {
+            return;
+        };
+        let Some((top_text, bottom_text, _)) = split_markdown_at_line(&markdown, split.anchor_line)
+        else {
+            self.split_canvas = None;
+            return;
+        };
+        let top_entity = split.top.clone();
+        let bottom_entity = split.bottom.clone();
+        self.syncing_split = true;
+        if top_entity.read(cx).value().as_ref() != top_text {
+            top_entity.update(cx, |input, cx| input.set_value(top_text, window, cx));
+        }
+        if bottom_entity.read(cx).value().as_ref() != bottom_text {
+            bottom_entity.update(cx, |input, cx| input.set_value(bottom_text, window, cx));
+        }
+        self.syncing_split = false;
+    }
+
+    fn sync_split_canvas(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(usize, usize)> {
+        let mode = self.effective_lens_mode()?;
+        if mode != inline::LensMode::Embedded {
+            self.split_canvas = None;
+            return None;
+        }
+        let spec = self.state.view.clone()?;
+        let markdown = self.state.note.as_ref()?.markdown.clone();
+        let anchor_line = {
+            let model = self.live_model()?;
+            inline::resolve_anchor_line(&spec, &markdown, &model.0)
+        };
+        let Some((top_text, bottom_text, sep_len)) =
+            split_markdown_at_line(&markdown, anchor_line)
+        else {
+            self.split_canvas = None;
+            return None;
+        };
+        let bottom_byte_offset = top_text.len() + sep_len;
+        let needs_create = self.split_canvas.is_none();
+        if needs_create {
+            let top = cx.new(|cx| {
+                let mut state = InputState::new(window, cx).auto_grow(1, 500);
+                state.set_value(top_text.clone(), window, cx);
+                state
+            });
+            let bottom = cx.new(|cx| {
+                let mut state = InputState::new(window, cx).auto_grow(1, 500);
+                state.set_value(bottom_text.clone(), window, cx);
+                state
+            });
+            let top_for_sub = top.clone();
+            let bottom_for_sub = bottom.clone();
+            let sub_top = cx.subscribe_in(&top, window, move |this, _, event, window, cx| {
+                if matches!(event, InputEvent::Change) && !this.syncing_split {
+                    let top_val = top_for_sub.read(cx).value();
+                    let combined = format!("{}\n{}", top_val, bottom_for_sub.read(cx).value());
+                    if let Some(split) = this.split_canvas.as_mut() {
+                        split.anchor_line = top_val.matches('\n').count();
+                    }
+                    this.syncing_split = true;
+                    this.input
+                        .update(cx, |input, cx| input.set_value(combined, window, cx));
+                    this.syncing_split = false;
+                    this.edit(window, cx);
+                }
+            });
+            let top_for_sub2 = top.clone();
+            let bottom_for_sub2 = bottom.clone();
+            let sub_bottom = cx.subscribe_in(&bottom, window, move |this, _, event, window, cx| {
+                if matches!(event, InputEvent::Change) && !this.syncing_split {
+                    let combined = format!(
+                        "{}\n{}",
+                        top_for_sub2.read(cx).value(),
+                        bottom_for_sub2.read(cx).value()
+                    );
+                    this.syncing_split = true;
+                    this.input
+                        .update(cx, |input, cx| input.set_value(combined, window, cx));
+                    this.syncing_split = false;
+                    this.edit(window, cx);
+                }
+            });
+            self.split_canvas = Some(SplitCanvas {
+                anchor_line,
+                top,
+                bottom,
+                _subs: vec![sub_top, sub_bottom],
+            });
+        } else {
+            if let Some(split) = self.split_canvas.as_mut() {
+                split.anchor_line = anchor_line;
+            }
+            self.sync_split_texts(window, cx);
+        }
+        Some((anchor_line, bottom_byte_offset))
     }
 
     fn center(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1315,23 +1563,232 @@ impl Editor {
             (left, top, rows)
         });
 
-        let micro = self.render_numeric_overlay(editor_width, &positioned_annotations, window, cx);
-        let live_card = self.render_inline_view(window, cx);
-        // Keep a short document's card directly after its last line, not at the window edge.
-        let content_height = live_card.as_ref().and_then(|_| {
-            self.input.update(cx, |input, cx| {
-                let end = input.text().len_utf16();
-                let last = input.bounds_for_range(end..end, Bounds::default(), window, cx)?;
-                let first = input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
-                let height = last.origin.y - first.origin.y + last.size.height;
-                let rows = input.text().offset_to_point(input.text().len()).row + 1;
-                // Offscreen ranges may return the layout origin.
-                (last.origin.x > px(0.) && height >= last.size.height * rows as f32)
-                    .then_some(height + px(2. * EDITOR_PAD_Y + 8.))
+        let status_banner = status_is_error(&self.status).then(|| self.status.clone());
+        let split_info = self.sync_split_canvas(window, cx);
+        let floating_anchor = if self.effective_lens_mode() == Some(inline::LensMode::Floating) {
+            let spec = self.state.view.clone();
+            let md = self.state.note.as_ref().map(|n| n.markdown.clone());
+            spec.zip(md).and_then(|(spec, md)| {
+                let anchor_line = {
+                    let model = self.live_model()?;
+                    inline::resolve_anchor_line(&spec, &md, &model.0)
+                };
+                self.input.update(cx, |input, cx| {
+                    let origin = input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
+                    let rope = input.text();
+                    let line_start = rope.line_start_offset(anchor_line);
+                    let u16_pos = rope.offset_to_offset_utf16(line_start);
+                    let bounds =
+                        input.bounds_for_range(u16_pos..u16_pos, Bounds::default(), window, cx)?;
+                    let top = px(EDITOR_PAD_Y) + (bounds.origin.y - origin.origin.y);
+                    Some((px(EDITOR_PAD_X), top, bounds.size.height))
+                })
             })
-        });
-        let mut canvas =
-            div()
+        } else {
+            None
+        };
+        let floating_card = floating_anchor
+            .and_then(|pos| self.render_floating_view(editor_width, pos, window, cx));
+        let embedded_card = self.render_embedded_view(window, cx);
+
+        let mut canvas = if let (Some((anchor_line, bottom_byte_offset)), Some(split)) =
+            (split_info, self.split_canvas.as_ref())
+        {
+            let top_entity = split.top.clone();
+            let bottom_entity = split.bottom.clone();
+            let cached_rows = &self.annotation_cache.as_ref().unwrap().rows;
+            let top_rows: Vec<&CachedAnnotation> = cached_rows
+                .iter()
+                .filter(|c| c.row.line <= anchor_line)
+                .collect();
+            let top_positioned =
+                position_annotations_in_input(&top_entity, &top_rows, 0, window, cx);
+            let bottom_rows: Vec<&CachedAnnotation> = cached_rows
+                .iter()
+                .filter(|c| c.row.line > anchor_line)
+                .collect();
+            let bottom_positioned = position_annotations_in_input(
+                &bottom_entity,
+                &bottom_rows,
+                bottom_byte_offset,
+                window,
+                cx,
+            );
+            let top_micro = self.render_numeric_overlay_for_input(
+                &top_entity,
+                0,
+                editor_width,
+                &top_positioned,
+                window,
+                cx,
+            );
+            let bottom_micro = self.render_numeric_overlay_for_input(
+                &bottom_entity,
+                anchor_line + 1,
+                editor_width,
+                &bottom_positioned,
+                window,
+                cx,
+            );
+            let top_diffs = self.render_what_if_diff_pills(
+                &top_entity,
+                0,
+                anchor_line + 1,
+                &top_positioned,
+                window,
+                cx,
+            );
+            let bottom_line_count = bottom_entity
+                .read(cx)
+                .text()
+                .offset_to_point(bottom_entity.read(cx).text().len())
+                .row
+                + 1;
+            let bottom_diffs = self.render_what_if_diff_pills(
+                &bottom_entity,
+                anchor_line + 1,
+                bottom_line_count,
+                &bottom_positioned,
+                window,
+                cx,
+            );
+            let top_for_key = top_entity.clone();
+            let bottom_for_key = bottom_entity.clone();
+            let top_for_key2 = top_entity.clone();
+            let bottom_for_key2 = bottom_entity.clone();
+            let mut scroll = div()
+                .id("writing-canvas")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("markdown-top")
+                        .relative()
+                        .w_full()
+                        .flex_shrink_0()
+                        .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "down" {
+                                let at_last = {
+                                    let input = top_for_key.read(cx);
+                                    let rope = input.text();
+                                    let cur_row = rope.offset_to_point(input.cursor()).row;
+                                    let end_row = rope.offset_to_point(rope.len()).row;
+                                    cur_row >= end_row
+                                };
+                                if at_last {
+                                    bottom_for_key.update(cx, |b, cx| {
+                                        b.set_cursor_position(
+                                            gpui_component::input::Position::new(0, 0),
+                                            window,
+                                            cx,
+                                        );
+                                        b.focus(window, cx);
+                                    });
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                }
+                            }
+                        }))
+                        .child(
+                            Input::new(&top_entity)
+                                .appearance(false)
+                                .px(px(EDITOR_PAD_X))
+                                .py(px(EDITOR_PAD_Y)),
+                        )
+                        .when(!top_positioned.is_empty(), |wrap| {
+                            wrap.child(render_static_annotation_pills(top_positioned))
+                        })
+                        .when_some(top_diffs, |wrap, pills| wrap.child(pills))
+                        .when_some(top_micro, |wrap, overlay| wrap.child(overlay)),
+                );
+            if let Some(card) = embedded_card {
+                scroll = scroll.child(card);
+            }
+            scroll.child(
+                div()
+                    .id("markdown-bottom")
+                    .relative()
+                    .w_full()
+                    .flex_shrink_0()
+                    .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "up" {
+                            let at_first = {
+                                let input = bottom_for_key2.read(cx);
+                                input.text().offset_to_point(input.cursor()).row == 0
+                            };
+                            if at_first {
+                                top_for_key2.update(cx, |t, cx| {
+                                    let end_pt = t.text().offset_to_point(t.text().len());
+                                    t.set_cursor_position(
+                                        gpui_component::input::Position::new(
+                                            end_pt.row as u32,
+                                            end_pt.column as u32,
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                    t.focus(window, cx);
+                                });
+                                cx.stop_propagation();
+                                window.prevent_default();
+                            }
+                        }
+                    }))
+                    .child(
+                        Input::new(&bottom_entity)
+                            .appearance(false)
+                            .px(px(EDITOR_PAD_X))
+                            .py(px(EDITOR_PAD_Y)),
+                    )
+                    .when(!bottom_positioned.is_empty(), |wrap| {
+                        wrap.child(render_static_annotation_pills(bottom_positioned))
+                    })
+                    .when_some(bottom_diffs, |wrap, pills| wrap.child(pills))
+                    .when_some(bottom_micro, |wrap, overlay| wrap.child(overlay)),
+            )
+        } else {
+            let input_entity = self.input.clone();
+            let line_count = input_entity
+                .read(cx)
+                .text()
+                .offset_to_point(input_entity.read(cx).text().len())
+                .row
+                + 1;
+            let micro = self.render_numeric_overlay_for_input(
+                &input_entity,
+                0,
+                editor_width,
+                &positioned_annotations,
+                window,
+                cx,
+            );
+            let diff_pills = self.render_what_if_diff_pills(
+                &input_entity,
+                0,
+                line_count,
+                &positioned_annotations,
+                window,
+                cx,
+            );
+            // Keep a short document's card directly after its last non-empty line,
+            // even when the note ends with a trailing newline.
+            let content_height = embedded_card.as_ref().and_then(|_| {
+                self.input.update(cx, |input, cx| {
+                    let rope = input.text();
+                    let text_len = rope.to_string().trim_end_matches(['\r', '\n']).len();
+                    let last_u16 = rope.offset_to_offset_utf16(text_len);
+                    let first = input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
+                    let last =
+                        input.bounds_for_range(last_u16..last_u16, Bounds::default(), window, cx)?;
+                    let height = last.origin.y - first.origin.y + last.size.height;
+                    (height >= last.size.height).then_some(height + px(2. * EDITOR_PAD_Y + 12.))
+                })
+            });
+            let mut single = div()
                 .id("writing-canvas")
                 .flex_1()
                 .min_h_0()
@@ -1617,7 +2074,9 @@ impl Editor {
                             )
                         })
                         // Floating inline @ mention picker popover
+                        .when_some(diff_pills, |wrap, pills| wrap.child(pills))
                         .when_some(micro, |wrap, overlay| wrap.child(overlay))
+                        .when_some(floating_card, |wrap, card| wrap.child(card))
                         .when_some(mention_popover, |editor_wrap, (left, top, rows)| {
                             editor_wrap.child(
                                 div()
@@ -1755,9 +2214,11 @@ impl Editor {
                         }),
                 );
 
-        if let Some(card) = live_card {
-            canvas = canvas.child(card);
-        }
+            if let Some(card) = embedded_card {
+                single = single.child(card);
+            }
+            single
+        };
         if let Some(code) = self.code_panel(cx) {
             canvas = canvas.child(
                 div()
@@ -1772,6 +2233,44 @@ impl Editor {
             );
         }
 
+        if let Some(err_message) = status_banner {
+            root = root.child(
+                div()
+                    .id("status-error-banner")
+                    .mx_4()
+                    .mb_1()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(theme::tint_danger())
+                    .border_1()
+                    .border_color(theme::danger().opacity(0.3))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme::danger())
+                            .truncate()
+                            .child(err_message),
+                    )
+                    .child(
+                        Button::new("dismiss-status-error")
+                            .label("Dismiss")
+                            .ghost()
+                            .xsmall()
+                            .compact()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.status = "".into();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
         root = root.child(canvas);
         root
     }
@@ -1825,7 +2324,7 @@ fn ai_loader_emblem() -> impl IntoElement {
         .relative()
         .size(px(18.))
         .flex_shrink_0()
-        // Outer organic dual-arc orbit with gentle sinusoidal wobble
+        // Outer orbital arc
         .child(
             div().absolute().inset_0().child(
                 icons::icon_sized(
@@ -1837,66 +2336,12 @@ fn ai_loader_emblem() -> impl IntoElement {
                     "ai-orbit-outer",
                     Animation::new(Duration::from_millis(2400)).repeat(),
                     |icon, delta| {
-                        let angle = delta + 0.06 * (delta * std::f32::consts::TAU).sin();
-                        icon.with_transformation(Transformation::rotate(rotation_turn(angle)))
+                        icon.with_transformation(Transformation::rotate(rotation_turn(delta)))
                     },
                 ),
             ),
         )
-        // Counter-rotating tilted orbital ellipse that breathes in scale
-        .child(
-            div().absolute().inset_0().child(
-                icons::icon_sized(
-                    icons::AI_ORBIT_INNER,
-                    18.0,
-                    theme::claude_warm().opacity(0.28),
-                )
-                .with_animation(
-                    "ai-orbit-inner",
-                    Animation::new(Duration::from_millis(3600)).repeat(),
-                    |icon, delta| {
-                        let breath = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
-                        let scale = 0.90 + 0.14 * breath;
-                        icon.with_transformation(
-                            Transformation::rotate(rotation_turn(1.0 - delta))
-                                .with_scaling(size(scale, scale)),
-                        )
-                    },
-                ),
-            ),
-        )
-        // Echo 45-degree offset counter-rotating Bezier star (4 <-> 8 point bloom)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    icons::icon_sized(icons::AI_BLOOM, 10.0, theme::claude_warm()).with_animation(
-                        "ai-bloom-echo-xf",
-                        Animation::new(Duration::from_millis(2200)).repeat(),
-                        |icon, delta| {
-                            let echo = 0.5 + 0.5 * (delta * std::f32::consts::TAU).cos();
-                            let scale = 0.65 + 0.38 * echo;
-                            icon.with_transformation(
-                                Transformation::rotate(rotation_turn(0.125 - delta * 0.25))
-                                    .with_scaling(size(scale, scale)),
-                            )
-                        },
-                    ),
-                )
-                .with_animation(
-                    "ai-bloom-echo-op",
-                    Animation::new(Duration::from_millis(2200)).repeat(),
-                    |el, delta| {
-                        let echo = 0.5 + 0.5 * (delta * std::f32::consts::TAU).cos();
-                        el.opacity(0.16 + 0.34 * echo)
-                    },
-                ),
-        )
-        // Primary breathing Bezier star
+        // Primary breathing star
         .child(
             div()
                 .absolute()
@@ -1910,21 +2355,13 @@ fn ai_loader_emblem() -> impl IntoElement {
                         Animation::new(Duration::from_millis(2200)).repeat(),
                         |icon, delta| {
                             let breath = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
-                            let scale = 0.76 + 0.30 * breath;
+                            let scale = 0.80 + 0.24 * breath;
                             icon.with_transformation(
                                 Transformation::rotate(rotation_turn(delta * 0.5))
                                     .with_scaling(size(scale, scale)),
                             )
                         },
                     ),
-                )
-                .with_animation(
-                    "ai-bloom-main-op",
-                    Animation::new(Duration::from_millis(2200)).repeat(),
-                    |el, delta| {
-                        let breath = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
-                        el.opacity(0.55 + 0.40 * breath)
-                    },
                 ),
         )
 }
@@ -2002,15 +2439,31 @@ fn proactive_suggest_eligible(
     !last_suggested.is_some_and(|(id, md)| *id == note.id && md == &note.markdown)
 }
 
+#[cfg(test)]
 fn run_job(
     config: notes_domain::AiRoutingConfig,
     note: &notes_domain::Note,
     job: Job,
 ) -> std::result::Result<JobResult, AiError> {
+    run_job_with_candidates(config, note, job, Vec::new(), HashMap::new())
+}
+
+fn run_job_with_candidates(
+    config: notes_domain::AiRoutingConfig,
+    note: &notes_domain::Note,
+    job: Job,
+    extra_candidates: Vec<(NoteId, String)>,
+    candidate_texts: HashMap<NoteId, String>,
+) -> std::result::Result<JobResult, AiError> {
     let compiler = compiler(config);
     match job {
         Job::Analyze(selection) => {
-            let mut analysis = compiler.analyze_note(note, selection)?;
+            let mut analysis = compiler.analyze_note_with_candidates(
+                note,
+                selection,
+                &extra_candidates,
+                &candidate_texts,
+            )?;
             for suggestion in &mut analysis.suggestions {
                 suggestion.view.drift_signature =
                     notes_eval::compute_drift_signature(&note.markdown);
@@ -2021,7 +2474,13 @@ fn run_job(
             intent,
             selection,
             candidates,
-        } => match compiler.compile_view_spec(note, &intent, selection.clone(), &candidates)? {
+        } => match compiler.compile_view_spec_with_notes(
+            note,
+            &intent,
+            selection.clone(),
+            &candidates,
+            &candidate_texts,
+        )? {
             CompileOutcome::Compiled(mut view) => {
                 view.drift_signature = notes_eval::compute_drift_signature(&note.markdown);
                 Ok(JobResult::View(Box::new(view)))
@@ -2048,6 +2507,157 @@ fn run_job(
             Ok(JobResult::View(Box::new(next)))
         }
     }
+}
+
+fn hash_str(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn status_is_error(status: &SharedString) -> bool {
+    let s = status.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("ai:")
+        || lower.starts_with("could not")
+        || lower.starts_with("cannot ")
+        || lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("timed out")
+        || lower.contains("invalid")
+        || lower.contains("changed; no preview")
+        || lower.contains("did not accept")
+        || lower.contains("cannot be written")
+}
+
+fn split_markdown_at_line(markdown: &str, anchor_line: usize) -> Option<(String, String, usize)> {
+    let mut offset = 0usize;
+    for (idx, raw) in markdown.split_inclusive('\n').enumerate() {
+        offset += raw.len();
+        if idx == anchor_line {
+            let sep_len = if raw.ends_with("\r\n") {
+                2
+            } else if raw.ends_with('\n') {
+                1
+            } else {
+                return None;
+            };
+            let top = markdown[..offset - sep_len].to_owned();
+            let bottom = markdown[offset..].to_owned();
+            if bottom.trim().is_empty() {
+                return None;
+            }
+            return Some((top, bottom, sep_len));
+        }
+    }
+    None
+}
+
+fn position_annotations_in_input(
+    target_input: &InputEntity,
+    rows: &[&CachedAnnotation],
+    byte_offset: usize,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) -> Vec<PositionedAnnotation> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    target_input.update(cx, |input, cx| {
+        let Some(origin) = input.bounds_for_range(0..0, Bounds::default(), window, cx) else {
+            return Vec::new();
+        };
+        let visible_top = origin.origin.y;
+        let targets: Vec<(&CachedAnnotation, usize)> = {
+            let rope = input.text();
+            rows.iter()
+                .filter_map(|cached| {
+                    let local_byte = cached.row.anchor_byte.checked_sub(byte_offset)?;
+                    Some((*cached, rope.offset_to_offset_utf16(local_byte)))
+                })
+                .collect()
+        };
+        targets
+            .into_iter()
+            .filter_map(|(CachedAnnotation { row, label, .. }, utf16)| {
+                let bounds = input.bounds_for_range(utf16..utf16, Bounds::default(), window, cx)?;
+                if bounds.origin.x <= px(0.) {
+                    return None;
+                }
+                let top = px(EDITOR_PAD_Y) + (bounds.origin.y - visible_top);
+                let left = px(EDITOR_PAD_X) + bounds.origin.x + px(ANNOTATION_GAP_X);
+                Some(PositionedAnnotation {
+                    line: row.line,
+                    left,
+                    top,
+                    height: bounds.size.height,
+                    kind: row.kind,
+                    label: label.clone(),
+                    expression: row.expression.clone(),
+                    display: row.display.clone(),
+                    is_error: row.is_error,
+                    is_ai: row.is_ai,
+                    is_loading: row.is_loading,
+                })
+            })
+            .collect()
+    })
+}
+
+fn render_static_annotation_pills(pills: Vec<PositionedAnnotation>) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .children(pills.into_iter().enumerate().map(|(idx, pill)| {
+            let (bg, fg, border) = if pill.is_loading {
+                (
+                    theme::surface_subtle(),
+                    theme::ink_muted(),
+                    theme::border_subtle(),
+                )
+            } else if pill.is_error || pill.kind == InlineCalcKind::Notice {
+                (
+                    theme::tint_danger(),
+                    theme::danger(),
+                    theme::danger().opacity(0.28),
+                )
+            } else {
+                (
+                    theme::tint_warm(),
+                    theme::claude_warm(),
+                    theme::tint_warm_border(),
+                )
+            };
+            div()
+                .id(("split-ann-pill", idx))
+                .absolute()
+                .left(pill.left)
+                .top(pill.top)
+                .h(pill.height)
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .h(px(19.))
+                        .flex()
+                        .items_center()
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .rounded(px(theme::RADIUS_SM))
+                        .px(px(6.))
+                        .text_size(px(11.))
+                        .line_height(px(11.))
+                        .font_medium()
+                        .text_color(fg)
+                        .whitespace_nowrap()
+                        .child(pill.label),
+                )
+        }))
 }
 
 fn utf8_to_utf16_offset(text: &str, byte_offset: usize) -> usize {
@@ -2558,6 +3168,7 @@ mod tests {
                         referenced_notes: vec![],
                         extraction_rules: vec![],
                         drift_signature: String::new(),
+                        anchor_line: None,
                         controls_state: Default::default(),
                         primitive: ViewPrimitive::Metric {
                             label: "Total".into(),
@@ -2592,5 +3203,27 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_markdown_at_line_splits_mid_doc_and_skips_trailing_newline() {
+        let md = "Intro\n- Arriendo: $820.000\n\n¿Cuánto duro?\n";
+        let (top, bottom, sep_len) = split_markdown_at_line(md, 1).unwrap();
+        assert_eq!(top, "Intro\n- Arriendo: $820.000");
+        assert_eq!(bottom, "\n¿Cuánto duro?\n");
+        assert_eq!(sep_len, 1);
+
+        assert!(split_markdown_at_line("Line 0\nLine 1\n", 1).is_none());
+        assert!(split_markdown_at_line("Line 0\nLine 1", 1).is_none());
+    }
+
+    #[test]
+    fn status_is_error_flags_failures_and_ignores_routine_messages() {
+        assert!(status_is_error(&"AI: timed out".into()));
+        assert!(status_is_error(&"Could not generate the view: boom".into()));
+        assert!(status_is_error(&"This value cannot be written to the note".into()));
+        assert!(!status_is_error(&"".into()));
+        assert!(!status_is_error(&"Saved locally".into()));
+        assert!(!status_is_error(&"Unsaved…".into()));
     }
 }

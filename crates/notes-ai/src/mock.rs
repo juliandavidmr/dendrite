@@ -204,6 +204,7 @@ fn demo_view(note: &Note, source: &str, intent: &str, refs: &[NoteId]) -> ViewSp
         referenced_notes: refs.to_vec(),
         extraction_rules,
         drift_signature: signature(source),
+        anchor_line: None,
         primitive,
         controls_state: BTreeMap::new(),
     }

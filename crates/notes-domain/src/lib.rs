@@ -128,8 +128,17 @@ pub struct ViewSpec {
     pub referenced_notes: Vec<NoteId>,
     pub extraction_rules: Vec<ExtractionRule>,
     pub drift_signature: String,
+    #[serde(default)]
+    pub anchor_line: Option<usize>,
     pub primitive: ViewPrimitive,
     pub controls_state: BTreeMap<String, ControlValue>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SourceBinding {
+    Key(String),
+    TableCell { row_key: String, column: String },
+    ChecklistItem { index: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -197,6 +206,8 @@ pub enum ViewPrimitive {
         max: f64,
         step: f64,
         default_value: f64,
+        #[serde(default)]
+        bind: Option<SourceBinding>,
     },
     Button {
         id: String,
@@ -208,23 +219,31 @@ pub enum ViewPrimitive {
         label: String,
         options: Vec<String>,
         default_value: String,
+        #[serde(default)]
+        bind: Option<SourceBinding>,
     },
     Checkbox {
         id: String,
         label: String,
         default_value: bool,
+        #[serde(default)]
+        bind: Option<SourceBinding>,
     },
     RadioGroup {
         id: String,
         label: String,
         options: Vec<String>,
         default_value: String,
+        #[serde(default)]
+        bind: Option<SourceBinding>,
     },
     TextInput {
         id: String,
         label: String,
         placeholder: String,
         default_value: String,
+        #[serde(default)]
+        bind: Option<SourceBinding>,
     },
 }
 
@@ -276,6 +295,10 @@ pub enum Expr {
     NoteVar {
         note_id: NoteId,
         var: String,
+    },
+    Field {
+        target: Box<Expr>,
+        field: String,
     },
     Add(Box<Expr>, Box<Expr>),
     Sub(Box<Expr>, Box<Expr>),

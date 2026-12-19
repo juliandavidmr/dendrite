@@ -8,8 +8,8 @@ use notes_runner::{CodeLanguage, ExecutionTrigger};
 use super::{Editor, theme};
 
 impl Editor {
-    pub(super) fn code_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let blocks = self.state.code_blocks();
+    pub(super) fn code_panel(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let blocks = self.cached_code_blocks();
         if blocks.is_empty() {
             return None;
         }

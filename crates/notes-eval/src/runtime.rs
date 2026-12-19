@@ -6,6 +6,9 @@ use std::{
 
 use notes_domain::{CompareOp, ControlValue, Expr, NoteId};
 
+use crate::document::{normalize_base_key, normalize_key};
+use crate::extract::extract_note_key_values;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum EvalValue {
     #[default]
@@ -103,12 +106,12 @@ pub(crate) fn eval(
                 .cloned()
                 .ok_or(EvalError::MissingNote(*id))?,
         ),
-        Expr::NoteVar { note_id, var } => ctx
-            .note_vars
-            .get(note_id)
-            .and_then(|vars| vars.get(var))
-            .cloned()
+        Expr::NoteVar { note_id, var } => resolve_note_var(ctx, *note_id, var)
             .ok_or_else(|| EvalError::MissingNoteVariable(*note_id, var.clone()))?,
+        Expr::Field { target, field } => {
+            let record = run(target)?;
+            lookup_record_field(&record, field)?.clone()
+        }
         Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
             let (a, b) = (run(a)?.as_number()?, run(b)?.as_number()?);
             number(match expr {
@@ -230,6 +233,22 @@ impl EvalValue {
         }
     }
 
+    pub(crate) fn into_rows(self) -> Result<Vec<Self>, EvalError> {
+        match self {
+            Self::List(items) => Ok(items),
+            Self::Record(fields) => Ok(fields
+                .into_iter()
+                .map(|(k, v)| {
+                    let mut row = BTreeMap::new();
+                    row.insert("key".to_owned(), Self::Text(k));
+                    row.insert("value".to_owned(), v);
+                    Self::Record(row)
+                })
+                .collect()),
+            _ => Err(EvalError::TypeMismatch("a list or record")),
+        }
+    }
+
     fn values(&self) -> Result<(usize, impl Iterator<Item = &Self>), EvalError> {
         let (len, list, record) = match self {
             Self::List(items) => (items.len(), Some(items.iter()), None),
@@ -290,6 +309,48 @@ fn compare(a: &EvalValue, op: CompareOp, b: &EvalValue) -> Result<bool, EvalErro
             }
         }
     })
+}
+
+fn lookup_in_map<'a>(map: &'a BTreeMap<String, EvalValue>, name: &str) -> Option<&'a EvalValue> {
+    if let Some(value) = map.get(name) {
+        return Some(value);
+    }
+    let exact = normalize_key(name);
+    if let Some(value) = map.iter().find_map(|(k, v)| (normalize_key(k) == exact).then_some(v)) {
+        return Some(value);
+    }
+    let base = normalize_base_key(name);
+    let mut matches = map.iter().filter_map(|(k, v)| {
+        let kb = normalize_base_key(k);
+        (kb == exact || kb == base).then_some(v)
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn lookup_record_field<'a>(value: &'a EvalValue, field: &str) -> Result<&'a EvalValue, EvalError> {
+    let EvalValue::Record(fields) = value else {
+        return Err(EvalError::TypeMismatch("a record"));
+    };
+    lookup_in_map(fields, field).ok_or_else(|| EvalError::MissingField(field.to_owned()))
+}
+
+fn resolve_note_var(ctx: &EvalContext, note_id: NoteId, var: &str) -> Option<EvalValue> {
+    if let Some(vars) = ctx.note_vars.get(&note_id) {
+        if let Some(value) = lookup_in_map(vars, var) {
+            return Some(value.clone());
+        }
+        for value in vars.values() {
+            if let EvalValue::Record(fields) = value
+                && let Some(found) = lookup_in_map(fields, var)
+            {
+                return Some(found.clone());
+            }
+        }
+    }
+    let text = ctx.note_texts.get(&note_id)?;
+    let fallback = extract_note_key_values(text);
+    lookup_in_map(&fallback, var).cloned()
 }
 
 fn scalar_cmp(a: &EvalValue, b: &EvalValue) -> Result<Ordering, EvalError> {

@@ -230,6 +230,7 @@ fn renders_each_primitive_and_respects_live_control_precedence() {
         pinned: false,
         referenced_notes: vec![],
         drift_signature: String::new(),
+        anchor_line: None,
         extraction_rules: vec![
             ExtractionRule::LineItems {
                 pattern: String::new(),
@@ -284,6 +285,7 @@ fn renders_each_primitive_and_respects_live_control_precedence() {
                     max: 10.,
                     step: 1.,
                     default_value: 2.,
+                    bind: None,
                 },
                 Button {
                     id: "reset".into(),
@@ -295,23 +297,27 @@ fn renders_each_primitive_and_respects_live_control_precedence() {
                     label: "Sort".into(),
                     options: vec!["Name".into()],
                     default_value: "Name".into(),
+                    bind: None,
                 },
                 Checkbox {
                     id: "checked".into(),
                     label: "Done".into(),
                     default_value: false,
+                    bind: None,
                 },
                 RadioGroup {
                     id: "mode".into(),
                     label: "Mode".into(),
                     options: vec!["List".into()],
                     default_value: "List".into(),
+                    bind: None,
                 },
                 TextInput {
                     id: "query".into(),
                     label: "Query".into(),
                     placeholder: "Search".into(),
                     default_value: String::new(),
+                    bind: None,
                 },
             ],
         },
@@ -424,4 +430,136 @@ fn renders_each_primitive_and_respects_live_control_precedence() {
     assert!(
         matches!(&children[11], EvaluatedView::Control {input:ControlInput::TextInput {placeholder}, ..} if placeholder == "Search")
     );
+}
+
+#[test]
+fn chart_and_table_accept_key_value_record_rows_directly() {
+    let source_note = NoteId::from_u128(10);
+    let markdown = "Gastos mensuales:\n- Arriendo: $820.000\n- Alimentación: $500.000\n- Servicios: $250.000\n- Transporte: $200.000\n";
+    let spec = ViewSpec {
+        id: ViewSpecId::from_u128(11),
+        source_note,
+        label: "Expense breakdown".into(),
+        pinned: false,
+        referenced_notes: vec![],
+        extraction_rules: vec![ExtractionRule::KeyValueNumbers {
+            pattern: String::new(),
+            output_var: "expenses".into(),
+        }],
+        drift_signature: String::new(),
+        anchor_line: None,
+        primitive: ViewPrimitive::Stack {
+            direction: LayoutDirection::Vertical,
+            children: vec![
+                ViewPrimitive::SimpleChart {
+                    kind: ChartKind::Pie,
+                    title: "Gastos".into(),
+                    x_field: "key".into(),
+                    y_field: "value".into(),
+                    data: var("expenses"),
+                },
+                ViewPrimitive::Table {
+                    columns: vec![
+                        TableColumn {
+                            field: "key".into(),
+                            label: "Item".into(),
+                        },
+                        TableColumn {
+                            field: "value".into(),
+                            label: "Amount".into(),
+                        },
+                    ],
+                    rows: var("expenses"),
+                    sort_by: Some("value".into()),
+                    descending: true,
+                },
+            ],
+        },
+        controls_state: Default::default(),
+    };
+    let mut ctx = EvalContext::default();
+    ctx.note_texts.insert(source_note, markdown.into());
+    let EvaluatedView::Stack { children, .. } = evaluate_view(&spec, &ctx).unwrap() else {
+        panic!("expected stack");
+    };
+    let EvaluatedView::SimpleChart { points, .. } = &children[0] else {
+        panic!("expected chart");
+    };
+    assert_eq!(points.len(), 4);
+    assert!(points.contains(&("Arriendo".into(), 820_000.0)));
+    assert!(points.contains(&("Alimentación".into(), 500_000.0)));
+    assert!(points.contains(&("Servicios".into(), 250_000.0)));
+    assert!(points.contains(&("Transporte".into(), 200_000.0)));
+
+    let EvaluatedView::Table { rows, .. } = &children[1] else {
+        panic!("expected table");
+    };
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0][1], EvalValue::Number(820_000.0));
+}
+
+#[test]
+fn expr_field_and_note_var_evaluate_cross_note_quote() {
+    let rates_id = NoteId::from_u128(20);
+    let quote_id = NoteId::from_u128(21);
+    let quote_md = "Horas desarrollo: 20\nHoras diseño: 12\n";
+    let rates_md = "Hora desarrollo: 85\nHora diseño: 70\nDescuento: 10\n";
+
+    let spec = ViewSpec {
+        id: ViewSpecId::from_u128(22),
+        source_note: quote_id,
+        label: "Quote total".into(),
+        pinned: true,
+        referenced_notes: vec![rates_id],
+        extraction_rules: vec![ExtractionRule::KeyValueNumbers {
+            pattern: String::new(),
+            output_var: "items".into(),
+        }],
+        drift_signature: String::new(),
+        anchor_line: None,
+        primitive: ViewPrimitive::Metric {
+            label: "Total".into(),
+            value: Expr::Add(
+                Box::new(Expr::Mul(
+                    Box::new(Expr::Field {
+                        target: Box::new(var("items")),
+                        field: "Horas desarrollo".into(),
+                    }),
+                    Box::new(Expr::NoteVar {
+                        note_id: rates_id,
+                        var: "Hora desarrollo".into(),
+                    }),
+                )),
+                Box::new(Expr::Mul(
+                    Box::new(Expr::Field {
+                        target: Box::new(var("items")),
+                        field: "Horas diseño".into(),
+                    }),
+                    Box::new(Expr::NoteVar {
+                        note_id: rates_id,
+                        var: "Hora diseño".into(),
+                    }),
+                )),
+            ),
+            unit: Some("$".into()),
+        },
+        controls_state: Default::default(),
+    };
+
+    let mut ctx = EvalContext::default();
+    ctx.note_texts.insert(quote_id, quote_md.into());
+    ctx.note_texts.insert(rates_id, rates_md.into());
+    let EvaluatedView::Metric { value, .. } = evaluate_view(&spec, &ctx).unwrap() else {
+        panic!("expected metric");
+    };
+    assert_eq!(value, EvalValue::Number(2_540.0));
+
+    ctx.note_texts.insert(
+        rates_id,
+        "Hora desarrollo: 95\nHora diseño: 70\nDescuento: 10\n".into(),
+    );
+    let EvaluatedView::Metric { value, .. } = evaluate_view(&spec, &ctx).unwrap() else {
+        panic!("expected metric");
+    };
+    assert_eq!(value, EvalValue::Number(2_740.0));
 }

@@ -102,7 +102,7 @@ enum StackFrame {
 pub(super) fn build_sidebar_rows(
     folders: &[Folder],
     headers: &[NoteHeader],
-    previews: &HashMap<NoteId, String>,
+    preview_for: impl Fn(NoteId) -> String,
     expanded_folders: &HashSet<FolderId>,
     expanded_notes: &HashSet<NoteId>,
     query: &str,
@@ -115,7 +115,7 @@ pub(super) fn build_sidebar_rows(
             .map(|h| SidebarRow::Note {
                 id: h.id,
                 title: h.title.clone(),
-                preview: previews.get(&h.id).cloned().unwrap_or_default(),
+                preview: preview_for(h.id),
                 depth: 0,
                 expanded: false,
                 has_children: false,
@@ -214,7 +214,7 @@ pub(super) fn build_sidebar_rows(
                 rows.push(SidebarRow::Note {
                     id,
                     title: note.title.clone(),
-                    preview: previews.get(&id).cloned().unwrap_or_default(),
+                    preview: preview_for(id),
                     depth,
                     expanded,
                     has_children: !kids.is_empty(),
@@ -247,28 +247,36 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let query = self.search.read(cx).value();
-        let matched_ids = if query.trim().is_empty() {
+        let trimmed_query = query.trim().to_owned();
+        let hierarchy_version = self.state.hierarchy_version();
+        let matched_ids = if trimmed_query.is_empty() {
+            self.sidebar_search_cache = None;
             None
         } else {
-            self.state
-                .notes(&query)
-                .map(|list| list.into_iter().map(|(id, _)| id).collect::<HashSet<_>>())
-                .ok()
+            let needs_refresh = self
+                .sidebar_search_cache
+                .as_ref()
+                .is_none_or(|(q, v, _)| q != &trimmed_query || *v != hierarchy_version);
+            if needs_refresh {
+                let hits = self
+                    .state
+                    .notes(&trimmed_query)
+                    .map(|list| list.into_iter().map(|(id, _)| id).collect::<HashSet<_>>())
+                    .ok();
+                self.sidebar_search_cache = Some((trimmed_query, hierarchy_version, hits));
+            }
+            self.sidebar_search_cache
+                .as_ref()
+                .and_then(|(_, _, hits)| hits.as_ref())
         };
-        let previews: HashMap<NoteId, String> = self
-            .state
-            .note_headers()
-            .iter()
-            .map(|h| (h.id, self.state.note_preview(h.id).to_owned()))
-            .collect();
         let rows = build_sidebar_rows(
             self.state.folders(),
             self.state.note_headers(),
-            &previews,
+            |id| self.state.note_preview(id).to_owned(),
             &self.expanded_folders,
             &self.expanded_notes,
             &query,
-            matched_ids.as_ref(),
+            matched_ids,
         );
         let active_id = self.state.note.as_ref().map(|note| note.id);
         let is_macos = cfg!(target_os = "macos");
@@ -1334,7 +1342,7 @@ mod tests {
         let rows = build_sidebar_rows(
             &folders,
             &[note],
-            &HashMap::new(),
+            |_| String::new(),
             &expanded,
             &HashSet::new(),
             "",
@@ -1368,7 +1376,7 @@ mod tests {
         let rows = build_sidebar_rows(
             &folders,
             &headers,
-            &HashMap::new(),
+            |_| String::new(),
             &HashSet::new(),
             &HashSet::new(),
             "beta",

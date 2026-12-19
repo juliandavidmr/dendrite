@@ -40,8 +40,8 @@ impl Editor {
     ) -> impl IntoElement {
         let has_view = self.state.view.is_some();
         let scenario = self.is_scenario();
-        let placement = self.effective_view_placement();
-        let docked_view = if placement == Some(inline::ViewPlacement::Drawer) {
+        let placement = self.effective_lens_mode();
+        let docked_view = if placement == Some(inline::LensMode::Drawer) {
             Some(self.live_evaluated())
         } else {
             None
@@ -65,7 +65,7 @@ impl Editor {
             .unwrap_or_else(|| "Ask Dendrite".to_owned());
         let pinned = self.state.view.as_ref().is_some_and(|spec| spec.pinned);
         let active_view_id = self.state.view.as_ref().map(|spec| spec.id);
-        let drifted = has_view && self.state.drift();
+        let drifted = has_view && self.cached_drifted();
         let busy = self.busy;
         let subtle = theme::subtle_button(cx);
         let active_chip = theme::chip_button(true, cx);
@@ -197,26 +197,54 @@ impl Editor {
                                             this.apply_view(window, cx)
                                         })),
                                 )
-                                .child(
-                                    Button::new("toggle-view-placement")
-                                        .label(if placement == Some(inline::ViewPlacement::Drawer) {
-                                            "Inline"
-                                        } else {
-                                            "Dock"
-                                        })
-                                        .ghost()
-                                        .xsmall()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let next =
-                                                if placement == Some(inline::ViewPlacement::Drawer) {
-                                                    inline::ViewPlacement::Inline
-                                                } else {
-                                                    inline::ViewPlacement::Drawer
-                                                };
-                                            this.set_view_placement(next);
-                                            cx.notify();
-                                        })),
-                                )
+                                .when(placement != Some(inline::LensMode::Embedded), |row| {
+                                    row.child(
+                                        Button::new("drawer-embed-view")
+                                            .label("Embed")
+                                            .ghost()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_lens_mode(inline::LensMode::Embedded);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(placement != Some(inline::LensMode::Floating), |row| {
+                                    row.child(
+                                        Button::new("drawer-float-view")
+                                            .label("Float")
+                                            .ghost()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_lens_mode(inline::LensMode::Floating);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(placement != Some(inline::LensMode::Collapsed), |row| {
+                                    row.child(
+                                        Button::new("drawer-collapse-view")
+                                            .label("Collapse")
+                                            .ghost()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_lens_mode(inline::LensMode::Collapsed);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(placement != Some(inline::LensMode::Drawer), |row| {
+                                    row.child(
+                                        Button::new("drawer-dock-view")
+                                            .label("Dock")
+                                            .ghost()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_lens_mode(inline::LensMode::Drawer);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("dismiss")
                                         .label("Clear view")
@@ -228,7 +256,8 @@ impl Editor {
                                             this.inspecting = false;
                                             this.controls.clear();
                                             this.discard_live_changes();
-                                            this.view_placement_override = None;
+                                            this.lens_mode = None;
+                                            this.split_canvas = None;
                                             report(&mut this.status, this.state.dismiss(), "");
                                             cx.notify();
                                         })),
@@ -827,64 +856,92 @@ impl Editor {
                         })
                 }))
                 .into_any_element(),
-            EvaluatedView::Checklist { items } => div()
-                .bg(theme::canvas())
-                .border_1()
-                .border_color(theme::border_subtle())
-                .rounded(px(theme::RADIUS_LG))
-                .shadow(theme::shadow_chip())
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .children(items.into_iter().enumerate().map(|(index, item)| {
-                    let checked = item.checked;
-                    div()
-                        .px_3()
-                        .py_2()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .when(index > 0, |row| {
-                            row.border_t_1().border_color(theme::border_subtle())
+            EvaluatedView::Checklist { items } => {
+                let checklist_matches: Vec<Option<usize>> = {
+                    let doc_items = self
+                        .live_model()
+                        .map(|m| m.0.checklist_items.as_slice())
+                        .unwrap_or(&[]);
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, item)| {
+                            doc_items
+                                .iter()
+                                .find(|d| d.text == item.text)
+                                .map(|d| d.index)
+                                .or_else(|| doc_items.get(idx).map(|d| d.index))
                         })
-                        .child(
-                            div()
-                                .w(px(14.))
-                                .h(px(14.))
-                                .flex_shrink_0()
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(if checked {
-                                    theme::accent()
-                                } else {
-                                    theme::border_strong()
-                                })
-                                .bg(if checked {
-                                    theme::accent()
-                                } else {
-                                    theme::canvas()
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(theme::accent_ink())
-                                .child(if checked { "✓" } else { "" }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .text_color(if checked {
-                                    theme::ink_muted()
-                                } else {
-                                    theme::ink()
-                                })
-                                .child(item.text),
-                        )
-                }))
-                .into_any_element(),
+                        .collect()
+                };
+                div()
+                    .bg(theme::canvas())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .rounded(px(theme::RADIUS_LG))
+                    .shadow(theme::shadow_chip())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .children(items.into_iter().enumerate().map(|(index, item)| {
+                        let checked = item.checked;
+                        let matched_idx = checklist_matches.get(index).copied().flatten();
+                        div()
+                            .id(SharedString::from(format!("{path}-chk-{index}")))
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(index > 0, |row| {
+                                row.border_t_1().border_color(theme::border_subtle())
+                            })
+                            .when_some(matched_idx, |row, doc_idx| {
+                                row.cursor_pointer()
+                                    .hover(|s| s.bg(theme::sidebar_hover()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.toggle_checklist_item(doc_idx, !checked, window, cx);
+                                    }))
+                            })
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .h(px(14.))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(if checked {
+                                        theme::accent()
+                                    } else {
+                                        theme::border_strong()
+                                    })
+                                    .bg(if checked {
+                                        theme::accent()
+                                    } else {
+                                        theme::canvas()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(theme::accent_ink())
+                                    .child(if checked { "✓" } else { "" }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(if checked {
+                                        theme::ink_muted()
+                                    } else {
+                                        theme::ink()
+                                    })
+                                    .child(item.text),
+                            )
+                    }))
+                    .into_any_element()
+            }
             EvaluatedView::SimpleChart {
                 kind,
                 title,
@@ -974,6 +1031,7 @@ impl Editor {
                     placeholder,
                     value,
                     target_var,
+                    None,
                     true,
                     window,
                     cx,
@@ -1012,32 +1070,44 @@ impl Editor {
                 label,
                 input,
                 value,
+                bind,
             } => {
                 let key = format!("{path}-{id}");
+                let is_bound = bind.is_some()
+                    || (matches!(input, ControlInput::Slider { .. })
+                        && self
+                            .live_model()
+                            .is_some_and(|m| m.0.match_binding(None, &id, &label).is_some()));
                 let control = match (input, value) {
                     (ControlInput::Checkbox, ControlValue::Bool(value)) => {
+                        let cb_label = label.clone();
+                        let cb_bind = bind.clone();
                         Checkbox::new(SharedString::from(key))
                             .checked(value)
-                            .disabled(scenario)
-                            .on_click(cx.listener(move |this, value: &bool, _, cx| {
-                                report(
-                                    &mut this.status,
-                                    this.state.control(id.clone(), ControlValue::Bool(*value)),
-                                    "",
+                            .on_click(cx.listener(move |this, value: &bool, window, cx| {
+                                this.change_control(
+                                    id.clone(),
+                                    cb_label.clone(),
+                                    cb_bind.clone(),
+                                    ControlValue::Bool(*value),
+                                    true,
+                                    window,
+                                    cx,
                                 );
-                                cx.notify();
                             }))
                             .into_any_element()
                     }
                     (ControlInput::TextInput { placeholder }, ControlValue::Text(value)) => {
-                        self.text_control(key, placeholder, value, id, false, window, cx)
+                        self.text_control(key, placeholder, value, id, bind.clone(), false, window, cx)
                     }
                     (ControlInput::Select { options }, ControlValue::Text(value)) => {
+                        let sel_label = label.clone();
+                        let sel_bind = bind.clone();
+                        let selected_index = options
+                            .iter()
+                            .position(|item| item == &value)
+                            .map(IndexPath::new);
                         let (state, _) = self.controls.selects.entry(key).or_insert_with(|| {
-                            let selected_index = options
-                                .iter()
-                                .position(|item| item == &value)
-                                .map(IndexPath::new);
                             let items = options
                                 .into_iter()
                                 .map(SharedString::from)
@@ -1050,51 +1120,61 @@ impl Editor {
                                     cx,
                                 )
                             });
-                            let subscription = cx.subscribe(
+                            let subscription = cx.subscribe_in(
                                 &state,
+                                window,
                                 move |this,
                                       _,
                                       event: &SelectEvent<SearchableVec<SharedString>>,
+                                      window,
                                       cx| {
+                                    if this.syncing_controls {
+                                        return;
+                                    }
                                     if let SelectEvent::Confirm(Some(value)) = event {
-                                        report(
-                                            &mut this.status,
-                                            this.state.control(
-                                                id.clone(),
-                                                ControlValue::Text(value.to_string()),
-                                            ),
-                                            "",
+                                        this.change_control(
+                                            id.clone(),
+                                            sel_label.clone(),
+                                            sel_bind.clone(),
+                                            ControlValue::Text(value.to_string()),
+                                            true,
+                                            window,
+                                            cx,
                                         );
-                                        cx.notify();
                                     }
                                 },
                             );
                             (state, subscription)
                         });
-                        Select::new(state)
-                            .disabled(scenario)
-                            .small()
-                            .into_any_element()
+                        if state.read(cx).selected_index(cx) != selected_index {
+                            self.syncing_controls = true;
+                            state.update(cx, |state, cx| {
+                                state.set_selected_index(selected_index, window, cx);
+                            });
+                            self.syncing_controls = false;
+                        }
+                        Select::new(state).small().into_any_element()
                     }
                     (ControlInput::RadioGroup { options }, ControlValue::Text(value)) => {
+                        let rg_label = label.clone();
+                        let rg_bind = bind.clone();
                         RadioGroup::vertical(SharedString::from(key.clone()))
-                            .disabled(scenario)
                             .selected_index(options.iter().position(|option| option == &value))
                             .children(options.iter().enumerate().map(|(index, option)| {
                                 Radio::new(SharedString::from(format!("{key}-{index}")))
                                     .label(option.clone())
                             }))
-                            .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                            .on_click(cx.listener(move |this, index: &usize, window, cx| {
                                 if let Some(option) = options.get(*index) {
-                                    report(
-                                        &mut this.status,
-                                        this.state.control(
-                                            id.clone(),
-                                            ControlValue::Text(option.clone()),
-                                        ),
-                                        "",
+                                    this.change_control(
+                                        id.clone(),
+                                        rg_label.clone(),
+                                        rg_bind.clone(),
+                                        ControlValue::Text(option.clone()),
+                                        true,
+                                        window,
+                                        cx,
                                     );
-                                    cx.notify();
                                 }
                             }))
                             .into_any_element()
@@ -1108,6 +1188,7 @@ impl Editor {
                             && step > 0.0
                         {
                             let initial = initial.clamp(min, max);
+                            let sl_bind = bind.clone();
                             let (state, _) =
                                 self.controls.sliders.entry(key).or_insert_with(|| {
                                     let state = cx.new(|_| {
@@ -1132,12 +1213,12 @@ impl Editor {
                                                 original.1,
                                                 original.2,
                                             ) {
-                                                this.change_number(
-                                                    live::NumberTarget::Slider {
-                                                        id: id.clone(),
-                                                        label: binding_label.clone(),
-                                                    },
-                                                    value,
+                                                this.change_control(
+                                                    id.clone(),
+                                                    binding_label.clone(),
+                                                    sl_bind.clone(),
+                                                    ControlValue::Number(value),
+                                                    false,
                                                     window,
                                                     cx,
                                                 );
@@ -1183,9 +1264,27 @@ impl Editor {
                     .gap_1()
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(theme::ink_secondary())
-                            .child(label),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::ink_secondary())
+                                    .child(label),
+                            )
+                            .when(is_bound, |row| {
+                                row.child(
+                                    div()
+                                        .px_1()
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::tint_warm())
+                                        .text_size(px(10.))
+                                        .font_medium()
+                                        .text_color(theme::claude_warm())
+                                        .child("↔ Note"),
+                                )
+                            }),
                     )
                     .child(control)
                     .into_any_element()
@@ -1203,39 +1302,49 @@ impl Editor {
         placeholder: String,
         value: String,
         id: String,
+        bind: Option<notes_domain::SourceBinding>,
         filter: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let scenario = self.is_scenario();
         let (state, _) = self.controls.text.entry(key).or_insert_with(|| {
             let state = field(&placeholder, window, cx);
-            state.update(cx, |input, cx| input.set_value(value, window, cx));
+            state.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
             let subscription =
                 cx.subscribe_in(&state, window, move |this, input, event, window, cx| {
-                    if matches!(event, InputEvent::Change) && (!this.is_scenario() || filter) {
-                        let value = input.read(cx).value().to_string();
+                    if this.syncing_controls {
+                        return;
+                    }
+                    if matches!(event, InputEvent::Change) {
+                        let next_value = input.read(cx).value().to_string();
                         if filter {
-                            this.state.filters.insert(id.clone(), value);
-                        } else if report(
-                            &mut this.status,
-                            this.state
-                                .stage_control(id.clone(), ControlValue::Text(value)),
-                            "",
-                        )
-                        .is_some()
-                        {
-                            this.schedule_save(window, cx);
+                            this.state.filters.insert(id.clone(), next_value);
+                            this.live.invalidate_eval();
+                            cx.notify();
+                        } else {
+                            this.change_control(
+                                id.clone(),
+                                id.clone(),
+                                bind.clone(),
+                                ControlValue::Text(next_value),
+                                false,
+                                window,
+                                cx,
+                            );
+                            if !this.is_scenario() {
+                                this.schedule_save(window, cx);
+                            }
                         }
-                        cx.notify();
                     }
                 });
             (state, subscription)
         });
-        Input::new(state)
-            .disabled(scenario && !filter)
-            .small()
-            .into_any_element()
+        if state.read(cx).value().as_ref() != value {
+            self.syncing_controls = true;
+            state.update(cx, |input, cx| input.set_value(value, window, cx));
+            self.syncing_controls = false;
+        }
+        Input::new(state).small().into_any_element()
     }
 }
 

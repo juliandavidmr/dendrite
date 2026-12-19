@@ -1,9 +1,13 @@
-use std::{collections::HashSet, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 use notes_domain::{
-    CompiledInlineCalc, ExtractionRule, Note, NoteId, ProactiveAnalysis, Suggestion, ViewPrimitive,
-    ViewSpec,
+    CompiledInlineCalc, ExtractionRule, Note, NoteId, ProactiveAnalysis, SourceBinding, Suggestion,
+    ViewPrimitive, ViewSpec,
 };
+use notes_eval::{EvalContext, evaluate_view, extract_note_key_values, extract_vars, parse_document};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -48,8 +52,27 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
         selection: Option<Range<usize>>,
         candidate_notes: &[(NoteId, String)],
     ) -> Result<CompileOutcome, AiError> {
+        self.compile_view_spec_with_notes(note, intent, selection, candidate_notes, &HashMap::new())
+    }
+
+    pub fn compile_view_spec_with_notes(
+        &self,
+        note: &Note,
+        intent: &str,
+        selection: Option<Range<usize>>,
+        candidate_notes: &[(NoteId, String)],
+        candidate_texts: &HashMap<NoteId, String>,
+    ) -> Result<CompileOutcome, AiError> {
         let selection_text = selected_text(note, &selection)?;
-        let input = json!({"note": note, "intent": intent, "selection_text": selection_text, "candidate_notes": candidate_notes});
+        let candidate_notes_context = candidate_context_json(candidate_notes, candidate_texts);
+        let input = json!({
+            "note": note,
+            "intent": intent,
+            "selection_text": selection_text,
+            "candidate_notes": candidate_notes,
+            "bindable_inputs": bindable_inputs_json(&note.markdown),
+            "candidate_notes_context": candidate_notes_context,
+        });
         if !candidate_notes.is_empty() {
             let response = self.complete(TaskCategory::NoteDisambiguation,
                 "Return null if there is no ambiguity. Otherwise return {\"mention\": string, \"candidate_ids\": [UUID, UUID, ...]} for one ambiguous mention with at least two distinct supplied candidates.",
@@ -84,9 +107,14 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
         );
         let response = self.complete(TaskCategory::ViewCompilation, &contract, &input)?;
         let mut view: ViewSpec = decode(&response).ok_or(AiError::InvalidViewSpec)?;
+        let total_lines = note.markdown.lines().count();
+        clamp_anchor_line(&mut view, total_lines);
         validate(&view, note.id, |id| {
             candidate_notes.iter().any(|candidate| candidate.0 == id)
         })?;
+        if !dry_run_view(&view, note, candidate_texts) {
+            return Err(AiError::InvalidViewSpec);
+        }
         view.pinned = false;
         Ok(CompileOutcome::Compiled(view))
     }
@@ -114,13 +142,20 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
         note: &Note,
         selection: Option<Range<usize>>,
     ) -> Result<Vec<Suggestion>, AiError> {
-        let input = json!({"note": note, "selection": selection, "selection_text": selected_text(note, &selection)?});
+        let input = json!({
+            "note": note,
+            "selection": selection,
+            "selection_text": selected_text(note, &selection)?,
+            "bindable_inputs": bindable_inputs_json(&note.markdown),
+        });
         let contract = format!(
             "Return ONLY a JSON array of Suggestion objects: [{{\"id\":string,\"label\":string,\"description\":string,\"source_selection\":null,\"view\":ViewSpec}}]. Proactively infer useful calculations, breakdowns, interactive simulators, tables, grouped lists, checklists, or charts from the note's content. Set each view.source_note to the exact input note.id UUID. Return [] when there is nothing useful to suggest.\n\n{VIEW_CONTRACT}"
         );
         let response = self.complete(TaskCategory::Suggestion, &contract, &input)?;
         let mut suggestions: Vec<Suggestion> = decode(&response).ok_or(AiError::InvalidResponse)?;
-        validate_suggestions(&mut suggestions, note.id, &selection)?;
+        let empty = HashMap::new();
+        validate_suggestions(&mut suggestions, note, &selection, &[], &empty)?;
+        suggestions.retain(|s| dry_run_view(&s.view, note, &empty));
         Ok(suggestions)
     }
 
@@ -128,6 +163,16 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
         &self,
         note: &Note,
         selection: Option<Range<usize>>,
+    ) -> Result<ProactiveAnalysis, AiError> {
+        self.analyze_note_with_candidates(note, selection, &[], &HashMap::new())
+    }
+
+    pub fn analyze_note_with_candidates(
+        &self,
+        note: &Note,
+        selection: Option<Range<usize>>,
+        candidate_notes: &[(NoteId, String)],
+        candidate_texts: &HashMap<NoteId, String>,
     ) -> Result<ProactiveAnalysis, AiError> {
         let lines: Vec<&str> = note.markdown.lines().collect();
         let total_lines = lines.len();
@@ -142,6 +187,9 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
             "numbered_lines": numbered_lines,
             "selection": selection,
             "selection_text": selected_text(note, &selection)?,
+            "bindable_inputs": bindable_inputs_json(&note.markdown),
+            "candidate_notes": candidate_notes,
+            "candidate_notes_context": candidate_context_json(candidate_notes, candidate_texts),
         });
         let contract = format!(
             "Return ONLY a ProactiveAnalysis JSON object: {{\"inline_calcs\":[...],\"suggestions\":[...]}}. Emit a CompiledInlineCalc for any freeform natural-language line that implies a calculation, unit/currency conversion, split, projection, or answer (especially lines ending with \":\", \"?\", \"[ ]\", or prose math), using the exact 0-based line index from numbered_lines, an appropriate kind (\"Equality\", \"Projection\", or \"Notice\"), a clear formula, a formatted display, numeric value when applicable, and optional deterministic extraction_rules + expr when expressible. Also emit Suggestion objects for ephemeral Derived Views (simulators, tables, grouped lists, checklists, charts) when useful, with each view.source_note set to the exact input note.id UUID. Return {{\"inline_calcs\":[],\"suggestions\":[]}} when nothing applies.\n\n{VIEW_CONTRACT}"
@@ -156,7 +204,16 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
             })
             .ok_or(AiError::InvalidResponse)?;
         analysis.inline_calcs = filter_inline_calcs(analysis.inline_calcs, total_lines);
-        validate_suggestions(&mut analysis.suggestions, note.id, &selection)?;
+        validate_suggestions(
+            &mut analysis.suggestions,
+            note,
+            &selection,
+            candidate_notes,
+            candidate_texts,
+        )?;
+        analysis
+            .suggestions
+            .retain(|s| dry_run_view(&s.view, note, candidate_texts));
         Ok(analysis)
     }
 
@@ -173,10 +230,20 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
         let response = self.complete(
             task,
             VIEW_CONTRACT,
-            &json!({"note": note, "current": current, "intent": instruction}),
+            &json!({
+                "note": note,
+                "current": current,
+                "intent": instruction,
+                "bindable_inputs": bindable_inputs_json(&note.markdown),
+            }),
         )?;
         let mut view: ViewSpec = decode(&response).ok_or(AiError::InvalidViewSpec)?;
+        clamp_anchor_line(&mut view, note.markdown.lines().count());
         validate(&view, note.id, |id| current.referenced_notes.contains(&id))?;
+        let empty = HashMap::new();
+        if !dry_run_view(&view, note, &empty) {
+            return Err(AiError::InvalidViewSpec);
+        }
         view.id = current.id;
         view.pinned = current.pinned;
         Ok(view)
@@ -330,11 +397,102 @@ fn known_shape(incoming: &Value, canonical: &Value) -> bool {
     }
 }
 
+fn bindable_inputs_json(markdown: &str) -> Value {
+    let model = parse_document(markdown);
+    let inputs: Vec<Value> = model
+        .inputs
+        .iter()
+        .map(|input| {
+            json!({
+                "key": input.key,
+                "label": input.label,
+                "value": input.value,
+                "unit": input.unit,
+                "line": input.line,
+            })
+        })
+        .collect();
+    let table_cells: Vec<Value> = model
+        .table_cells
+        .iter()
+        .filter(|cell| cell.number.is_some())
+        .map(|cell| {
+            json!({
+                "row_key": cell.row_key,
+                "column": cell.column_label,
+                "value": cell.number.map(|n| n.value),
+                "line": cell.line,
+            })
+        })
+        .collect();
+    json!({
+        "inputs": inputs,
+        "table_cells": table_cells,
+        "checklist_count": model.checklist_items.len(),
+    })
+}
+
+fn candidate_context_json(
+    candidate_notes: &[(NoteId, String)],
+    candidate_texts: &HashMap<NoteId, String>,
+) -> Vec<Value> {
+    candidate_notes
+        .iter()
+        .map(|(id, title)| {
+            let bindable = candidate_texts
+                .get(id)
+                .map(|text| bindable_inputs_json(text))
+                .unwrap_or_else(|| json!({"inputs": [], "table_cells": [], "checklist_count": 0}));
+            json!({
+                "id": id,
+                "title": title,
+                "bindable_inputs": bindable,
+            })
+        })
+        .collect()
+}
+
+fn clamp_anchor_line(view: &mut ViewSpec, total_lines: usize) {
+    if let Some(line) = view.anchor_line
+        && line >= total_lines
+    {
+        view.anchor_line = None;
+    }
+}
+
+fn dry_run_view(
+    spec: &ViewSpec,
+    note: &Note,
+    candidate_texts: &HashMap<NoteId, String>,
+) -> bool {
+    if !spec
+        .referenced_notes
+        .iter()
+        .all(|id| candidate_texts.contains_key(id))
+    {
+        return true;
+    }
+    let mut ctx = EvalContext::default();
+    ctx.note_texts.insert(note.id, note.markdown.clone());
+    for &id in &spec.referenced_notes {
+        if let Some(text) = candidate_texts.get(&id) {
+            let mut vars = extract_note_key_values(text);
+            vars.extend(extract_vars(text, &spec.extraction_rules));
+            ctx.note_vars.insert(id, vars);
+            ctx.note_texts.insert(id, text.clone());
+        }
+    }
+    evaluate_view(spec, &ctx).is_ok()
+}
+
 fn validate_suggestions(
     suggestions: &mut [Suggestion],
-    note_id: NoteId,
+    note: &Note,
     selection: &Option<Range<usize>>,
+    candidate_notes: &[(NoteId, String)],
+    _candidate_texts: &HashMap<NoteId, String>,
 ) -> Result<(), AiError> {
+    let total_lines = note.markdown.lines().count();
     let mut ids = HashSet::new();
     for suggestion in suggestions {
         if suggestion.id.trim().is_empty()
@@ -343,7 +501,10 @@ fn validate_suggestions(
         {
             return Err(AiError::InvalidResponse);
         }
-        validate(&suggestion.view, note_id, |_| false)?;
+        clamp_anchor_line(&mut suggestion.view, total_lines);
+        validate(&suggestion.view, note.id, |id| {
+            candidate_notes.iter().any(|candidate| candidate.0 == id)
+        })?;
         suggestion.source_selection = selection.clone();
         suggestion.view.pinned = false;
     }
@@ -414,6 +575,17 @@ fn valid_expression_references(value: &Value, references: &HashSet<NoteId>) -> b
     }
 }
 
+fn valid_bind(bind: Option<&SourceBinding>) -> bool {
+    match bind {
+        None => true,
+        Some(SourceBinding::Key(key)) => !key.trim().is_empty(),
+        Some(SourceBinding::TableCell { row_key, column }) => {
+            !row_key.trim().is_empty() && !column.trim().is_empty()
+        }
+        Some(SourceBinding::ChecklistItem { .. }) => true,
+    }
+}
+
 fn valid_primitive(primitive: &ViewPrimitive) -> bool {
     let present = |value: &str| !value.trim().is_empty();
     match primitive {
@@ -438,27 +610,38 @@ fn valid_primitive(primitive: &ViewPrimitive) -> bool {
             max,
             step,
             default_value,
+            bind,
             ..
-        } => present(id) && max > min && *step > 0.0 && (min..=max).contains(&default_value),
+        } => {
+            present(id)
+                && max > min
+                && *step > 0.0
+                && (min..=max).contains(&default_value)
+                && valid_bind(bind.as_ref())
+        }
         ViewPrimitive::Select {
             id,
             options,
             default_value,
+            bind,
             ..
         }
         | ViewPrimitive::RadioGroup {
             id,
             options,
             default_value,
+            bind,
             ..
         } => {
             present(id)
                 && options.iter().all(|option| present(option))
                 && options.contains(default_value)
+                && valid_bind(bind.as_ref())
         }
-        ViewPrimitive::Button { id, .. }
-        | ViewPrimitive::Checkbox { id, .. }
-        | ViewPrimitive::TextInput { id, .. } => present(id),
+        ViewPrimitive::Checkbox { id, bind, .. } | ViewPrimitive::TextInput { id, bind, .. } => {
+            present(id) && valid_bind(bind.as_ref())
+        }
+        ViewPrimitive::Button { id, .. } => present(id),
         ViewPrimitive::Checklist { .. } => true,
     }
 }

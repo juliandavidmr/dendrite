@@ -15,6 +15,13 @@ use crate::{
 
 const MAX_STDERR_EXCERPT_CHARS: usize = 160;
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(30);
+/// OpenCode's free models answer far slower than paid CLIs: measured with the
+/// app's realistic ~7.6k-char compiler prompt, time to step_finish was 21s
+/// (big-pickle), 22s (mimo-v2.6-flash-free) and 100s
+/// (nemotron-3.5-lightning-free), so the 30s default killed healthy runs with
+/// "AI CLI timed out". Early completion still returns at step_finish; this
+/// budget only caps truly stalled runs.
+const OPENCODE_CLI_TIMEOUT: Duration = Duration::from_secs(300);
 const CLI_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MINIMAL_CODEX_INSTRUCTIONS: &str = "You are Dendrite's reactive view compiler. Never call tools, shell commands, or MCP servers. Output ONLY valid JSON.\n";
 
@@ -100,6 +107,42 @@ fn sync_symlink(link_path: &Path, target: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, link_path)
 }
 
+/// Builds a minimal HOME for OpenCode so the user's skills, plugins and config
+/// are not loaded into the compiler run. Real auth data is linked when present.
+fn prepare_isolated_opencode_home() -> Option<(PathBuf, PathBuf, PathBuf, PathBuf)> {
+    let home =
+        std::env::temp_dir().join(format!("dendrite-opencode-home-{}", sanitized_user_tag()));
+    let config_home = home.join(".config");
+    let config = config_home.join("opencode");
+    let data_home = home.join(".local").join("share");
+    let data = data_home.join("opencode");
+    fs::create_dir_all(&config).ok()?;
+    fs::create_dir_all(&data).ok()?;
+    #[cfg(unix)]
+    {
+        let auth_src = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|xdg| PathBuf::from(xdg).join("opencode").join("auth.json"))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                std::env::var_os("HOME").map(|real_home| {
+                    PathBuf::from(real_home)
+                        .join(".local")
+                        .join("share")
+                        .join("opencode")
+                        .join("auth.json")
+                })
+            });
+        if let Some(auth_src) = auth_src
+            && auth_src.is_file()
+        {
+            let auth_dst = data.join("auth.json");
+            let _ = sync_symlink(&auth_dst, &auth_src);
+        }
+    }
+    Some((home, config_home, config, data_home))
+}
+
 fn prepare_isolated_codex_home() -> Option<PathBuf> {
     let source = source_codex_home();
     if let Some(config_path) = source.as_ref().map(|d| d.join("config.toml"))
@@ -177,11 +220,7 @@ fn prepare_isolated_codex_home() -> Option<PathBuf> {
     Some(isolated_dir)
 }
 
-fn is_early_completion_event(
-    cli_name: &str,
-    val: &serde_json::Value,
-    saw_text: &mut bool,
-) -> bool {
+fn is_early_completion_event(cli_name: &str, val: &serde_json::Value, saw_text: &mut bool) -> bool {
     match cli_name {
         "codex" => {
             if val["type"] == "item.completed"
@@ -412,6 +451,18 @@ impl ProcessRunner {
     pub const fn with_timeout(timeout: Duration) -> Self {
         Self { timeout }
     }
+
+    /// Runner with the per-CLI timeout budget: OpenCode gets
+    /// [`OPENCODE_CLI_TIMEOUT`] for its slow free models, every other CLI
+    /// keeps [`DEFAULT_CLI_TIMEOUT`].
+    pub const fn for_cli(cli: DesktopCli) -> Self {
+        Self {
+            timeout: match cli {
+                DesktopCli::OpenCode => OPENCODE_CLI_TIMEOUT,
+                _ => DEFAULT_CLI_TIMEOUT,
+            },
+        }
+    }
 }
 
 impl CommandRunner for ProcessRunner {
@@ -425,6 +476,12 @@ impl CommandRunner for ProcessRunner {
         if is_opencode {
             command.env("OPENCODE_PERMISSION", r#""deny""#);
             command.env("OPENCODE_DISABLE_CLAUDE_CODE", "1");
+            if let Some((home, config_home, config, data_home)) = prepare_isolated_opencode_home() {
+                command.env("HOME", home);
+                command.env("XDG_CONFIG_HOME", config_home);
+                command.env("XDG_DATA_HOME", data_home);
+                command.env("OPENCODE_CONFIG_DIR", config);
+            }
             command.current_dir(std::env::temp_dir());
         }
         if is_codex {
@@ -436,24 +493,24 @@ impl CommandRunner for ProcessRunner {
         if is_claude || is_grok || is_agy {
             command.current_dir(std::env::temp_dir());
         }
-        let streaming_cli: Option<&'static str> = if is_codex && args.iter().any(|arg| arg == "--json")
-        {
-            Some("codex")
-        } else if is_claude
-            && args
-                .windows(2)
-                .any(|pair| pair[0] == "--output-format" && pair[1] == "stream-json")
-        {
-            Some("claude")
-        } else if is_opencode
-            && args
-                .windows(2)
-                .any(|pair| pair[0] == "--format" && pair[1] == "json")
-        {
-            Some("opencode")
-        } else {
-            None
-        };
+        let streaming_cli: Option<&'static str> =
+            if is_codex && args.iter().any(|arg| arg == "--json") {
+                Some("codex")
+            } else if is_claude
+                && args
+                    .windows(2)
+                    .any(|pair| pair[0] == "--output-format" && pair[1] == "stream-json")
+            {
+                Some("claude")
+            } else if is_opencode
+                && args
+                    .windows(2)
+                    .any(|pair| pair[0] == "--format" && pair[1] == "json")
+            {
+                Some("opencode")
+            } else {
+                None
+            };
         let mut child = command
             .args(args)
             .stdin(Stdio::null())
@@ -617,7 +674,10 @@ fn extra_args_set_claude_settings(extra_args: &[String]) -> bool {
 }
 
 fn is_fast_mode_cli_rejection(error: &io::Error) -> bool {
-    if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::TimedOut) {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::TimedOut
+    ) {
         return false;
     }
     let message = error.to_string().to_ascii_lowercase();
@@ -669,7 +729,10 @@ impl<R> DesktopCliProvider<R> {
 impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
     fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
         let (program, flags): (&str, &[&str]) = match self.cli {
-            DesktopCli::Agy => ("agy", &["--disable-slash-commands", "--output-format", "json"]),
+            DesktopCli::Agy => (
+                "agy",
+                &["--disable-slash-commands", "--output-format", "json"],
+            ),
             DesktopCli::Claude => (
                 "claude",
                 &[
@@ -797,7 +860,37 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_codex_json_output, has_custom_codex_config};
+    use std::time::Duration;
+
+    use super::{
+        DEFAULT_CLI_TIMEOUT, OPENCODE_CLI_TIMEOUT, ProcessRunner, extract_codex_json_output,
+        has_custom_codex_config,
+    };
+    use crate::DesktopCli;
+
+    #[test]
+    fn opencode_runner_timeout_covers_free_model_latency() {
+        // OpenCode free models routinely exceed the 30s default on a realistic
+        // compiler prompt (measured 21-100s to step_finish); the runner for
+        // that CLI must allow materially longer while other CLIs keep 30s.
+        assert_eq!(
+            ProcessRunner::for_cli(DesktopCli::OpenCode).timeout,
+            OPENCODE_CLI_TIMEOUT
+        );
+        assert_eq!(OPENCODE_CLI_TIMEOUT, Duration::from_secs(300));
+        for cli in [
+            DesktopCli::Agy,
+            DesktopCli::Claude,
+            DesktopCli::Codex,
+            DesktopCli::Grok,
+        ] {
+            assert_eq!(
+                ProcessRunner::for_cli(cli).timeout,
+                DEFAULT_CLI_TIMEOUT,
+                "{cli:?} must keep the default timeout"
+            );
+        }
+    }
 
     #[test]
     fn codex_json_output_surfaces_turn_failed_error() {

@@ -1,6 +1,7 @@
 All Rust enums use default serde external tagging. UUIDs must be valid RFC 4122 strings. Never add unknown fields. Do not generate HTML, CSS, JS, shell commands, or executable code.
 Always set "source_note" to the exact input note.id UUID. Only reference other note IDs supplied in candidate_notes or already in current.referenced_notes, and list every referenced note ID in "referenced_notes".
 Infer implicit calculations, totals, breakdowns, interactive simulators (with Slider, TextInput, Checkbox, Select, or RadioGroup controls), tables, grouped lists, checklists, or charts from the note's natural-language content. Use selection_text as focus when present.
+Use the supplied bindable_inputs (inputs, table_cells, checklist_count) to attach explicit "bind" objects on controls so live changes update the note text directly. When referencing linked notes, use NoteVar with keys from candidate_notes_context.
 
 ViewSpec shape:
 {
@@ -11,9 +12,11 @@ ViewSpec shape:
   "referenced_notes": [],
   "extraction_rules": [],
   "drift_signature": "short summary of extraction assumptions",
+  "anchor_line": null,
   "primitive": { ...ViewPrimitive... },
   "controls_state": {}
 }
+Optional "anchor_line": 0-based line index where this lens naturally belongs in the note (e.g. immediately below the expenses list or table), or null.
 
 Suggestion shape (for suggestion tasks, return a JSON array of these objects, or [] if nothing useful applies):
 {
@@ -46,11 +49,16 @@ ProactiveAnalysis shape (for proactive note analysis, return this single JSON ob
   "suggestions": [ ...Suggestion... ]
 }
 
-ExtractionRule variants (pattern is a literal line prefix, "" for default Markdown recognition, or a "{field}: {value}" template — NOT regex):
-- {"KeyValueNumbers":{"pattern":"","output_var":"expenses"}}
-- {"LineItems":{"pattern":"","fields":["item","amount"],"output_var":"items"}}
-- {"TableRows":{"columns":["Item","Cost"],"output_var":"rows"}}
-- {"NoteReference":{"note_id":"<UUID>","alias":"budget"}}
+ExtractionRule variants and return types (pattern is a literal line prefix, "" for default Markdown recognition, or a "{field}: {value}" template — NOT regex):
+- {"KeyValueNumbers":{"pattern":"","output_var":"expenses"}} -> Record<string, number> (auto-converts to [{"key":..., "value":...}, ...] rows when passed to SimpleChart/Table/GroupedList, and works with Sum/Avg/Min/Max/Count or Field)
+- {"LineItems":{"pattern":"","fields":["item","amount"],"output_var":"items"}} -> List<Record>
+- {"TableRows":{"columns":["Item","Cost"],"output_var":"rows"}} -> List<Record>
+- {"NoteReference":{"note_id":"<UUID>","alias":"budget"}} -> Text note ID alias
+
+SourceBinding variants (optional "bind": null | <SourceBinding> on Slider, Checkbox, Select, RadioGroup, TextInput):
+- {"Key":"arriendo"} (binds to a unique key from bindable_inputs.inputs)
+- {"TableCell":{"row_key":"infra","column":"presupuesto"}} (binds to a cell from bindable_inputs.table_cells)
+- {"ChecklistItem":{"index":0}} (binds to a 0-based checklist item)
 
 ViewPrimitive variants:
 - {"Stack":{"direction":"Vertical"|"Horizontal","children":[<ViewPrimitive>,...]}} (children must be non-empty)
@@ -60,11 +68,11 @@ ViewPrimitive variants:
 - {"Checklist":{"items":<Expr>}}
 - {"SimpleChart":{"kind":<ChartKind>,"title":"Breakdown","x_field":"name","y_field":"amount","data":<Expr>}}
 - {"FilterBar":{"target_var":"items","placeholder":"Filter..."}}
-- {"Slider":{"id":"discount","label":"Discount %","min":0.0,"max":50.0,"step":1.0,"default_value":15.0}} (max > min, step > 0, min <= default_value <= max)
-- {"Checkbox":{"id":"shipping","label":"Include shipping","default_value":true}}
-- {"TextInput":{"id":"note","label":"Label","placeholder":"Enter...","default_value":""}}
-- {"Select":{"id":"mode","label":"Mode","options":["A","B"],"default_value":"A"}} (default_value must be in options)
-- {"RadioGroup":{"id":"tier","label":"Tier","options":["Low","High"],"default_value":"Low"}} (default_value must be in options)
+- {"Slider":{"id":"discount","label":"Discount %","min":0.0,"max":50.0,"step":1.0,"default_value":15.0,"bind":null}} (max > min, step > 0, min <= default_value <= max)
+- {"Checkbox":{"id":"shipping","label":"Include shipping","default_value":true,"bind":null}}
+- {"TextInput":{"id":"note","label":"Label","placeholder":"Enter...","default_value":"","bind":null}}
+- {"Select":{"id":"mode","label":"Mode","options":["A","B"],"default_value":"A","bind":null}} (default_value must be in options)
+- {"RadioGroup":{"id":"tier","label":"Tier","options":["Low","High"],"default_value":"Low","bind":null}} (default_value must be in options)
 - {"Button":{"id":"apply","label":"Apply to note","action":<ButtonAction>}}
 
 ChartKind: "Bar" | "Line" | "Pie"
@@ -73,7 +81,7 @@ ControlValue: {"Text":"..."} | {"Number":15.0} | {"Bool":true}
 CompareOp: "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge" | "Contains"
 
 Expr variants:
-- Literals/refs: {"Text":"..."}, {"Number":42.0}, {"Bool":true}, {"Var":"items"}, {"Control":"discount"}, {"NoteText":"<UUID>"}, {"NoteVar":{"note_id":"<UUID>","var":"expenses"}}
+- Literals/refs: {"Text":"..."}, {"Number":42.0}, {"Bool":true}, {"Var":"items"}, {"Control":"discount"}, {"NoteText":"<UUID>"}, {"NoteVar":{"note_id":"<UUID>","var":"Hora desarrollo"}}, {"Field":{"target":<Expr>,"field":"Hora desarrollo"}}
 - Binary math: {"Add":[<Expr>,<Expr>]}, {"Sub":[<Expr>,<Expr>]}, {"Mul":[<Expr>,<Expr>]}, {"Div":[<Expr>,<Expr>]}
 - Unary/aggregates: {"Neg":<Expr>}, {"Sum":<Expr>}, {"Avg":<Expr>}, {"Min":<Expr>}, {"Max":<Expr>}, {"Count":<Expr>}
 - Collections: {"Filter":{"input":<Expr>,"field":"category","op":<CompareOp>,"value":<Expr>}}, {"SortBy":{"input":<Expr>,"field":"amount","descending":true}}, {"GroupBy":{"input":<Expr>,"field":"category"}}

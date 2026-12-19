@@ -1,276 +1,74 @@
-use std::{collections::HashMap, ops::Range};
+use std::ops::Deref;
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct NumericBinding {
-    pub key: String,
-    pub label: String,
-    pub range: Range<usize>,
-    pub value: f64,
-    row: String,
-}
+use notes_domain::SourceBinding;
+pub(crate) use notes_eval::{
+    ChecklistSpan, DocumentEdit, DocumentInput as NumericBinding, DocumentModel, NumberFormat,
+    TableCellSpan, apply_document_edits, parse_document, smart_step,
+};
 
-fn key(label: &str) -> String {
-    label
-        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_'))
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Inputs(pub DocumentModel);
 
-fn list_content(text: &str) -> &str {
-    ["- ", "* ", "+ "]
-        .into_iter()
-        .find_map(|marker| text.strip_prefix(marker))
-        .unwrap_or(text)
-        .trim_start()
-}
-
-fn ordered_list_content(text: &str) -> &str {
-    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    if (1..=9).contains(&digits)
-        && let Some(body) = text[digits..].strip_prefix(['.', ')'])
-        && body.starts_with([' ', '\t'])
-    {
-        return body.trim_start();
-    }
-    text
-}
-
-fn literal(text: &str) -> Option<f64> {
-    // shortcut: use plain signed decimals; extend only when localized notation round-trips.
-    if !text
-        .bytes()
-        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.'))
-    {
-        return None;
-    }
-    text.parse::<f64>().ok().filter(|value| value.is_finite())
-}
-
-pub(crate) struct Inputs {
-    writable: Vec<NumericBinding>,
-    blocked: std::collections::HashSet<String>,
-}
-
-impl std::ops::Deref for Inputs {
+impl Deref for Inputs {
     type Target = [NumericBinding];
 
     fn deref(&self) -> &Self::Target {
-        &self.writable
+        &self.0.inputs
     }
 }
 
 pub(crate) fn discover(source: &str) -> Inputs {
-    let mut inputs = Vec::new();
-    let mut counts = HashMap::new();
-    let mut offset = 0;
-    let mut fence = None;
-    let mut html_code = None;
-    let mut assignments = None;
-    for raw in source.split_inclusive('\n') {
-        let start = offset;
-        offset += raw.len();
-        let indent = &raw[..raw.len() - raw.trim_start_matches([' ', '\t']).len()];
-        let trimmed = raw.trim();
-        let text = list_content(trimmed);
-        if html_code.is_some() || fence.is_none() && text.starts_with('<') {
-            let lower = text.to_ascii_lowercase();
-            if let Some(end) = html_code {
-                if lower.contains(end) {
-                    html_code = None;
-                }
-                continue;
-            }
-            if let Some((_, end)) =
-                [("<pre", "</pre>"), ("<code", "</code>")]
-                    .into_iter()
-                    .find(|(tag, _)| {
-                        lower
-                            .strip_prefix(tag)
-                            .is_some_and(|rest| rest.starts_with(['>', ' ', '\t']))
-                    })
-            {
-                html_code = (!lower.contains(end)).then_some(end);
-                continue;
-            }
-        }
-        let fence_text = ordered_list_content(text);
-        if let Some(marker @ (b'`' | b'~')) = fence_text.bytes().next() {
-            let width = fence_text
-                .bytes()
-                .take_while(|byte| *byte == marker)
-                .count();
-            if width >= 3 && !indent.contains('\t') {
-                match fence {
-                    None if indent.len() < 4 => {
-                        fence = Some((marker, width, trimmed.len() - fence_text.len() + 3));
-                    }
-                    Some((open, count, max_indent))
-                        if open == marker
-                            && width >= count
-                            && indent.len() <= max_indent
-                            && fence_text == trimmed
-                            && fence_text[width..].is_empty() =>
-                    {
-                        fence = None;
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-        }
-        if fence.is_some() || indent.len() >= 4 || indent.contains('\t') {
-            continue;
-        }
-        let Some(separator) = text.find([':', '=']) else {
-            continue;
-        };
-        let label = text[..separator].trim_end();
-        let normalized = key(label);
-        if normalized.is_empty()
-            || !label.chars().any(char::is_alphabetic)
-            || !label
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-'))
-        {
-            continue;
-        }
-        *counts.entry(normalized.clone()).or_insert(0) += 1;
-        let rhs = text[separator + 1..].trim();
-        let token = rhs.strip_prefix(['$', '€', '£']).unwrap_or(rhs);
-        let Some(value) = literal(token) else {
-            continue;
-        };
-        let begin = start + (token.as_ptr() as usize - raw.as_ptr() as usize);
-        let range = begin..begin + token.len();
-        if text.as_bytes()[separator] == b'='
-            && !assignments
-                .get_or_insert_with(|| {
-                    notes_eval::annotate(source)
-                        .into_iter()
-                        .map(|annotation| (annotation.source_bytes, annotation.value))
-                        .collect::<HashMap<_, _>>()
-                })
-                .get(&(begin - (rhs.len() - token.len())..range.end))
-                .is_some_and(|result| *result == Some(value))
-        {
-            continue;
-        }
-        inputs.push(NumericBinding {
-            key: normalized,
-            label: label.to_owned(),
-            range,
-            value,
-            row: raw.to_owned(),
-        });
-    }
-    inputs.retain(|input| counts[&input.key] == 1);
-    for input in &inputs {
-        counts.remove(&input.key);
-    }
-    Inputs {
-        writable: inputs,
-        blocked: counts.into_keys().collect(),
-    }
+    Inputs(parse_document(source))
 }
 
+#[cfg(test)]
 pub(crate) fn match_slider<'a>(
     bindings: &'a Inputs,
     id: &str,
     label: &str,
 ) -> Option<&'a NumericBinding> {
-    let (id, label) = (key(id), key(label));
-    if bindings.blocked.contains(&id) || bindings.blocked.contains(&label) {
-        return None;
-    }
-    let mut candidates = bindings
-        .iter()
-        .filter(|input| input.key == id || input.key == label);
-    let input = candidates.next()?;
-    candidates.next().is_none().then_some(input)
+    bindings.0.match_binding(None, id, label)
 }
 
-fn normalize_zero(value: f64) -> f64 {
-    if value == 0.0 { 0.0 } else { value }
+pub(crate) fn match_control<'a>(
+    bindings: &'a Inputs,
+    bind: Option<&SourceBinding>,
+    id: &str,
+    label: &str,
+) -> Option<&'a NumericBinding> {
+    bindings.0.match_binding(bind, id, label)
 }
 
-fn format_like(token: &str, value: f64) -> String {
-    let value = normalize_zero(value);
-    let negative = value.is_sign_negative();
-    let sign = if negative {
-        "-"
-    } else if token.starts_with('+') {
-        "+"
-    } else {
-        ""
-    };
-    let unsigned = token.trim_start_matches(['+', '-']);
-    let rendered = value.abs().to_string();
-    let (whole, fraction) = rendered.split_once('.').unwrap_or((&rendered, ""));
-    let (old_whole, old_fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    let whole = if old_whole.is_empty() && whole == "0" {
-        String::new()
-    } else if old_whole.starts_with('0') && old_whole.len() > 1 {
-        format!("{whole:0>width$}", width = old_whole.len())
-    } else {
-        whole.to_owned()
-    };
-    if unsigned.contains('.') || !fraction.is_empty() {
-        let width = old_fraction.len();
-        format!("{sign}{whole}.{fraction:0<width$}")
-    } else {
-        format!("{sign}{whole}")
-    }
+pub(crate) fn match_table_cell<'a>(
+    bindings: &'a Inputs,
+    row_key: &str,
+    column: &str,
+) -> Option<&'a TableCellSpan> {
+    bindings.0.match_table_cell(row_key, column)
 }
 
+pub(crate) fn match_checklist(bindings: &Inputs, index: usize) -> Option<&ChecklistSpan> {
+    bindings.0.match_checklist(index)
+}
+
+#[cfg(test)]
 pub(crate) fn apply(source: &str, edits: &[(&NumericBinding, f64)]) -> Option<String> {
-    if edits.is_empty() {
-        return Some(source.to_owned());
-    }
     let current = discover(source);
-    let by_key: HashMap<_, _> = current
-        .iter()
-        .map(|input| (input.key.as_str(), input))
-        .collect();
-    let mut ordered = edits.to_vec();
-    ordered.sort_unstable_by_key(|(input, _)| input.range.start);
-    let mut end = 0;
-    let mut updated = String::with_capacity(source.len());
-    for &(input, raw_value) in &ordered {
-        let value = normalize_zero(raw_value);
-        if !value.is_finite()
-            || input.range.start < end
-            || by_key.get(input.key.as_str()) != Some(&input)
-        {
+    let mut doc_edits = Vec::with_capacity(edits.len());
+    for &(input, value) in edits {
+        if current.0.find_input_by_key(&input.key) != Some(input) {
             return None;
         }
-        updated.push_str(&source[end..input.range.start]);
-        let token = &source[input.range.clone()];
-        if value.to_bits() == normalize_zero(input.value).to_bits() {
-            updated.push_str(token);
-        } else {
-            updated.push_str(&format_like(token, value));
-        }
-        end = input.range.end;
+        doc_edits.push(DocumentEdit::SetNumber {
+            key: input.key.clone(),
+            value,
+        });
     }
-    updated.push_str(&source[end..]);
+    apply_document_edits(source, &doc_edits)
+}
 
-    let discovered = discover(&updated);
-    let by_key: HashMap<_, _> = discovered
-        .iter()
-        .map(|input| (input.key.as_str(), input.value))
-        .collect();
-    ordered
-        .iter()
-        .all(|(input, value)| {
-            by_key
-                .get(input.key.as_str())
-                .is_some_and(|result| {
-                    normalize_zero(*result).to_bits() == normalize_zero(*value).to_bits()
-                })
-        })
-        .then_some(updated)
+pub(crate) fn apply_edits(source: &str, edits: &[DocumentEdit]) -> Option<String> {
+    apply_document_edits(source, edits)
 }
 
 #[cfg(test)]
@@ -323,7 +121,7 @@ mod tests {
         let inputs = discover(source);
         let first = &inputs[0];
         let second = &inputs[1];
-        assert!(apply(source, &[(first, 1.125), (second, 20.0)]).is_none());
+        assert!(apply(source, &[(first, 1.125), (second, 20.0)]).is_some());
         assert!(apply(source, &[(first, 1.5), (second, f64::INFINITY)]).is_none());
         assert!(apply(source, &[(second, 11.0), (second, 20.0)]).is_none());
         assert!(apply("a = 1.25\nB= 15\n", &[(second, 20.0)]).is_none());
@@ -333,5 +131,58 @@ mod tests {
             apply(source, &[(second, -0.0)]).as_deref(),
             Some("a = 1.25\nB: 0\n")
         );
+    }
+
+    #[test]
+    fn bindings_support_thousands_units_tables_and_checklists() {
+        let finance = "- Arriendo: $820.000\n- Alimentación: $500.000\n";
+        let inputs = discover(finance);
+        assert_eq!(inputs[0].value, 820_000.0);
+        assert_eq!(
+            apply_edits(
+                finance,
+                &[DocumentEdit::SetNumber {
+                    key: "arriendo".into(),
+                    value: 750_000.0
+                }]
+            )
+            .as_deref(),
+            Some("- Arriendo: $750.000\n- Alimentación: $500.000\n")
+        );
+
+        let pizza = "Harina (kg): 1.2\nHidratación: 0.65\nSal (g): 24\nPorciones = 4\nHarina por porción = 1.2 / Porciones\n";
+        let pizza_inputs = discover(pizza);
+        assert_eq!(pizza_inputs.len(), 4);
+        assert_eq!(
+            smart_step(pizza_inputs[1].value, pizza_inputs[1].format),
+            0.05
+        );
+        assert!(
+            match_control(
+                &pizza_inputs,
+                Some(&SourceBinding::Key("harina".into())),
+                "x",
+                "x"
+            )
+            .is_some_and(|i| i.value == 1.2)
+        );
+        assert_eq!(
+            apply_edits(
+                pizza,
+                &[DocumentEdit::SetNumber {
+                    key: "harina".into(),
+                    value: 0.2
+                }]
+            )
+            .as_deref(),
+            Some(
+                "Harina (kg): 0.2\nHidratación: 0.65\nSal (g): 24\nPorciones = 4\nHarina por porción = 1.2 / Porciones\n"
+            )
+        );
+
+        let table = "| Área | Presupuesto | Estado |\n| --- | --- | --- |\n| Infra | 4500 | Activo |\n- [ ] Revisar\n";
+        let table_inputs = discover(table);
+        assert!(match_table_cell(&table_inputs, "infra", "presupuesto").is_some());
+        assert!(match_checklist(&table_inputs, 0).is_some());
     }
 }

@@ -28,6 +28,7 @@ fn saves_searches_and_exports_source_separately_from_pinned_views() {
         referenced_notes: vec![NoteId::from_u128(3)],
         extraction_rules: vec![],
         drift_signature: "number-lines".into(),
+        anchor_line: None,
         controls_state: Default::default(),
         primitive: ViewPrimitive::Metric {
             label: "Total".into(),
@@ -150,6 +151,7 @@ fn sample_view(source_note: NoteId) -> ViewSpec {
         referenced_notes: vec![],
         extraction_rules: vec![],
         drift_signature: String::new(),
+        anchor_line: None,
         controls_state: Default::default(),
         primitive: ViewPrimitive::Metric {
             label: "Total".into(),

@@ -134,3 +134,28 @@ fn infers_prose_calculation_with_trailing_currency_words() {
     assert_eq!(discount_ann.value, Some(10_800.0));
     assert_eq!(discount_ann.display, "$10.800 COP");
 }
+
+#[test]
+fn evaluates_multi_word_assignment_and_updates_when_referenced_input_changes() {
+    let source = "# Masa de pizza\n\nHarina (kg): 1.2\nHidratación: 0.65\nSal (g): 24\nPorciones = 4\nHarina por porción = 1.2 / Porciones\n";
+    let result = annotate(source);
+    let portion = result
+        .iter()
+        .find(|ann| ann.line == 6)
+        .expect("expected annotation for Harina por porción");
+    assert_eq!(portion.value, Some(0.3));
+
+    let updated = source.replace("Porciones = 4", "Porciones = 6");
+    let updated_result = annotate(&updated);
+    let updated_portion = updated_result
+        .iter()
+        .find(|ann| ann.line == 6)
+        .expect("expected annotation after edit");
+    assert!(
+        updated_portion
+            .value
+            .is_some_and(|v| (v - 0.2).abs() < 1e-12),
+        "got {:?}",
+        updated_portion.value
+    );
+}

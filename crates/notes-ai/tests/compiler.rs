@@ -437,3 +437,101 @@ fn analyze_note_decodes_equality_projection_and_notice_kinds() {
     assert_eq!(analysis.inline_calcs[3].kind, InlineCalcKind::Equality);
     assert_eq!(analysis.inline_calcs[3].display, "$8.000");
 }
+
+#[test]
+fn prompts_include_bindable_inputs_source_binding_field_and_anchor_line() {
+    let requests = RefCell::new(Vec::new());
+    let provider = TrackingProvider(requests);
+    let compiler = ViewSpecCompiler::new(&provider);
+    let _ = compiler.compile_view_spec(&note(), "simulate expenses", None, &[]);
+    let recorded = provider.0.borrow();
+    let req = recorded.last().unwrap();
+    let hint = req.json_schema_hint.as_deref().unwrap();
+    for term in ["SourceBinding", "anchor_line", "Field", "bindable_inputs"] {
+        assert!(hint.contains(term), "schema hint missing {term}");
+    }
+    let user_json: Value = serde_json::from_str(&req.user_prompt).unwrap();
+    let inputs = user_json["bindable_inputs"]["inputs"]
+        .as_array()
+        .expect("bindable_inputs.inputs must be an array");
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs[0]["key"], "café");
+    assert_eq!(inputs[1]["key"], "taxi");
+}
+
+#[test]
+fn dry_run_filters_broken_suggestions_and_allows_linked_candidate_refs() {
+    use std::collections::HashMap;
+
+    let broken = json!({
+        "id": "broken-metric",
+        "label": "Broken",
+        "description": "References missing var",
+        "source_selection": null,
+        "view": {
+            "id": NoteId::from_u128(201),
+            "source_note": note().id,
+            "label": "Broken",
+            "pinned": false,
+            "referenced_notes": [],
+            "extraction_rules": [],
+            "drift_signature": "",
+            "anchor_line": null,
+            "primitive": {"Metric": {"label": "Missing", "value": {"Var": "does_not_exist"}}},
+            "controls_state": {}
+        }
+    });
+    let valid = json!({
+        "id": "valid-metric",
+        "label": "Valid",
+        "description": "Static total",
+        "source_selection": null,
+        "view": spec()
+    });
+    let payload = json!({
+        "inline_calcs": [],
+        "suggestions": [broken, valid]
+    });
+    let analysis = ViewSpecCompiler::new(MockProvider(payload.to_string()))
+        .analyze_note(&note(), None)
+        .unwrap();
+    assert_eq!(analysis.suggestions.len(), 1);
+    assert_eq!(analysis.suggestions[0].id, "valid-metric");
+
+    // Cross-note suggestion referencing a supplied candidate note passes dry-run.
+    let rates_id = NoteId::from_u128(77);
+    let mut texts = HashMap::new();
+    texts.insert(rates_id, "Hora desarrollo: 85\n".into());
+    let linked_payload = json!({
+        "inline_calcs": [],
+        "suggestions": [{
+            "id": "linked-quote",
+            "label": "Quote",
+            "description": "Uses linked rates",
+            "source_selection": null,
+            "view": {
+                "id": NoteId::from_u128(202),
+                "source_note": note().id,
+                "label": "Quote",
+                "pinned": false,
+                "referenced_notes": [rates_id],
+                "extraction_rules": [],
+                "drift_signature": "",
+                "anchor_line": 0,
+                "primitive": {
+                    "Metric": {
+                        "label": "Rate",
+                        "value": {"NoteVar": {"note_id": rates_id, "var": "Hora desarrollo"}},
+                        "unit": "$"
+                    }
+                },
+                "controls_state": {}
+            }
+        }]
+    });
+    let linked_analysis = ViewSpecCompiler::new(MockProvider(linked_payload.to_string()))
+        .analyze_note_with_candidates(&note(), None, &[(rates_id, "Tarifas".into())], &texts)
+        .unwrap();
+    assert_eq!(linked_analysis.suggestions.len(), 1);
+    assert_eq!(linked_analysis.suggestions[0].view.referenced_notes, vec![rates_id]);
+}

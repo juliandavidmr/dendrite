@@ -1,6 +1,7 @@
 mod replication;
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     error::Error,
     ops::Range,
@@ -10,11 +11,12 @@ use std::{
 use notes_ai::{AiRouter, CurlTransport, MockProvider, ViewSpecCompiler};
 use notes_domain::{
     AiRoutingConfig, CompiledInlineCalc, ControlValue, Folder, FolderId, InlineCalcKind, Note,
-    NoteId, ProactiveAnalysis, ProviderConfig, Suggestion, ViewPrimitive, ViewSpec, ViewSpecId,
+    NoteId, ProactiveAnalysis, ProviderConfig, SourceBinding, Suggestion, ViewPrimitive, ViewSpec,
+    ViewSpecId,
 };
 use notes_eval::{
     EvalContext, EvalValue, EvaluatedView, annotate, detect_drift, detect_suggestion_opportunities,
-    eval_expr, evaluate_view, extract_vars,
+    eval_expr, evaluate_view, extract_note_key_values, extract_vars, format_like_template,
 };
 use notes_graph::{CycleDiagnostic, DependencyGraph};
 use notes_runner::{
@@ -51,6 +53,9 @@ pub struct Desktop {
     live_edges: HashMap<NoteId, HashSet<NoteId>>,
     headers: Vec<NoteHeader>,
     previews: HashMap<NoteId, String>,
+    path_cache: HashMap<NoteId, String>,
+    note_cache: RefCell<HashMap<NoteId, (i64, String)>>,
+    hierarchy_version: u64,
     dirty: bool,
 }
 
@@ -95,8 +100,12 @@ impl Desktop {
             live_edges: HashMap::new(),
             headers,
             previews,
+            path_cache: HashMap::new(),
+            note_cache: RefCell::new(HashMap::new()),
+            hierarchy_version: 0,
             dirty: false,
         };
+        app.rebuild_path_cache();
         app.load_edges()?;
         if let Some((id, _)) = app.notes("")?.first() {
             app.open(*id)?;
@@ -236,38 +245,88 @@ impl Desktop {
             .map(|f| f.name.clone())
     }
 
+    pub fn hierarchy_version(&self) -> u64 {
+        self.hierarchy_version
+    }
+
     pub fn note_path(&self, id: NoteId) -> String {
+        self.path_cache.get(&id).cloned().unwrap_or_default()
+    }
+
+    fn rebuild_path_cache(&mut self) {
+        let folder_map: HashMap<FolderId, &Folder> =
+            self.folders.iter().map(|f| (f.id, f)).collect();
         let note_map: HashMap<NoteId, &NoteHeader> =
             self.headers.iter().map(|h| (h.id, h)).collect();
-        let Some(target) = note_map.get(&id) else {
-            return String::new();
-        };
-        let mut ancestor_titles = Vec::new();
-        let mut current = target.parent_note_id;
-        let mut seen = HashSet::new();
-        seen.insert(id);
-        while let Some(pid) = current {
-            if !seen.insert(pid) {
-                break;
+        let mut folder_paths = HashMap::with_capacity(self.folders.len());
+        for folder in &self.folders {
+            let mut parts = Vec::new();
+            let mut current = Some(folder.id);
+            let mut seen = HashSet::new();
+            while let Some(fid) = current {
+                if !seen.insert(fid) {
+                    break;
+                }
+                let Some(f) = folder_map.get(&fid) else {
+                    break;
+                };
+                parts.push(f.name.as_str());
+                current = f.parent_id;
             }
-            let Some(parent) = note_map.get(&pid) else {
-                break;
-            };
-            ancestor_titles.push(parent.title.as_str());
-            current = parent.parent_note_id;
+            parts.reverse();
+            folder_paths.insert(folder.id, parts.join(" / "));
         }
-        ancestor_titles.reverse();
-        let mut parts = Vec::new();
-        if let Some(fid) = target.folder_id {
-            let folder_path = self.folder_path(fid);
-            if !folder_path.is_empty() {
-                parts.push(folder_path);
+        self.path_cache.clear();
+        self.path_cache.reserve(self.headers.len());
+        for header in &self.headers {
+            let mut ancestor_titles = Vec::new();
+            let mut current = header.parent_note_id;
+            let mut seen = HashSet::new();
+            seen.insert(header.id);
+            while let Some(pid) = current {
+                if !seen.insert(pid) {
+                    break;
+                }
+                let Some(parent) = note_map.get(&pid) else {
+                    break;
+                };
+                ancestor_titles.push(parent.title.as_str());
+                current = parent.parent_note_id;
             }
+            ancestor_titles.reverse();
+            let mut parts = Vec::new();
+            if let Some(fid) = header.folder_id
+                && let Some(fpath) = folder_paths.get(&fid)
+                && !fpath.is_empty()
+            {
+                parts.push(fpath.as_str());
+            }
+            parts.extend(ancestor_titles);
+            self.path_cache.insert(header.id, parts.join(" / "));
         }
-        for title in ancestor_titles {
-            parts.push(title.to_owned());
+        self.hierarchy_version = self.hierarchy_version.wrapping_add(1);
+    }
+
+    pub(crate) fn cached_note_markdown(&self, id: NoteId) -> Option<(i64, String)> {
+        if let Some(active) = self.note.as_ref().filter(|n| n.id == id) {
+            return Some((active.sync.revision, active.markdown.clone()));
         }
-        parts.join(" / ")
+        if let Some(entry) = self.note_cache.borrow().get(&id) {
+            return Some(entry.clone());
+        }
+        let note = self.store.get(id).ok().flatten()?;
+        let entry = (note.sync.revision, note.markdown);
+        self.note_cache.borrow_mut().insert(id, entry.clone());
+        Some(entry)
+    }
+
+    pub fn referenced_revisions(&self, ids: &[NoteId]) -> Vec<(NoteId, i64)> {
+        ids.iter()
+            .filter_map(|&id| {
+                let rev = self.cached_note_markdown(id)?.0;
+                Some((id, rev))
+            })
+            .collect()
     }
 
     pub fn note_preview(&self, id: NoteId) -> &str {
@@ -298,6 +357,8 @@ impl Desktop {
             active.folder_id = fresh.folder_id;
             active.parent_note_id = fresh.parent_note_id;
         }
+        self.note_cache.borrow_mut().clear();
+        self.rebuild_path_cache();
         Ok(())
     }
 
@@ -319,6 +380,10 @@ impl Desktop {
         );
         self.previews
             .insert(note.id, preview_from_markdown(&note.markdown));
+        self.note_cache
+            .borrow_mut()
+            .insert(note.id, (note.sync.revision, note.markdown.clone()));
+        self.rebuild_path_cache();
     }
 
     pub fn open(&mut self, id: NoteId) -> Result<()> {
@@ -326,6 +391,9 @@ impl Desktop {
         self.flush_controls()?;
         let pinned = self.store.list_pinned_views(id)?;
         self.leave()?;
+        self.note_cache
+            .borrow_mut()
+            .insert(note.id, (note.sync.revision, note.markdown.clone()));
         self.note = Some(note);
         self.view = pinned.first().cloned();
         self.pinned = pinned;
@@ -365,18 +433,21 @@ impl Desktop {
     pub fn create_folder(&mut self, name: &str, parent_id: Option<FolderId>) -> Result<Folder> {
         let folder = self.store.create_folder(name, parent_id)?;
         self.folders = self.store.list_folders()?;
+        self.rebuild_path_cache();
         Ok(folder)
     }
 
     pub fn rename_folder(&mut self, id: FolderId, name: &str) -> Result<Folder> {
         let folder = self.store.rename_folder(id, name)?;
         self.folders = self.store.list_folders()?;
+        self.rebuild_path_cache();
         Ok(folder)
     }
 
     pub fn move_folder(&mut self, id: FolderId, new_parent: Option<FolderId>) -> Result<Folder> {
         let folder = self.store.move_folder(id, new_parent)?;
         self.folders = self.store.list_folders()?;
+        self.rebuild_path_cache();
         Ok(folder)
     }
 
@@ -413,6 +484,7 @@ impl Desktop {
     pub fn delete_note_by_id(&mut self, id: NoteId) -> Result<()> {
         let was_active = self.note.as_ref().is_some_and(|note| note.id == id);
         self.store.soft_delete_note(id)?;
+        self.note_cache.borrow_mut().remove(&id);
         self.reload_hierarchy()?;
         if was_active {
             self.note = None;
@@ -442,6 +514,9 @@ impl Desktop {
             }
             self.previews
                 .insert(note.id, preview_from_markdown(&note.markdown));
+            self.note_cache
+                .borrow_mut()
+                .insert(note.id, (note.sync.revision, note.markdown.clone()));
             self.dirty = true;
         }
         Ok(())
@@ -534,12 +609,79 @@ impl Desktop {
             .collect())
     }
 
+    pub fn linked_note_ids(&self) -> Vec<NoteId> {
+        let Some(note) = &self.note else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        for raw in note
+            .markdown
+            .match_indices("](dendrite:")
+            .filter_map(|(offset, marker)| {
+                note.markdown[offset + marker.len()..]
+                    .split_once(')')
+                    .map(|pair| pair.0)
+            })
+        {
+            if let Ok(uuid) = uuid::Uuid::parse_str(raw) {
+                let id = NoteId(uuid);
+                if id != note.id
+                    && self.headers.iter().any(|row| row.id == id)
+                    && seen.insert(id)
+                {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    pub fn candidate_texts(&self, candidates: &[(NoteId, String)]) -> HashMap<NoteId, String> {
+        candidates
+            .iter()
+            .filter_map(|(id, _)| Some((*id, self.cached_note_markdown(*id)?.1)))
+            .collect()
+    }
+
+    pub fn linked_candidates_with_texts(
+        &self,
+    ) -> (Vec<(NoteId, String)>, HashMap<NoteId, String>) {
+        let mut candidates = Vec::new();
+        let mut texts = HashMap::new();
+        for id in self.linked_note_ids() {
+            if let Some(header) = self.headers.iter().find(|h| h.id == id)
+                && let Some((_, md)) = self.cached_note_markdown(id)
+            {
+                candidates.push((id, header.title.clone()));
+                texts.insert(id, md);
+            }
+        }
+        (candidates, texts)
+    }
+
     pub fn intent_candidates(&self, intent: &str) -> Result<Vec<(NoteId, String)>> {
         let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
         let note = self.note.as_ref().ok_or("No note selected")?;
+        for id in self.linked_note_ids() {
+            if let Some(header) = self.headers.iter().find(|h| h.id == id)
+                && seen.insert(id)
+            {
+                candidates.push((id, header.title.clone()));
+                if candidates.len() == 24 {
+                    return Ok(candidates);
+                }
+            }
+        }
         let prose = format!("{} {intent}", note.markdown).to_lowercase();
         for (id, title) in self.notes("")? {
-            if id != note.id && title != "Untitled" && prose.contains(&title.to_lowercase()) {
+            if id != note.id
+                && title != "Untitled"
+                && !seen.contains(&id)
+                && prose.contains(&title.to_lowercase())
+            {
+                seen.insert(id);
                 candidates.push((id, title));
                 if candidates.len() == 24 {
                     break;
@@ -670,10 +812,11 @@ impl Desktop {
         );
         ctx.note_texts.insert(note.id, markdown.to_owned());
         for &id in &spec.referenced_notes {
-            if let Some(note) = self.store.get(id)? {
-                ctx.note_vars
-                    .insert(id, extract_vars(&note.markdown, &spec.extraction_rules));
-                ctx.note_texts.insert(id, note.markdown);
+            if let Some((_, ref_markdown)) = self.cached_note_markdown(id) {
+                let mut vars = extract_note_key_values(&ref_markdown);
+                vars.extend(extract_vars(&ref_markdown, &spec.extraction_rules));
+                ctx.note_vars.insert(id, vars);
+                ctx.note_texts.insert(id, ref_markdown);
             }
         }
         if !self.filters.is_empty() {
@@ -838,19 +981,52 @@ fn bound_controls(
     discovered: &mut Option<bindings::Inputs>,
     controls: &mut BTreeMap<String, ControlValue>,
 ) {
+    fn get_inputs<'a>(
+        markdown: &str,
+        cached: Option<&'a bindings::Inputs>,
+        discovered: &'a mut Option<bindings::Inputs>,
+    ) -> &'a bindings::Inputs {
+        match cached {
+            Some(inputs) => inputs,
+            None => discovered.get_or_insert_with(|| bindings::discover(markdown)),
+        }
+    }
     match primitive {
         ViewPrimitive::Stack { children, .. } => {
             for child in children {
                 bound_controls(child, markdown, cached, discovered, controls);
             }
         }
-        ViewPrimitive::Slider { id, label, .. } => {
-            let inputs = match cached {
-                Some(inputs) => inputs,
-                None => discovered.get_or_insert_with(|| bindings::discover(markdown)),
-            };
-            if let Some(input) = bindings::match_slider(inputs, id, label) {
+        ViewPrimitive::Slider {
+            id, label, bind, ..
+        } => {
+            let model = get_inputs(markdown, cached, discovered);
+            if let Some(SourceBinding::TableCell { row_key, column }) = bind {
+                if let Some(cell) = bindings::match_table_cell(model, row_key, column)
+                    && let Some(number) = cell.number
+                {
+                    controls.insert(id.clone(), ControlValue::Number(number.value));
+                }
+            } else if let Some(input) = bindings::match_control(model, bind.as_ref(), id, label) {
                 controls.insert(id.clone(), ControlValue::Number(input.value));
+            }
+        }
+        ViewPrimitive::Checkbox { id, bind, .. } => {
+            let model = get_inputs(markdown, cached, discovered);
+            if let Some(SourceBinding::ChecklistItem { index }) = bind
+                && let Some(item) = bindings::match_checklist(model, *index)
+            {
+                controls.insert(id.clone(), ControlValue::Bool(item.checked));
+            }
+        }
+        ViewPrimitive::Select { id, bind, .. }
+        | ViewPrimitive::RadioGroup { id, bind, .. }
+        | ViewPrimitive::TextInput { id, bind, .. } => {
+            let model = get_inputs(markdown, cached, discovered);
+            if let Some(SourceBinding::TableCell { row_key, column }) = bind
+                && let Some(cell) = bindings::match_table_cell(model, row_key, column)
+            {
+                controls.insert(id.clone(), ControlValue::Text(cell.text.clone()));
             }
         }
         _ => {}
@@ -1047,8 +1223,10 @@ pub fn merged_annotations(
 
 fn evaluate_inline_calc(text: &str, calc: &CompiledInlineCalc) -> Option<String> {
     let expr = calc.expr.as_ref()?;
+    let mut vars = extract_note_key_values(text);
+    vars.extend(extract_vars(text, &calc.extraction_rules));
     let ctx = EvalContext {
-        vars: extract_vars(text, &calc.extraction_rules),
+        vars,
         ..Default::default()
     };
     match eval_expr(expr, &ctx).ok()? {
@@ -1056,41 +1234,12 @@ fn evaluate_inline_calc(text: &str, calc: &CompiledInlineCalc) -> Option<String>
             if calc.value.is_some_and(|orig| (orig - n).abs() <= 1e-9) {
                 Some(calc.display.clone())
             } else {
-                Some(format_like_display(n, &calc.display))
+                Some(format_like_template(n, &calc.display))
             }
         }
         EvalValue::Text(s) if !s.trim().is_empty() => Some(s),
         EvalValue::Bool(b) => Some(b.to_string()),
         _ => None,
-    }
-}
-
-fn format_like_display(n: f64, template: &str) -> String {
-    let n = if n == 0.0 { 0.0 } else { n };
-    let negative = n < 0.0;
-    let abs = n.abs();
-    let num_str = if abs.fract().abs() < 1e-9 && abs < 1e15 {
-        format!("{}", abs.round() as i64)
-    } else {
-        let s = format!("{abs:.4}");
-        s.trim_end_matches('0').trim_end_matches('.').to_owned()
-    };
-
-    let first_digit = template.find(|c: char| c.is_ascii_digit());
-    let last_digit = template.rfind(|c: char| c.is_ascii_digit());
-    if let (Some(first), Some(last)) = (first_digit, last_digit) {
-        let raw_prefix = &template[..first];
-        let prefix = raw_prefix.trim_start_matches('-').trim_end_matches('-');
-        let suffix = &template[last + 1..];
-        if negative {
-            format!("-{prefix}{num_str}{suffix}")
-        } else {
-            format!("{prefix}{num_str}{suffix}")
-        }
-    } else if negative {
-        format!("-{num_str}")
-    } else {
-        num_str
     }
 }
 
@@ -1322,6 +1471,7 @@ mod live_regressions {
                     max: 10.0,
                     step: 1.0,
                     default_value: 1.0,
+                    bind: None,
                 },
                 ViewPrimitive::Metric {
                     label: "Result".into(),
@@ -1341,6 +1491,7 @@ mod live_regressions {
                     max: 10.0,
                     step: 1.0,
                     default_value: 1.0,
+                    bind: None,
                 },
             ],
         };

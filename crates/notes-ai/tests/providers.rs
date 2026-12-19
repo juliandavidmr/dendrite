@@ -641,10 +641,8 @@ fn ollama_fast_mode_sets_think_only_for_supported_models() {
 fn http_providers_retry_once_on_fast_mode_rejection_only() {
     let openai_reply = json!({"choices":[{"message":{"content":"recovered"}}]});
     for status in [400, 403] {
-        let transport = StatusTransport::new([
-            Err(HttpError::Status(status)),
-            Ok(openai_reply.clone()),
-        ]);
+        let transport =
+            StatusTransport::new([Err(HttpError::Status(status)), Ok(openai_reply.clone())]);
         let res = CloudByokProvider::new(
             CloudProviderKind::OpenAi,
             "https://api.openai.com/v1",
@@ -663,10 +661,8 @@ fn http_providers_retry_once_on_fast_mode_rejection_only() {
     }
 
     for status in [401, 500] {
-        let transport = StatusTransport::new([
-            Err(HttpError::Status(status)),
-            Ok(openai_reply.clone()),
-        ]);
+        let transport =
+            StatusTransport::new([Err(HttpError::Status(status)), Ok(openai_reply.clone())]);
         let err = CloudByokProvider::new(
             CloudProviderKind::OpenAi,
             "https://api.openai.com/v1",
@@ -685,9 +681,14 @@ fn http_providers_retry_once_on_fast_mode_rejection_only() {
         Err(HttpError::Status(400)),
         Ok(json!({"message":{"content":"recovered"}})),
     ]);
-    let res = OllamaProvider::new("http://localhost:11434", "qwen3:8b", true, &ollama_transport)
-        .complete(&request(TaskCategory::Suggestion))
-        .unwrap();
+    let res = OllamaProvider::new(
+        "http://localhost:11434",
+        "qwen3:8b",
+        true,
+        &ollama_transport,
+    )
+    .complete(&request(TaskCategory::Suggestion))
+    .unwrap();
     assert_eq!(res.text, "recovered");
     let calls = ollama_transport.calls.borrow();
     assert_eq!(calls.len(), 2);
@@ -849,11 +850,7 @@ fn desktop_cli_fast_mode_flags_overrides_and_rejection_fallback() {
         assert_eq!(res.text, "fallback");
         let log = calls.borrow();
         assert_eq!(log.len(), 2);
-        assert!(
-            !log[1]
-                .windows(2)
-                .any(|p| p[1].starts_with("service_tier="))
-        );
+        assert!(!log[1].windows(2).any(|p| p[1].starts_with("service_tier=")));
     }
 
     for kind in [io::ErrorKind::TimedOut, io::ErrorKind::NotFound] {
@@ -1006,10 +1003,9 @@ fn codex_json_output_extracts_agent_message_and_retries_turn_failed_fast_rejecti
         "\n"
     );
     let runner = |_: &str, _: &[String]| Ok(jsonl.to_owned());
-    let res =
-        DesktopCliProvider::new(DesktopCli::Codex, Some("gpt-6-luna".into()), vec![], runner)
-            .complete(&req)
-            .unwrap();
+    let res = DesktopCliProvider::new(DesktopCli::Codex, Some("gpt-6-luna".into()), vec![], runner)
+        .complete(&req)
+        .unwrap();
     assert_eq!(res.text, r#"{"ok":true}"#);
 
     let calls = RefCell::new(Vec::<Vec<String>>::new());
@@ -1043,11 +1039,7 @@ fn codex_json_output_extracts_agent_message_and_retries_turn_failed_fast_rejecti
     assert_eq!(res.text, "recovered");
     let log = calls.borrow();
     assert_eq!(log.len(), 2);
-    assert!(
-        !log[1]
-            .windows(2)
-            .any(|p| p[1].starts_with("service_tier="))
-    );
+    assert!(!log[1].windows(2).any(|p| p[1].starts_with("service_tier=")));
 
     let count = RefCell::new(0usize);
     let fatal_runner = |_: &str, _: &[String]| {
@@ -1102,10 +1094,8 @@ fn process_runner_returns_immediately_on_codex_json_turn_completed() {
     fs::set_permissions(&script, perms).unwrap();
 
     let start = Instant::now();
-    let result = ProcessRunner::with_timeout(Duration::from_secs(5)).run(
-        script.to_str().unwrap(),
-        &["exec".into(), "--json".into()],
-    );
+    let result = ProcessRunner::with_timeout(Duration::from_secs(5))
+        .run(script.to_str().unwrap(), &["exec".into(), "--json".into()]);
     let elapsed = start.elapsed();
     let _ = fs::remove_dir_all(&dir);
 
@@ -1114,6 +1104,83 @@ fn process_runner_returns_immediately_on_codex_json_turn_completed() {
     assert!(
         elapsed < Duration::from_millis(1500),
         "expected early return before sleep 5, took {elapsed:?}"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[test]
+fn opencode_runs_with_isolated_minimal_home() {
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "dendrite-opencode-iso-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("opencode");
+    fs::write(
+        &script,
+        "#!/bin/sh\n\
+         printf '%s\\n' \"{\\\"type\\\":\\\"text\\\",\\\"part\\\":{\\\"text\\\":\\\"HOME=$HOME XDG_CFG=$XDG_CONFIG_HOME XDG_DATA=$XDG_DATA_HOME CFG=$OPENCODE_CONFIG_DIR\\\"}}\"\n\
+         printf '%s\\n' '{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}'\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+
+    let result = ProcessRunner::with_timeout(Duration::from_secs(5)).run(
+        script.to_str().unwrap(),
+        &["run".into(), "--format".into(), "json".into()],
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let output = result.unwrap();
+
+    assert!(
+        output.contains("dendrite-opencode-home"),
+        "opencode must run with an isolated HOME, got: {output}"
+    );
+    let xdg_cfg = output
+        .split("XDG_CFG=")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .expect("script must echo XDG_CONFIG_HOME");
+    assert!(
+        xdg_cfg.contains("dendrite-opencode-home")
+            && (xdg_cfg.ends_with(".config") || xdg_cfg.ends_with("\\.config")),
+        "XDG_CONFIG_HOME must point inside the isolated home: {xdg_cfg}"
+    );
+    let xdg_data = output
+        .split("XDG_DATA=")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .expect("script must echo XDG_DATA_HOME");
+    assert!(
+        xdg_data.contains("dendrite-opencode-home")
+            && (xdg_data.ends_with(".local/share") || xdg_data.ends_with(".local\\share")),
+        "XDG_DATA_HOME must point inside the isolated home: {xdg_data}"
+    );
+    let cfg = output
+        .split(" CFG=")
+        .nth(1)
+        .map(|rest| rest.split('"').next().unwrap_or_default())
+        .expect("script must echo OPENCODE_CONFIG_DIR");
+    let cfg_path = std::path::Path::new(cfg);
+    assert!(
+        cfg_path.ends_with(".config/opencode") || cfg_path.ends_with(".config\\opencode"),
+        "OPENCODE_CONFIG_DIR must point inside the isolated home: {cfg}"
+    );
+    assert!(
+        !cfg_path.join("skills").exists(),
+        "isolated config must not carry user skills: {cfg}"
+    );
+    assert!(
+        !cfg_path.join("opencode.jsonc").exists(),
+        "isolated config must not carry the user config: {cfg}"
     );
 }
 
@@ -1252,8 +1319,8 @@ fn process_runner_returns_immediately_for_claude_and_opencode_json_streams() {
         fs::set_permissions(&script, perms).unwrap();
 
         let start = Instant::now();
-        let result =
-            ProcessRunner::with_timeout(Duration::from_secs(5)).run(script.to_str().unwrap(), &args);
+        let result = ProcessRunner::with_timeout(Duration::from_secs(5))
+            .run(script.to_str().unwrap(), &args);
         let elapsed = start.elapsed();
         let _ = fs::remove_dir_all(&dir);
 

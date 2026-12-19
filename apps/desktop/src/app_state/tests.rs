@@ -399,3 +399,209 @@ fn desktop_manages_folders_nested_notes_paths_and_background_delete() {
     assert_eq!(app.note.as_ref().unwrap().parent_note_id, None);
     assert_eq!(app.note_path(child_id), "");
 }
+
+#[test]
+fn example_1_finanzas_chart_bindings_and_inline_calc_preserve_thousands() {
+    use notes_domain::{ChartKind, Expr, ExtractionRule, SourceBinding, ViewPrimitive};
+    use notes_eval::{DocumentEdit, apply_document_edits, parse_document};
+
+    let mut app = app();
+    app.create().unwrap();
+    let md = "Tengo $30 millones ahorrados.\n\nGastos mensuales:\n- Arriendo: $820.000\n- Alimentación: $500.000\n- Servicios: $250.000\n- Transporte: $200.000\n\n¿Cuánto tiempo sobreviviría?\n";
+    app.edit(md.into()).unwrap();
+    let note_id = app.note.as_ref().unwrap().id;
+
+    let chart_spec = ViewSpec {
+        id: ViewSpecId::from_u128(101),
+        source_note: note_id,
+        label: "Expense breakdown".into(),
+        pinned: false,
+        referenced_notes: vec![],
+        extraction_rules: vec![ExtractionRule::KeyValueNumbers {
+            pattern: String::new(),
+            output_var: "expenses".into(),
+        }],
+        drift_signature: String::new(),
+        anchor_line: Some(6),
+        primitive: ViewPrimitive::SimpleChart {
+            kind: ChartKind::Pie,
+            title: "Gastos".into(),
+            x_field: "key".into(),
+            y_field: "value".into(),
+            data: Expr::Var("expenses".into()),
+        },
+        controls_state: Default::default(),
+    };
+    app.install(chart_spec).unwrap();
+    let EvaluatedView::SimpleChart { points, .. } = app.evaluated().unwrap() else {
+        panic!("expected SimpleChart");
+    };
+    assert_eq!(points.len(), 4);
+
+    let model = parse_document(md);
+    let rent = model
+        .match_binding(Some(&SourceBinding::Key("arriendo".into())), "s", "S")
+        .unwrap();
+    assert_eq!(rent.value, 820_000.0);
+    let updated_md = apply_document_edits(
+        md,
+        &[DocumentEdit::SetNumber {
+            key: "arriendo".into(),
+            value: 700_000.0,
+        }],
+    )
+    .unwrap();
+    assert!(updated_md.contains("- Arriendo: $700.000\n"));
+
+    let calcs = vec![CompiledInlineCalc {
+        line: 2,
+        kind: InlineCalcKind::Equality,
+        formula: "sum(expenses)".into(),
+        display: "$1.770.000".into(),
+        value: Some(1_770_000.0),
+        extraction_rules: vec![ExtractionRule::KeyValueNumbers {
+            pattern: String::new(),
+            output_var: "expenses".into(),
+        }],
+        expr: Some(Expr::Sum(Box::new(Expr::Var("expenses".into())))),
+    }];
+    let snap = capture_line_snapshots(md, &calcs);
+    let rows = merged_annotations(&updated_md, &calcs, &snap, false);
+    assert_eq!(rows[0].display, "$1.650.000");
+}
+
+#[test]
+fn example_2_masa_de_pizza_bindings_annotations_and_smart_step() {
+    use notes_eval::{parse_document, smart_step};
+
+    let md = "# Masa de pizza\n\nHarina (kg): 1.2\nHidratación: 0.65\nSal (g): 24\nPorciones = 4\nHarina por porción = 1.2 / Porciones\n";
+    let model = parse_document(md);
+    assert_eq!(model.inputs.len(), 4);
+    let flour = model.find_input_by_key("harina").unwrap();
+    let hydration = model.find_input_by_key("hidratación").unwrap();
+    assert_eq!(smart_step(flour.value, flour.format), 1.0);
+    assert_eq!(smart_step(hydration.value, hydration.format), 0.05);
+
+    let rows = annotations(md);
+    assert!(
+        rows.iter()
+            .any(|row| row.line == 6 && row.display == "0.3")
+    );
+}
+
+#[test]
+fn example_3_presupuesto_table_cell_and_what_if_non_slider_edits() {
+    use notes_eval::{DocumentEdit, apply_document_edits};
+
+    let md = "# Presupuesto Q3\n\n| Área | Presupuesto | Gastado | Estado |\n| --- | --- | --- | --- |\n| Infra | 4500 | 3200 | Activo |\n| Diseño | 2800 | 2600 | Activo |\n\n- [ ] Revisar Infra\n";
+    let updated = apply_document_edits(
+        md,
+        &[
+            DocumentEdit::SetTableCellNumber {
+                row_key: "infra".into(),
+                column: "presupuesto".into(),
+                value: 5000.0,
+            },
+            DocumentEdit::SetTableCellText {
+                row_key: "infra".into(),
+                column: "estado".into(),
+                value: "Cerrado".into(),
+            },
+            DocumentEdit::SetChecklist {
+                index: 0,
+                checked: true,
+            },
+        ],
+    )
+    .unwrap();
+    assert!(updated.contains("| Infra | 5000 | 3200 | Cerrado |"));
+    assert!(updated.contains("- [x] Revisar Infra"));
+}
+
+#[test]
+fn example_4_cross_note_tarifas_link_discovery_pin_and_recompute() {
+    use notes_domain::{Expr, ExtractionRule, ViewPrimitive};
+
+    let mut app = app();
+    let rates_id = app.create_in(None, None).unwrap();
+    app.edit("Tarifas\n\nHora desarrollo: 85\nHora diseño: 70\nDescuento: 10\n".into())
+        .unwrap();
+
+    let quote_id = app.create_in(None, None).unwrap();
+    let quote_md = format!(
+        "Usando [Precios](dendrite:{})\n\nHoras desarrollo: 20\nHoras diseño: 12\n",
+        rates_id.0
+    );
+    app.edit(quote_md).unwrap();
+
+    // Explicit dendrite:<UUID> link is discovered even if anchor text != note title.
+    let candidates = app.intent_candidates("").unwrap();
+    assert!(candidates.iter().any(|(id, _)| *id == rates_id));
+
+    let spec = ViewSpec {
+        id: ViewSpecId::from_u128(404),
+        source_note: quote_id,
+        label: "Cotización total".into(),
+        pinned: true,
+        referenced_notes: vec![rates_id],
+        extraction_rules: vec![ExtractionRule::KeyValueNumbers {
+            pattern: String::new(),
+            output_var: "hours".into(),
+        }],
+        drift_signature: String::new(),
+        anchor_line: None,
+        primitive: ViewPrimitive::Metric {
+            label: "Total".into(),
+            value: Expr::Add(
+                Box::new(Expr::Mul(
+                    Box::new(Expr::Field {
+                        target: Box::new(Expr::Var("hours".into())),
+                        field: "Horas desarrollo".into(),
+                    }),
+                    Box::new(Expr::NoteVar {
+                        note_id: rates_id,
+                        var: "Hora desarrollo".into(),
+                    }),
+                )),
+                Box::new(Expr::Mul(
+                    Box::new(Expr::Field {
+                        target: Box::new(Expr::Var("hours".into())),
+                        field: "Horas diseño".into(),
+                    }),
+                    Box::new(Expr::NoteVar {
+                        note_id: rates_id,
+                        var: "Hora diseño".into(),
+                    }),
+                )),
+            ),
+            unit: Some("$".into()),
+        },
+        controls_state: Default::default(),
+    };
+    app.install(spec).unwrap();
+    let rev_before = app.referenced_revisions(&[rates_id]);
+    assert_eq!(
+        app.evaluated().unwrap(),
+        EvaluatedView::Metric {
+            label: "Total".into(),
+            value: EvalValue::Number(2_540.0),
+            unit: Some("$".into()),
+        }
+    );
+
+    // Update Tarifas and reopen Cotización Cliente: revision changes and view recalculates.
+    app.open(rates_id).unwrap();
+    app.edit("Tarifas\n\nHora desarrollo: 95\nHora diseño: 70\nDescuento: 10\n".into())
+        .unwrap();
+    app.open(quote_id).unwrap();
+    let rev_after = app.referenced_revisions(&[rates_id]);
+    assert_ne!(rev_before, rev_after);
+    assert_eq!(
+        app.evaluated().unwrap(),
+        EvaluatedView::Metric {
+            label: "Total".into(),
+            value: EvalValue::Number(2_740.0),
+            unit: Some("$".into()),
+        }
+    );
+}

@@ -124,7 +124,7 @@ pub(crate) fn scan(
         let stripped = text.strip_suffix('=').unwrap_or(text).trim_end();
         let assignment = stripped
             .split_once('=')
-            .filter(|(name, _)| identifier(name.trim()));
+            .filter(|(name, _)| assignment_label(name.trim()));
         let (name, formula) = match assignment {
             Some((name, formula)) => (Some(name.trim()), formula.trim()),
             None => {
@@ -135,7 +135,7 @@ pub(crate) fn scan(
                     .unwrap_or("");
                 (
                     None,
-                    if vars.contains_key(word) {
+                    if lookup_var(&vars, word).is_some() {
                         formula
                     } else {
                         strip_label(formula)
@@ -206,15 +206,23 @@ pub(crate) fn scan(
             }
         }
 
-        if !matched_standard && let Some(calc) = parse_prose_calculation(text) {
-            flush_pending_prose(&mut pending_prose, annotations.as_deref_mut());
-            section_values.clear();
-            pending_prose = Some(PendingProse {
-                line,
-                offset,
-                len: text.len(),
-                calc,
-            });
+        if !matched_standard {
+            if let Some(calc) = parse_prose_calculation(text) {
+                flush_pending_prose(&mut pending_prose, annotations.as_deref_mut());
+                section_values.clear();
+                pending_prose = Some(PendingProse {
+                    line,
+                    offset,
+                    len: text.len(),
+                    calc,
+                });
+            } else if let Some((label, value)) = crate::extract::key_value(list_content(text)) {
+                vars.insert(label.to_owned(), value);
+                let key = crate::document::normalize_key(label);
+                vars.entry(key).or_insert(value);
+                let base_key = crate::document::normalize_base_key(label);
+                vars.entry(base_key).or_insert(value);
+            }
         }
     }
 
@@ -292,6 +300,20 @@ fn identifier(s: &str) -> bool {
     let mut chars = s.chars();
     chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
         && chars.all(|c| c == '_' || c.is_alphanumeric())
+}
+
+fn assignment_label(s: &str) -> bool {
+    !s.is_empty() && s.split_whitespace().all(identifier)
+}
+
+fn lookup_var(vars: &BTreeMap<String, f64>, word: &str) -> Option<f64> {
+    if let Some(&value) = vars.get(word) {
+        return Some(value);
+    }
+    let needle = word.to_lowercase();
+    vars.iter()
+        .find(|(key, _)| key.to_lowercase() == needle)
+        .map(|(_, &value)| value)
 }
 
 fn strip_label(s: &str) -> &str {
@@ -423,7 +445,7 @@ impl Parser<'_> {
         let word = &self.rest[..end];
         if identifier(word) {
             let rest = &self.rest[end..];
-            if let Some(&value) = self.vars.get(word) {
+            if let Some(value) = lookup_var(self.vars, word) {
                 self.rest = rest;
                 return Some(Ok(value));
             }
@@ -465,7 +487,7 @@ fn parse_styled_number(s: &str) -> Option<(StyledNumber, usize)> {
     let prefix_len = s.len() - after_currency.len();
 
     // Try dot-thousands: 1..=3 digits followed by one or more `.ddd` groups, not followed by digit or `.d`.
-    if let Some((value, num_len)) = parse_grouped_number(after_currency, b'.', b',') {
+    if let Some((value, num_len)) = parse_grouped_number(after_currency, b'.', b',', currency.is_some()) {
         return Some((
             StyledNumber {
                 value,
@@ -480,7 +502,7 @@ fn parse_styled_number(s: &str) -> Option<(StyledNumber, usize)> {
     }
 
     // Try comma-thousands: 1..=3 digits followed by one or more `,ddd` groups, not followed by digit.
-    if let Some((value, num_len)) = parse_grouped_number(after_currency, b',', b'.') {
+    if let Some((value, num_len)) = parse_grouped_number(after_currency, b',', b'.', currency.is_some()) {
         return Some((
             StyledNumber {
                 value,
@@ -527,7 +549,12 @@ fn parse_styled_number(s: &str) -> Option<(StyledNumber, usize)> {
     ))
 }
 
-fn parse_grouped_number(s: &str, group_sep: u8, decimal_sep: u8) -> Option<(f64, usize)> {
+fn parse_grouped_number(
+    s: &str,
+    group_sep: u8,
+    decimal_sep: u8,
+    has_currency: bool,
+) -> Option<(f64, usize)> {
     let bytes = s.as_bytes();
     let head = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
     if !(1..=3).contains(&head) {
@@ -555,6 +582,17 @@ fn parse_grouped_number(s: &str, group_sep: u8, decimal_sep: u8) -> Option<(f64,
     {
         return None;
     }
+    let has_decimal = bytes.get(pos) == Some(&decimal_sep)
+        && bytes.get(pos + 1).is_some_and(|b| b.is_ascii_digit());
+    // Align single-dot disambiguation with `number::parse_number` so values like `1.125`
+    // stay decimal unless marked with currency, `.000`, multiple groups, or a decimal comma.
+    if group_sep == b'.' && groups == 1 && !has_decimal {
+        let starts_with_zero = bytes[0] == b'0';
+        let frac_is_triple_zero = &bytes[head + 1..pos] == b"000";
+        if starts_with_zero || (!has_currency && !frac_is_triple_zero) {
+            return None;
+        }
+    }
 
     let mut clean = String::with_capacity(pos + 4);
     for &b in &bytes[..pos] {
@@ -564,9 +602,7 @@ fn parse_grouped_number(s: &str, group_sep: u8, decimal_sep: u8) -> Option<(f64,
     }
 
     // Optional decimal fraction using `decimal_sep`.
-    if bytes.get(pos) == Some(&decimal_sep)
-        && bytes.get(pos + 1).is_some_and(|b| b.is_ascii_digit())
-    {
+    if has_decimal {
         pos += 1;
         clean.push('.');
         while pos < bytes.len() && bytes[pos].is_ascii_digit() {

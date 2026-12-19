@@ -47,6 +47,7 @@ fn updates_visible_dependents_after_their_prerequisites() {
         referenced_notes: vec![id(2)],
         extraction_rules: vec![],
         drift_signature: String::new(),
+        anchor_line: None,
         primitive: ViewPrimitive::Metric {
             label: "Budget".into(),
             value: Expr::NoteVar {

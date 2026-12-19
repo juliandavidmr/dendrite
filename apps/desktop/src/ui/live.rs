@@ -4,13 +4,13 @@ use std::{
 };
 
 use gpui::{Context, EntityInputHandler, Window};
-use notes_domain::{ControlValue, NoteId, ViewSpecId};
-use notes_eval::EvaluatedView;
+use notes_domain::{ControlValue, NoteId, SourceBinding, ViewSpecId};
+use notes_eval::{EvaluatedView, compute_drift_signature, normalize_zero};
 
 use super::{Editor, report, utf8_to_utf16_offset};
 use crate::{
     app_state::{Desktop, Result},
-    bindings::{self, NumericBinding},
+    bindings::{self, DocumentEdit, NumericBinding},
 };
 
 #[derive(Default)]
@@ -31,15 +31,40 @@ impl LiveState {
     }
 }
 
-pub(super) enum NumberTarget {
-    Slider { id: String, label: String },
-    Binding(String),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WhatIfDiff {
+    pub line: usize,
+    pub old_token: String,
+    pub new_token: String,
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum EditTarget {
+    Key(String),
+    TableCell(String, String),
+    Checklist(usize),
+}
+
+impl EditTarget {
+    fn from_edit(edit: &DocumentEdit) -> Self {
+        match edit {
+            DocumentEdit::SetNumber { key, .. } => Self::Key(key.clone()),
+            DocumentEdit::SetTableCellNumber {
+                row_key, column, ..
+            }
+            | DocumentEdit::SetTableCellText {
+                row_key, column, ..
+            } => Self::TableCell(row_key.clone(), column.clone()),
+            DocumentEdit::SetChecklist { index, .. } => Self::Checklist(*index),
+        }
+    }
 }
 
 struct EvalCache {
     note: NoteId,
     view: ViewSpecId,
     markdown: String,
+    referenced_revisions: Vec<(NoteId, i64)>,
     preview_controls: BTreeMap<String, ControlValue>,
     view_controls: BTreeMap<String, ControlValue>,
     filters: HashMap<String, String>,
@@ -54,6 +79,7 @@ struct Preview {
     view: Option<ViewSpecId>,
     source: String,
     markdown: Option<String>,
+    edits: BTreeMap<EditTarget, DocumentEdit>,
     numbers: BTreeMap<String, f64>,
     controls: BTreeMap<String, ControlValue>,
 }
@@ -66,6 +92,7 @@ impl Preview {
             view: state.view.as_ref().map(|view| view.id),
             source: note.markdown.clone(),
             markdown: None,
+            edits: BTreeMap::new(),
             numbers: BTreeMap::new(),
             controls: BTreeMap::new(),
         })
@@ -83,19 +110,27 @@ impl Preview {
         self.markdown.as_deref().unwrap_or(&self.source)
     }
 
-    fn set_number(&mut self, bindings: &[NumericBinding], key: String, value: f64) -> Result<()> {
-        let previous = self.numbers.insert(key.clone(), value);
-        let edits = bindings
-            .iter()
-            .filter_map(|input| self.numbers.get(&input.key).map(|&value| (input, value)))
-            .collect::<Vec<_>>();
-        if let Some(markdown) = bindings::apply(&self.source, &edits) {
+    fn apply_edit(&mut self, edit: DocumentEdit) -> Result<()> {
+        let target = EditTarget::from_edit(&edit);
+        let previous = self.edits.insert(target.clone(), edit.clone());
+        let previous_num = match &edit {
+            DocumentEdit::SetNumber { key, value } => self.numbers.insert(key.clone(), *value),
+            _ => None,
+        };
+        let ordered: Vec<DocumentEdit> = self.edits.values().cloned().collect();
+        if let Some(markdown) = bindings::apply_edits(&self.source, &ordered) {
             self.markdown = Some(markdown);
             Ok(())
         } else {
-            self.numbers.remove(&key);
-            if let Some(previous) = previous {
-                self.numbers.insert(key, previous);
+            self.edits.remove(&target);
+            if let Some(prev) = previous {
+                self.edits.insert(target, prev);
+            }
+            if let DocumentEdit::SetNumber { key, .. } = edit {
+                self.numbers.remove(&key);
+                if let Some(prev) = previous_num {
+                    self.numbers.insert(key, prev);
+                }
             }
             Err("This value cannot be written to the note".into())
         }
@@ -126,10 +161,12 @@ impl Editor {
             ),
             None => (note.markdown.clone(), BTreeMap::new(), true),
         };
+        let referenced_revisions = self.state.referenced_revisions(&view.referenced_notes);
         if let Some(cached) = self.live.eval_cache.as_ref()
             && cached.note == note.id
             && cached.view == view.id
             && cached.markdown == markdown
+            && cached.referenced_revisions == referenced_revisions
             && cached.preview_controls == preview_controls
             && cached.view_controls == view.controls_state
             && cached.filters == self.state.filters
@@ -145,6 +182,7 @@ impl Editor {
             note: note.id,
             view: view.id,
             markdown,
+            referenced_revisions,
             preview_controls,
             view_controls: view.controls_state.clone(),
             filters: self.state.filters.clone(),
@@ -160,10 +198,30 @@ impl Editor {
         self.live.binding_cache.get(&note.markdown)
     }
 
+    pub(super) fn live_model(&mut self) -> Option<&bindings::Inputs> {
+        let markdown = self.state.note.as_ref()?.markdown.as_str();
+        Some(self.live.binding_cache.get(markdown))
+    }
+
     pub(super) fn live_number(&self, key: &str, committed: f64) -> f64 {
         self.live_preview()
             .and_then(|preview| preview.numbers.get(key).copied())
             .unwrap_or(committed)
+    }
+
+    pub(super) fn what_if_diffs(&self) -> Vec<WhatIfDiff> {
+        let Some(preview) = self
+            .live
+            .scenario
+            .as_ref()
+            .filter(|preview| preview.current(&self.state))
+        else {
+            return Vec::new();
+        };
+        let Some(updated_md) = preview.markdown.as_deref() else {
+            return Vec::new();
+        };
+        compute_what_if_diffs(&preview.source, updated_md)
     }
 
     pub(super) fn is_scenario(&self) -> bool {
@@ -196,9 +254,9 @@ impl Editor {
         self.live.invalidate_eval();
     }
 
-    pub(super) fn change_number(
+    pub(super) fn change_binding_number(
         &mut self,
-        target: NumberTarget,
+        key: String,
         value: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -221,32 +279,113 @@ impl Editor {
         {
             self.live.slider = None;
         }
-        let bindings = self.live.binding_cache.get(&note.markdown);
-        let (binding, slider_id) = match target {
-            NumberTarget::Slider { id, label } => {
-                (bindings::match_slider(bindings, &id, &label), Some(id))
-            }
-            NumberTarget::Binding(key) => (bindings.iter().find(|input| input.key == key), None),
+        let model = self.live.binding_cache.get(&note.markdown);
+        let Some(binding) = model.iter().find(|input| input.key == key) else {
+            return;
         };
-        if let Some(binding) = binding {
+        let edit = DocumentEdit::SetNumber {
+            key: binding.key.clone(),
+            value,
+        };
+        let draft = self.live.scenario.as_mut().unwrap_or_else(|| {
+            self.live
+                .slider
+                .get_or_insert_with(|| Preview::new(&self.state).unwrap())
+        });
+        if let Err(error) = draft.apply_edit(edit) {
+            self.status = error.to_string().into();
+        } else if self.live.scenario.is_none() {
+            self.finish_slider(window, cx);
+        }
+        self.live.invalidate_eval();
+        cx.notify();
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared control mutation path for sliders, selects, checkboxes, radios, and text"
+    )]
+    pub(super) fn change_control(
+        &mut self,
+        id: String,
+        label: String,
+        bind: Option<SourceBinding>,
+        value: ControlValue,
+        immediate_commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(note) = self.state.note.as_ref() else {
+            return;
+        };
+        if note.markdown != self.input.read(cx).value().as_ref() {
+            return;
+        }
+        if !self.is_scenario() {
+            self.live.scenario = None;
+        }
+        if self
+            .live
+            .slider
+            .as_ref()
+            .is_some_and(|preview| !preview.current(&self.state))
+        {
+            self.live.slider = None;
+        }
+
+        let model = self.live.binding_cache.get(&note.markdown);
+        let resolved_edit = resolve_control_edit(model, bind.as_ref(), &id, &label, &value);
+
+        if let Some(edit) = resolved_edit {
             let draft = self.live.scenario.as_mut().unwrap_or_else(|| {
                 self.live
                     .slider
                     .get_or_insert_with(|| Preview::new(&self.state).unwrap())
             });
-            let result = draft.set_number(bindings, binding.key.clone(), value);
-            if let Err(error) = result {
+            if let Err(error) = draft.apply_edit(edit) {
                 self.status = error.to_string().into();
-            } else if slider_id.is_none() && self.live.scenario.is_none() {
+            } else if immediate_commit && self.live.scenario.is_none() {
                 self.finish_slider(window, cx);
             }
-        } else if let Some(id) = slider_id {
-            let value = ControlValue::Number(value);
-            if let Some(preview) = &mut self.live.scenario {
-                preview.controls.insert(id, value);
-            } else if let Err(error) = self.state.stage_control(id, value) {
+        } else if let Some(preview) = &mut self.live.scenario {
+            preview.controls.insert(id, value);
+        } else if immediate_commit {
+            if let Err(error) = self.state.control(id, value) {
                 self.status = error.to_string().into();
             }
+        } else if let Err(error) = self.state.stage_control(id, value) {
+            self.status = error.to_string().into();
+        }
+        self.live.invalidate_eval();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_checklist_item(
+        &mut self,
+        index: usize,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(note) = self.state.note.as_ref() else {
+            return;
+        };
+        if note.markdown != self.input.read(cx).value().as_ref() {
+            return;
+        }
+        if !self.is_scenario() {
+            self.live.scenario = None;
+        }
+        let edit = DocumentEdit::SetChecklist { index, checked };
+        let draft = self.live.scenario.as_mut().unwrap_or_else(|| {
+            self.live
+                .slider
+                .get_or_insert_with(|| Preview::new(&self.state).unwrap())
+        });
+        if let Err(error) = draft.apply_edit(edit) {
+            self.status = error.to_string().into();
+        } else if self.live.scenario.is_none() {
+            self.finish_slider(window, cx);
         }
         self.live.invalidate_eval();
         cx.notify();
@@ -299,18 +438,120 @@ impl Editor {
         }
         let markdown = preview.markdown();
         if let Some((range, replacement)) = changed_text(&actual, markdown) {
-            let range = utf8_to_utf16_offset(&actual, range.start)
+            let preserve_ai = compute_drift_signature(&actual) == compute_drift_signature(markdown);
+            let utf16 = utf8_to_utf16_offset(&actual, range.start)
                 ..utf8_to_utf16_offset(&actual, range.end);
+            self.suppress_ai_reset = preserve_ai;
             self.input.update(cx, |input, cx| {
-                input.replace_text_in_range(Some(range), replacement, window, cx);
+                input.replace_text_in_range(Some(utf16), replacement, window, cx);
             });
             if self.input.read(cx).value().as_ref() != markdown {
+                self.suppress_ai_reset = false;
                 return Err("The editor did not accept the numeric changes".into());
             }
             self.edit(window, cx);
+            self.suppress_ai_reset = false;
+            self.sync_split_texts(window, cx);
         }
         Ok(())
     }
+}
+
+fn resolve_control_edit(
+    model: &bindings::Inputs,
+    bind: Option<&SourceBinding>,
+    id: &str,
+    label: &str,
+    value: &ControlValue,
+) -> Option<DocumentEdit> {
+    match value {
+        ControlValue::Number(num) => {
+            if !num.is_finite() {
+                return None;
+            }
+            let num = normalize_zero(*num);
+            if let Some(SourceBinding::TableCell { row_key, column }) = bind {
+                let cell = bindings::match_table_cell(model, row_key, column)?;
+                cell.number.as_ref()?;
+                return Some(DocumentEdit::SetTableCellNumber {
+                    row_key: row_key.clone(),
+                    column: column.clone(),
+                    value: num,
+                });
+            }
+            let binding = bindings::match_control(model, bind, id, label)?;
+            Some(DocumentEdit::SetNumber {
+                key: binding.key.clone(),
+                value: num,
+            })
+        }
+        ControlValue::Bool(checked) => {
+            if let Some(SourceBinding::ChecklistItem { index }) = bind
+                && bindings::match_checklist(model, *index).is_some()
+            {
+                return Some(DocumentEdit::SetChecklist {
+                    index: *index,
+                    checked: *checked,
+                });
+            }
+            None
+        }
+        ControlValue::Text(text) => {
+            if let Some(SourceBinding::TableCell { row_key, column }) = bind
+                && bindings::match_table_cell(model, row_key, column).is_some()
+            {
+                return Some(DocumentEdit::SetTableCellText {
+                    row_key: row_key.clone(),
+                    column: column.clone(),
+                    value: text.clone(),
+                });
+            }
+            None
+        }
+    }
+}
+
+fn compute_what_if_diffs(source: &str, updated: &str) -> Vec<WhatIfDiff> {
+    let old_model = bindings::parse_document(source);
+    let new_model = bindings::parse_document(updated);
+    let mut diffs = Vec::new();
+    for old_input in &old_model.inputs {
+        if let Some(new_input) = new_model.find_input_by_key(&old_input.key) {
+            let old_tok = &source[old_input.range.clone()];
+            let new_tok = &updated[new_input.range.clone()];
+            if old_tok != new_tok {
+                let prefix = old_input.format.currency.map(String::from).unwrap_or_default();
+                diffs.push(WhatIfDiff {
+                    line: old_input.line,
+                    old_token: format!("{prefix}{old_tok}"),
+                    new_token: format!("{prefix}{new_tok}"),
+                });
+            }
+        }
+    }
+    for old_cell in &old_model.table_cells {
+        if let Some(new_cell) = new_model.match_table_cell(&old_cell.row_key, &old_cell.column_key)
+            && old_cell.text != new_cell.text
+        {
+            diffs.push(WhatIfDiff {
+                line: old_cell.line,
+                old_token: old_cell.text.clone(),
+                new_token: new_cell.text.clone(),
+            });
+        }
+    }
+    for old_item in &old_model.checklist_items {
+        if let Some(new_item) = new_model.match_checklist(old_item.index)
+            && old_item.checked != new_item.checked
+        {
+            diffs.push(WhatIfDiff {
+                line: old_item.line,
+                old_token: if old_item.checked { "[x]" } else { "[ ]" }.to_owned(),
+                new_token: if new_item.checked { "[x]" } else { "[ ]" }.to_owned(),
+            });
+        }
+    }
+    diffs
 }
 
 impl BindingCache {
@@ -322,10 +563,6 @@ impl BindingCache {
     }
 }
 
-fn normalize_zero(value: f64) -> f64 {
-    if value == 0.0 { 0.0 } else { value }
-}
-
 pub(super) fn step_number(current: f64, delta: f64, source_token: &str) -> Option<f64> {
     if !current.is_finite() || !delta.is_finite() {
         return None;
@@ -333,6 +570,12 @@ pub(super) fn step_number(current: f64, delta: f64, source_token: &str) -> Optio
     let precision = source_token
         .split_once('.')
         .map_or(0, |(_, digits)| digits.len())
+        .max(
+            delta
+                .to_string()
+                .split_once('.')
+                .map_or(0, |(_, digits)| digits.len()),
+        )
         .max(
             current
                 .to_string()
@@ -403,6 +646,8 @@ mod tests {
     fn step_number_avoids_float_drift_and_negative_zero() {
         assert_eq!(step_number(1.2, -1.0, "1.2"), Some(0.2));
         assert_eq!(step_number(0.1, 0.2, "0.1"), Some(0.3));
+        assert_eq!(step_number(0.65, -0.05, "0.65"), Some(0.6));
+        assert_eq!(step_number(820_000.0, -10_000.0, "820.000"), Some(810_000.0));
         let zero = step_number(-1.0, 1.0, "-1").unwrap();
         assert_eq!(zero, 0.0);
         assert!(!zero.is_sign_negative());
@@ -420,5 +665,17 @@ mod tests {
             18..29
         );
         assert_eq!(changed_text(source, source), None);
+    }
+
+    #[test]
+    fn what_if_diffs_report_changed_inputs_cells_and_checklists() {
+        let source = "- Arriendo: $820.000\n| Infra | 4500 |\n- [ ] Ship\n";
+        let updated = "- Arriendo: $750.000\n| Infra | 5000 |\n- [x] Ship\n";
+        let diffs = compute_what_if_diffs(source, updated);
+        assert_eq!(diffs.len(), 2); // Table has no separator row here so only input + checklist
+        assert_eq!(diffs[0].old_token, "$820.000");
+        assert_eq!(diffs[0].new_token, "$750.000");
+        assert_eq!(diffs[1].old_token, "[ ]");
+        assert_eq!(diffs[1].new_token, "[x]");
     }
 }

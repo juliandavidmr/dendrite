@@ -4,7 +4,9 @@ use notes_domain::ExtractionRule;
 
 use crate::{
     EvalValue,
+    document::{parse_document, valid_label},
     inline::{list_content, prose_lines},
+    number::parse_number,
 };
 
 type Fields = BTreeMap<String, EvalValue>;
@@ -98,88 +100,29 @@ fn scalar(text: &str) -> EvalValue {
     }
 }
 
-fn is_grouped_thousands(text: &str, sep: char) -> bool {
-    let mut parts = text.split(sep);
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+/// Extracts numeric variables from both inline assignments and key-value lines
+/// so expressions and cross-note `NoteVar` lookups share one canonical view of the note.
+pub fn extract_note_key_values(markdown: &str) -> BTreeMap<String, EvalValue> {
+    let mut out = BTreeMap::new();
+    for (name, value) in crate::inline::scan(markdown, None) {
+        out.insert(name, EvalValue::Number(value));
     }
-    let mut count = 0usize;
-    for part in parts {
-        if part.len() != 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
+    let model = parse_document(markdown);
+    for input in &model.inputs {
+        out.entry(input.label.clone())
+            .or_insert(EvalValue::Number(input.value));
+        out.entry(input.key.clone())
+            .or_insert(EvalValue::Number(input.value));
+        if !model.blocked_keys.contains(&input.base_key) {
+            out.entry(input.base_key.clone())
+                .or_insert(EvalValue::Number(input.value));
         }
-        count += 1;
     }
-    count > 0
+    out
 }
 
 fn number(text: &str) -> Option<f64> {
-    let trimmed = text.trim();
-    let without_currency = trimmed.trim_start_matches(['$', '€', '£']);
-    let has_currency = without_currency.len() != trimmed.len();
-    let (sign, body) = if let Some(rest) = without_currency.strip_prefix('-') {
-        ("-", rest)
-    } else if let Some(rest) = without_currency.strip_prefix('+') {
-        ("+", rest)
-    } else {
-        ("", without_currency)
-    };
-    if body.is_empty() {
-        return None;
-    }
-    let has_dot = body.contains('.');
-    let has_comma = body.contains(',');
-    let normalized = match (has_dot, has_comma) {
-        (true, true) => {
-            let last_dot = body.rfind('.').unwrap();
-            let last_comma = body.rfind(',').unwrap();
-            let (thousands, decimal) = if last_comma > last_dot {
-                ('.', ',')
-            } else {
-                (',', '.')
-            };
-            let (int_part, frac_part) = body.rsplit_once(decimal)?;
-            if !is_grouped_thousands(int_part, thousands)
-                || frac_part.is_empty()
-                || !frac_part.bytes().all(|b| b.is_ascii_digit())
-            {
-                return None;
-            }
-            format!("{sign}{}.{frac_part}", int_part.replace(thousands, ""))
-        }
-        (false, true) => {
-            if is_grouped_thousands(body, ',') {
-                format!("{sign}{}", body.replace(',', ""))
-            } else if body.matches(',').count() == 1 {
-                format!("{sign}{}", body.replace(',', "."))
-            } else {
-                return None;
-            }
-        }
-        (true, false) => {
-            let dots = body.matches('.').count();
-            if dots > 1 && is_grouped_thousands(body, '.') {
-                format!("{sign}{}", body.replace('.', ""))
-            } else if dots == 1
-                && is_grouped_thousands(body, '.')
-                && let Some((int_part, frac_part)) = body.split_once('.')
-                && !int_part.starts_with('0')
-                && (has_currency || frac_part == "000")
-            {
-                format!("{sign}{int_part}{frac_part}")
-            } else {
-                format!("{sign}{body}")
-            }
-        }
-        (false, false) => format!("{sign}{body}"),
-    };
-    normalized
-        .parse::<f64>()
-        .ok()
-        .filter(|n| n.is_finite())
+    parse_number(text).map(|parsed| parsed.value)
 }
 
 fn capture(mut pattern: &str, mut line: &str) -> Option<Fields> {
@@ -215,11 +158,7 @@ fn capture(mut pattern: &str, mut line: &str) -> Option<Fields> {
 pub(crate) fn key_value(line: &str) -> Option<(&str, f64)> {
     let (key, value) = line.split_once([':', '='])?;
     let key = key.trim();
-    if key.is_empty()
-        || !key
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-'))
-    {
+    if !valid_label(key) {
         return None;
     }
     Some((key, number(value)?))

@@ -163,7 +163,7 @@ impl<T: HttpTransport> AiProvider for AiRouter<T> {
                 *cli,
                 model.clone(),
                 extra_args.clone(),
-                ProcessRunner::default(),
+                ProcessRunner::for_cli(*cli),
             )
             .with_fast_mode(self.config.fast_mode)
             .complete(request),

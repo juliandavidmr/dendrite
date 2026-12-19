@@ -26,9 +26,7 @@ fn shape(markdown: &str) -> (Counts, Counts) {
     (counts, keys)
 }
 
-/// Versioned structural histogram; changing values alone doesn't change it.
-pub fn compute_drift_signature(markdown: &str) -> String {
-    let (counts, keys) = shape(markdown);
+fn format_signature(counts: &Counts, keys: &Counts) -> String {
     let mut signature = String::from("v1\n");
     for (key, count) in counts {
         signature.push_str(&format!("{count}\t{key}\n"));
@@ -37,6 +35,12 @@ pub fn compute_drift_signature(markdown: &str) -> String {
         signature.push_str(&format!("{count}\tkey:{key}\n"));
     }
     signature
+}
+
+/// Versioned structural histogram; changing values alone doesn't change it.
+pub fn compute_drift_signature(markdown: &str) -> String {
+    let (counts, keys) = shape(markdown);
+    format_signature(&counts, &keys)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,7 +52,8 @@ pub struct DriftReport {
 }
 
 pub fn detect_drift(expected_signature: &str, markdown: &str) -> DriftReport {
-    let current_signature = compute_drift_signature(markdown);
+    let (current, keys) = shape(markdown);
+    let current_signature = format_signature(&current, &keys);
     let mut report = DriftReport {
         drifted: false,
         current_signature,
@@ -61,7 +66,6 @@ pub fn detect_drift(expected_signature: &str, markdown: &str) -> DriftReport {
         return report;
     }
 
-    let (current, keys) = shape(markdown);
     let mut structured = 0usize;
     let mut expected_keys = 0usize;
     let mut expected_prose = 0;
@@ -190,6 +194,7 @@ pub fn detect_suggestion_opportunities(
                 output_var: "items".into(),
             }],
             drift_signature: compute_drift_signature(text),
+            anchor_line: None,
             primitive,
             controls_state: BTreeMap::new(),
         },

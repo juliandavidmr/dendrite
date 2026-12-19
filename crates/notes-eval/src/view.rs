@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 
 use notes_domain::{
-    ButtonAction, ChartKind, ControlValue, LayoutDirection, TableColumn, ViewPrimitive, ViewSpec,
+    ButtonAction, ChartKind, ControlValue, LayoutDirection, SourceBinding, TableColumn,
+    ViewPrimitive, ViewSpec,
 };
 
 use crate::{
-    EvalContext, EvalError, EvalValue, extract_vars,
+    EvalContext, EvalError, EvalValue, extract_note_key_values, extract_vars,
     inline::scan,
     runtime::{MAX_DEPTH, eval, group, sort},
 };
@@ -50,6 +51,7 @@ pub enum EvaluatedView {
         label: String,
         value: ControlValue,
         input: ControlInput,
+        bind: Option<SourceBinding>,
     },
 }
 
@@ -75,10 +77,12 @@ pub fn evaluate_view(spec: &ViewSpec, ctx: &EvalContext) -> Result<EvaluatedView
         .note_texts
         .get(&spec.source_note)
         .map_or("", String::as_str);
-    let mut vars: BTreeMap<_, _> = scan(source, None)
-        .into_iter()
-        .map(|(key, value)| (key, EvalValue::Number(value)))
-        .collect();
+    let mut vars = extract_note_key_values(source);
+    vars.extend(
+        scan(source, None)
+            .into_iter()
+            .map(|(key, value)| (key, EvalValue::Number(value))),
+    );
     vars.extend(extract_vars(source, &spec.extraction_rules));
     vars.extend(ctx.vars.clone());
     let mut controls = BTreeMap::new();
@@ -88,7 +92,9 @@ pub fn evaluate_view(spec: &ViewSpec, ctx: &EvalContext) -> Result<EvaluatedView
     render(&spec.primitive, &vars, &controls, ctx, MAX_DEPTH)
 }
 
-fn control(primitive: &ViewPrimitive) -> Option<(&str, &str, ControlValue, ControlInput)> {
+fn control(
+    primitive: &ViewPrimitive,
+) -> Option<(&str, &str, ControlValue, ControlInput, Option<SourceBinding>)> {
     use ViewPrimitive::*;
     Some(match primitive {
         Slider {
@@ -98,6 +104,7 @@ fn control(primitive: &ViewPrimitive) -> Option<(&str, &str, ControlValue, Contr
             max,
             step,
             default_value,
+            bind,
         } => (
             id,
             label,
@@ -107,12 +114,14 @@ fn control(primitive: &ViewPrimitive) -> Option<(&str, &str, ControlValue, Contr
                 max: *max,
                 step: *step,
             },
+            bind.clone(),
         ),
         Select {
             id,
             label,
             options,
             default_value,
+            bind,
         } => (
             id,
             label,
@@ -120,22 +129,26 @@ fn control(primitive: &ViewPrimitive) -> Option<(&str, &str, ControlValue, Contr
             ControlInput::Select {
                 options: options.clone(),
             },
+            bind.clone(),
         ),
         Checkbox {
             id,
             label,
             default_value,
+            bind,
         } => (
             id,
             label,
             ControlValue::Bool(*default_value),
             ControlInput::Checkbox,
+            bind.clone(),
         ),
         RadioGroup {
             id,
             label,
             options,
             default_value,
+            bind,
         } => (
             id,
             label,
@@ -143,12 +156,14 @@ fn control(primitive: &ViewPrimitive) -> Option<(&str, &str, ControlValue, Contr
             ControlInput::RadioGroup {
                 options: options.clone(),
             },
+            bind.clone(),
         ),
         TextInput {
             id,
             label,
             placeholder,
             default_value,
+            bind,
         } => (
             id,
             label,
@@ -156,6 +171,7 @@ fn control(primitive: &ViewPrimitive) -> Option<(&str, &str, ControlValue, Contr
             ControlInput::TextInput {
                 placeholder: placeholder.clone(),
             },
+            bind.clone(),
         ),
         _ => return None,
     })
@@ -174,7 +190,7 @@ fn defaults(
             }
         }
         _ => {
-            if let Some((id, _, value, _)) = control(primitive) {
+            if let Some((id, _, value, _, _)) = control(primitive) {
                 controls.insert(id.to_owned(), value);
             }
         }
@@ -192,7 +208,7 @@ fn render(
     let depth = depth.checked_sub(1).ok_or(EvalError::DepthLimit)?;
     let run = |expr| eval(expr, vars, controls, ctx, MAX_DEPTH);
     let rows = |expr, field: &Option<String>, descending| {
-        let rows = run(expr)?.into_list()?;
+        let rows = run(expr)?.into_rows()?;
         match field {
             Some(field) => sort(rows, field, descending),
             None => Ok(rows),
@@ -268,7 +284,7 @@ fn render(
             kind: *kind,
             title: title.clone(),
             points: run(data)?
-                .into_list()?
+                .into_rows()?
                 .iter()
                 .map(|row| {
                     Ok((
@@ -295,7 +311,7 @@ fn render(
         | ViewPrimitive::RadioGroup { .. }
         | ViewPrimitive::TextInput { .. }
         | ViewPrimitive::Checkbox { .. } => {
-            let (id, label, default, input) = control(primitive).expect("control primitive");
+            let (id, label, default, input, bind) = control(primitive).expect("control primitive");
             let value = controls.get(id).unwrap_or(&default);
             if std::mem::discriminant(value) != std::mem::discriminant(&default) {
                 return Err(EvalError::TypeMismatch("the control's declared value type"));
@@ -305,6 +321,7 @@ fn render(
                 label: label.to_owned(),
                 value: value.clone(),
                 input,
+                bind,
             }
         }
     })
