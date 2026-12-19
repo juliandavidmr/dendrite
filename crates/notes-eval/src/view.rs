@@ -244,18 +244,32 @@ fn render(
             rows: input,
             sort_by,
             descending,
-        } => EvaluatedView::Table {
-            columns: columns.clone(),
-            rows: rows(input, sort_by, *descending)?
-                .iter()
-                .map(|row| {
-                    columns
-                        .iter()
-                        .map(|column| row.field(&column.field).cloned())
-                        .collect::<Result<_, _>>()
-                })
-                .collect::<Result<_, _>>()?,
-        },
+        } => {
+            let evaluated_rows = rows(input, sort_by, *descending)?;
+            if let Some(first_row) = evaluated_rows.first()
+                && !columns
+                    .iter()
+                    .any(|column| first_row.field(&column.field).is_ok())
+            {
+                return Err(EvalError::MissingField(columns[0].field.clone()));
+            }
+            EvaluatedView::Table {
+                columns: columns.clone(),
+                rows: evaluated_rows
+                    .iter()
+                    .map(|row| {
+                        columns
+                            .iter()
+                            .map(|column| match row.field(&column.field) {
+                                Ok(val) => Ok(val.clone()),
+                                Err(EvalError::MissingField(_)) => Ok(EvalValue::Null),
+                                Err(err) => Err(err),
+                            })
+                            .collect::<Result<_, _>>()
+                    })
+                    .collect::<Result<_, _>>()?,
+            }
+        }
         ViewPrimitive::Checklist { items } => EvaluatedView::Checklist {
             items: run(items)?
                 .into_list()?

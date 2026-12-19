@@ -1,10 +1,11 @@
 use std::{collections::BTreeMap, ops::Range};
 
 use notes_domain::{
-    Expr, ExtractionRule, NoteId, Suggestion, TableColumn, ViewPrimitive, ViewSpec, ViewSpecId,
+    ChartKind, Expr, ExtractionRule, LayoutDirection, NoteId, SourceBinding, Suggestion,
+    TableColumn, ViewPrimitive, ViewSpec, ViewSpecId,
 };
 
-use crate::{EvalValue, extract::row, inline::prose_lines};
+use crate::{EvalValue, document::parse_document, extract::row, inline::prose_lines, number::smart_step};
 
 type Counts = BTreeMap<String, usize>;
 
@@ -102,8 +103,34 @@ pub fn detect_drift(expected_signature: &str, markdown: &str) -> DriftReport {
     report
 }
 
-/// Offer one local preview. When a suggestion comes from a selection, use that
-/// slice as the source text for its first evaluation.
+fn fnv_view_id(id: &str) -> ViewSpecId {
+    let view_id = id
+        .bytes()
+        .fold(0x6c62272e07bb014262b821756295c58d_u128, |hash, byte| {
+            (hash ^ u128::from(byte)).wrapping_mul(0x0000000001000000000000000000013b)
+        });
+    ViewSpecId::from_u128(view_id)
+}
+
+fn slider_bounds(value: f64, step: f64) -> (f64, f64, f64) {
+    let safe_step = if step.is_finite() && step > 0.0 {
+        step
+    } else {
+        1.0
+    };
+    let min = if value >= 0.0 { 0.0 } else { value * 2.0 };
+    let raw_max = (value * 2.0).max(value + safe_step * 10.0);
+    let max = (raw_max / safe_step).ceil() * safe_step;
+    let clamped_max = if max > min && max >= value {
+        max
+    } else {
+        min + safe_step * 10.0
+    };
+    (min, clamped_max, safe_step)
+}
+
+/// Offer instant deterministic previews for checklists, PR lists, tables,
+/// numeric simulators, and lists. Selection previews use that slice as source.
 pub fn detect_suggestion_opportunities(
     note_id: NoteId,
     markdown: &str,
@@ -117,86 +144,306 @@ pub fn detect_suggestion_opportunities(
         None => markdown,
     };
     let (counts, _) = shape(text);
-    let items = Expr::Var("items".into());
-    let enough = |key| counts.get(key).is_some_and(|&count| count >= 3);
-    let (kind, label, fields, primitive) = if enough("checklist") {
-        (
-            "checklist",
-            "Show checklist",
-            vec!["text", "checked"],
-            ViewPrimitive::Checklist { items },
-        )
-    } else {
-        let (kind, label, columns, sort_field) = if enough("pull-request") {
-            (
-                "pull-request",
-                "Order pull requests",
-                vec![("pr", "PR"), ("text", "Item")],
-                Some("pr"),
-            )
-        } else if enough("number") {
-            (
-                "number",
-                "Organize amounts",
-                vec![("key", "Item"), ("value", "Amount")],
-                None,
-            )
-        } else if enough("list") {
-            (
-                "list",
-                "Show items in a table",
-                vec![("text", "Item")],
-                None,
-            )
-        } else {
-            return Vec::new();
-        };
-        let fields = columns.iter().map(|(field, _)| *field).collect();
-        let columns = columns
-            .into_iter()
-            .map(|(field, label)| TableColumn {
-                field: field.into(),
-                label: label.into(),
-            })
-            .collect();
-        let primitive = ViewPrimitive::Table {
-            columns,
-            rows: items,
-            sort_by: sort_field.map(str::to_owned),
-            descending: false,
-        };
-        (kind, label, fields, primitive)
-    };
     let source = selection.as_ref().map_or_else(
         || "note".into(),
         |range| format!("{}-{}", range.start, range.end),
     );
-    let id = format!("{}:{source}:{kind}", note_id.0);
-    let view_id = id
-        .bytes()
-        .fold(0x6c62272e07bb014262b821756295c58d_u128, |hash, byte| {
-            (hash ^ u128::from(byte)).wrapping_mul(0x0000000001000000000000000000013b)
+    let items = Expr::Var("items".into());
+    let enough = |key| counts.get(key).is_some_and(|&count| count >= 3);
+
+    if enough("checklist") {
+        let id = format!("{}:{source}:checklist", note_id.0);
+        return vec![Suggestion {
+            id: id.clone(),
+            label: "Show checklist".into(),
+            description: "Preview a derived view without changing the note.".into(),
+            source_selection: selection,
+            view: ViewSpec {
+                id: fnv_view_id(&id),
+                source_note: note_id,
+                label: "Show checklist".into(),
+                pinned: false,
+                referenced_notes: Vec::new(),
+                extraction_rules: vec![ExtractionRule::LineItems {
+                    pattern: String::new(),
+                    fields: vec!["text".into(), "checked".into()],
+                    output_var: "items".into(),
+                }],
+                drift_signature: compute_drift_signature(text),
+                anchor_line: None,
+                primitive: ViewPrimitive::Checklist { items },
+                controls_state: BTreeMap::new(),
+            },
+        }];
+    }
+
+    if enough("pull-request") {
+        let id = format!("{}:{source}:pull-request", note_id.0);
+        let columns = vec![
+            TableColumn {
+                field: "pr".into(),
+                label: "PR".into(),
+            },
+            TableColumn {
+                field: "text".into(),
+                label: "Item".into(),
+            },
+        ];
+        return vec![Suggestion {
+            id: id.clone(),
+            label: "Order pull requests".into(),
+            description: "Preview a derived view without changing the note.".into(),
+            source_selection: selection,
+            view: ViewSpec {
+                id: fnv_view_id(&id),
+                source_note: note_id,
+                label: "Order pull requests".into(),
+                pinned: false,
+                referenced_notes: Vec::new(),
+                extraction_rules: vec![ExtractionRule::LineItems {
+                    pattern: String::new(),
+                    fields: vec!["pr".into(), "text".into()],
+                    output_var: "items".into(),
+                }],
+                drift_signature: compute_drift_signature(text),
+                anchor_line: None,
+                primitive: ViewPrimitive::Table {
+                    columns,
+                    rows: items,
+                    sort_by: Some("pr".into()),
+                    descending: false,
+                },
+                controls_state: BTreeMap::new(),
+            },
+        }];
+    }
+
+    let model = parse_document(text);
+
+    // Markdown tables: emit filterable table + bar chart over the first numeric column.
+    if !model.table_cells.is_empty() {
+        let mut headers = Vec::new();
+        for cell in &model.table_cells {
+            if !headers.contains(&cell.column_label) {
+                headers.push(cell.column_label.clone());
+            }
+        }
+        if !headers.is_empty() {
+            let x_col = headers
+                .iter()
+                .find(|h| {
+                    model
+                        .table_cells
+                        .iter()
+                        .any(|c| &c.column_label == *h && c.number.is_none())
+                })
+                .unwrap_or(&headers[0])
+                .clone();
+            let y_col = headers
+                .iter()
+                .find(|h| {
+                    model
+                        .table_cells
+                        .iter()
+                        .any(|c| &c.column_label == *h && c.number.is_some())
+                })
+                .cloned();
+            let mut children = vec![
+                ViewPrimitive::FilterBar {
+                    target_var: "rows".into(),
+                    placeholder: "Filter rows...".into(),
+                },
+                ViewPrimitive::Table {
+                    columns: headers
+                        .iter()
+                        .map(|h| TableColumn {
+                            field: h.clone(),
+                            label: h.clone(),
+                        })
+                        .collect(),
+                    rows: Expr::Var("rows".into()),
+                    sort_by: None,
+                    descending: false,
+                },
+            ];
+            let label = if let Some(y_field) = y_col {
+                children.push(ViewPrimitive::SimpleChart {
+                    kind: ChartKind::Bar,
+                    title: format!("{y_field} by {x_col}"),
+                    x_field: x_col,
+                    y_field,
+                    data: Expr::Var("rows".into()),
+                });
+                "Explore table & chart"
+            } else {
+                "Explore table"
+            };
+            let anchor_line = selection
+                .is_none()
+                .then(|| model.table_cells.iter().map(|c| c.line).max())
+                .flatten();
+            let id = format!("{}:{source}:table", note_id.0);
+            return vec![Suggestion {
+                id: id.clone(),
+                label: label.into(),
+                description: "Filter and visualize this table without changing the note.".into(),
+                source_selection: selection,
+                view: ViewSpec {
+                    id: fnv_view_id(&id),
+                    source_note: note_id,
+                    label: label.into(),
+                    pinned: false,
+                    referenced_notes: Vec::new(),
+                    extraction_rules: vec![ExtractionRule::TableRows {
+                        columns: headers,
+                        output_var: "rows".into(),
+                    }],
+                    drift_signature: compute_drift_signature(text),
+                    anchor_line,
+                    primitive: ViewPrimitive::Stack {
+                        direction: LayoutDirection::Vertical,
+                        children,
+                    },
+                    controls_state: BTreeMap::new(),
+                },
+            }];
+        }
+    }
+
+    // Numeric key-value or literal assignment inputs: emit bound interactive simulator
+    // (and a breakdown bar chart when there are 3+ numeric entries).
+    if model.inputs.len() >= 2 {
+        let mut out = Vec::new();
+        let selected_inputs: Vec<_> = model.inputs.iter().take(4).collect();
+        let mut children = Vec::with_capacity(selected_inputs.len() + 1);
+        let mut sum_expr: Option<Expr> = None;
+        let shared_currency = selected_inputs
+            .first()
+            .and_then(|i| i.format.currency)
+            .filter(|c| selected_inputs.iter().all(|i| i.format.currency == Some(*c)))
+            .map(String::from);
+        for (idx, input) in selected_inputs.iter().enumerate() {
+            let control_id = format!("input_{idx}");
+            let (min, max, step) = slider_bounds(input.value, smart_step(input.value, input.format));
+            children.push(ViewPrimitive::Slider {
+                id: control_id.clone(),
+                label: input.label.clone(),
+                min,
+                max,
+                step,
+                default_value: input.value.clamp(min, max),
+                bind: Some(SourceBinding::Key(input.key.clone())),
+            });
+            let term = Expr::Control(control_id);
+            sum_expr = Some(match sum_expr {
+                Some(acc) => Expr::Add(Box::new(acc), Box::new(term)),
+                None => term,
+            });
+        }
+        if let Some(value) = sum_expr {
+            children.push(ViewPrimitive::Metric {
+                label: "Total".into(),
+                value,
+                unit: shared_currency.clone(),
+            });
+        }
+        let anchor_line = selection
+            .is_none()
+            .then(|| selected_inputs.iter().map(|i| i.line).max())
+            .flatten();
+        let sim_id = format!("{}:{source}:simulator", note_id.0);
+        out.push(Suggestion {
+            id: sim_id.clone(),
+            label: "Live simulator".into(),
+            description: "Adjust numeric inputs interactively with live bindings to the note.".into(),
+            source_selection: selection.clone(),
+            view: ViewSpec {
+                id: fnv_view_id(&sim_id),
+                source_note: note_id,
+                label: "Live simulator".into(),
+                pinned: false,
+                referenced_notes: Vec::new(),
+                extraction_rules: Vec::new(),
+                drift_signature: compute_drift_signature(text),
+                anchor_line,
+                primitive: ViewPrimitive::Stack {
+                    direction: LayoutDirection::Vertical,
+                    children,
+                },
+                controls_state: BTreeMap::new(),
+            },
         });
-    vec![Suggestion {
-        id,
-        label: label.into(),
-        description: "Preview a derived view without changing the note.".into(),
-        source_selection: selection,
-        view: ViewSpec {
-            id: ViewSpecId::from_u128(view_id),
-            source_note: note_id,
-            label: label.into(),
-            pinned: false,
-            referenced_notes: Vec::new(),
-            extraction_rules: vec![ExtractionRule::LineItems {
-                pattern: String::new(),
-                fields: fields.into_iter().map(str::to_owned).collect(),
-                output_var: "items".into(),
-            }],
-            drift_signature: compute_drift_signature(text),
-            anchor_line: None,
-            primitive,
-            controls_state: BTreeMap::new(),
-        },
-    }]
+        if model.inputs.len() >= 3 {
+            let chart_label = if shared_currency.is_some() {
+                "Expense breakdown"
+            } else {
+                "Chart breakdown"
+            };
+            let chart_id = format!("{}:{source}:chart", note_id.0);
+            out.push(Suggestion {
+                id: chart_id.clone(),
+                label: chart_label.into(),
+                description: "Compare the numeric entries in this note as a bar chart.".into(),
+                source_selection: selection,
+                view: ViewSpec {
+                    id: fnv_view_id(&chart_id),
+                    source_note: note_id,
+                    label: chart_label.into(),
+                    pinned: false,
+                    referenced_notes: Vec::new(),
+                    extraction_rules: vec![ExtractionRule::KeyValueNumbers {
+                        pattern: String::new(),
+                        output_var: "items".into(),
+                    }],
+                    drift_signature: compute_drift_signature(text),
+                    anchor_line,
+                    primitive: ViewPrimitive::SimpleChart {
+                        kind: ChartKind::Bar,
+                        title: chart_label.into(),
+                        x_field: "key".into(),
+                        y_field: "value".into(),
+                        data: Expr::Var("items".into()),
+                    },
+                    controls_state: BTreeMap::new(),
+                },
+            });
+        }
+        return out;
+    }
+
+    if enough("list") {
+        let id = format!("{}:{source}:list", note_id.0);
+        return vec![Suggestion {
+            id: id.clone(),
+            label: "Show items in a table".into(),
+            description: "Preview a derived view without changing the note.".into(),
+            source_selection: selection,
+            view: ViewSpec {
+                id: fnv_view_id(&id),
+                source_note: note_id,
+                label: "Show items in a table".into(),
+                pinned: false,
+                referenced_notes: Vec::new(),
+                extraction_rules: vec![ExtractionRule::LineItems {
+                    pattern: String::new(),
+                    fields: vec!["text".into()],
+                    output_var: "items".into(),
+                }],
+                drift_signature: compute_drift_signature(text),
+                anchor_line: None,
+                primitive: ViewPrimitive::Table {
+                    columns: vec![TableColumn {
+                        field: "text".into(),
+                        label: "Item".into(),
+                    }],
+                    rows: items,
+                    sort_by: None,
+                    descending: false,
+                },
+                controls_state: BTreeMap::new(),
+            },
+        }];
+    }
+
+    Vec::new()
 }

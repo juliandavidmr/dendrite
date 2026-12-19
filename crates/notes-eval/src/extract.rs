@@ -23,9 +23,11 @@ pub fn extract_vars(markdown: &str, rules: &[ExtractionRule]) -> Fields {
             } => {
                 let fields = prose_lines(markdown)
                     .filter_map(|(_, _, line)| {
-                        let line = list_content(line);
+                        let raw_line = line;
+                        let stripped = list_content(line);
                         if pattern.contains('{') {
-                            let mut captures = capture(pattern, line)?;
+                            let mut captures = capture(pattern, stripped)
+                                .or_else(|| capture(pattern, raw_line))?;
                             let EvalValue::Text(key) = captures.remove("key")? else {
                                 return None;
                             };
@@ -34,10 +36,12 @@ pub fn extract_vars(markdown: &str, rules: &[ExtractionRule]) -> Fields {
                                 EvalValue::Number(captures.remove("value")?.as_number().ok()?),
                             ))
                         } else {
-                            if !line.starts_with(pattern) {
+                            if !raw_line.starts_with(pattern) && !stripped.starts_with(pattern) {
                                 return None;
                             }
-                            let (key, value) = key_value(line)?;
+                            let (key, value) = key_value(stripped).or_else(|| {
+                                key_value(raw_line.strip_prefix(pattern).unwrap_or(stripped))
+                            })?;
                             Some((key.to_owned(), EvalValue::Number(value)))
                         }
                     })

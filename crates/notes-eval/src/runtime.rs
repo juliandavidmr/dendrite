@@ -130,10 +130,10 @@ pub(crate) fn eval(
                 _ => values
                     .next()
                     .ok_or(EvalError::EmptyAggregate)?
-                    .as_number()?,
+                    .as_aggregate_number()?,
             };
             let result = values.try_fold(first, |acc, item| {
-                let item = item.as_number()?;
+                let item = item.as_aggregate_number()?;
                 Ok(match expr {
                     Expr::Min(_) => f64::min(acc, item),
                     Expr::Max(_) => f64::max(acc, item),
@@ -215,8 +215,33 @@ impl EvalValue {
         match self {
             Self::Number(value) if value.is_finite() => Ok(*value),
             Self::Number(_) => Err(EvalError::NonFiniteNumber),
+            Self::Text(text) => crate::number::parse_number(text)
+                .map(|parsed| parsed.value)
+                .ok_or(EvalError::TypeMismatch("a number")),
             _ => Err(EvalError::TypeMismatch("a number")),
         }
+    }
+
+    pub(crate) fn as_aggregate_number(&self) -> Result<f64, EvalError> {
+        if let Self::Record(fields) = self {
+            if let Some(value) = fields.get("value") {
+                return value.as_number();
+            }
+            if let Some(amount) = fields.get("amount") {
+                return amount.as_number();
+            }
+            let mut numeric = fields.values().filter_map(|v| match v {
+                Self::Number(n) if n.is_finite() => Some(*n),
+                _ => None,
+            });
+            if let Some(first) = numeric.next()
+                && numeric.next().is_none()
+            {
+                return Ok(first);
+            }
+            return Err(EvalError::TypeMismatch("a number"));
+        }
+        self.as_number()
     }
 
     pub(crate) fn as_bool(&self) -> Result<bool, EvalError> {

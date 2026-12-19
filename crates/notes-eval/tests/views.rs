@@ -563,3 +563,129 @@ fn expr_field_and_note_var_evaluate_cross_note_quote() {
     };
     assert_eq!(value, EvalValue::Number(2_740.0));
 }
+
+#[test]
+fn bullet_pattern_text_coercion_line_item_sum_and_missing_table_column_work() {
+    let md = "Tengo $30 millones ahorrados.\n\nGastos mensuales:\n- Arriendo: $820.000\n- Alimentación: $500.000\n- Servicios: $250.000\n- Transporte: $200.000\n";
+    let note_id = NoteId::from_u128(30);
+    let vars = extract_vars(
+        md,
+        &[
+            ExtractionRule::KeyValueNumbers {
+                pattern: "- ".into(),
+                output_var: "gastos".into(),
+            },
+            ExtractionRule::LineItems {
+                pattern: "- ".into(),
+                fields: vec!["key".into(), "value".into()],
+                output_var: "gastos_items".into(),
+            },
+        ],
+    );
+    let mut ctx = EvalContext {
+        vars,
+        ..Default::default()
+    };
+    let runway = eval_expr(
+        &Expr::Div(
+            Box::new(Expr::Number(30_000_000.0)),
+            Box::new(Expr::Sum(Box::new(var("gastos")))),
+        ),
+        &ctx,
+    )
+    .unwrap();
+    let EvalValue::Number(months) = runway else {
+        panic!("expected number");
+    };
+    assert!((months - 16.94915254237288).abs() < 1e-9);
+
+    let line_sum = eval_expr(&Expr::Sum(Box::new(var("gastos_items"))), &ctx).unwrap();
+    assert_eq!(line_sum, EvalValue::Number(1_770_000.0));
+
+    // Numeric TextInput default_value coerces cleanly inside math expressions.
+    let text_input_spec = ViewSpec {
+        id: ViewSpecId::from_u128(31),
+        source_note: note_id,
+        label: "Scaler".into(),
+        pinned: false,
+        referenced_notes: vec![],
+        extraction_rules: vec![],
+        drift_signature: String::new(),
+        anchor_line: None,
+        primitive: ViewPrimitive::Stack {
+            direction: LayoutDirection::Vertical,
+            children: vec![
+                ViewPrimitive::TextInput {
+                    id: "portions".into(),
+                    label: "Porciones".into(),
+                    placeholder: "".into(),
+                    default_value: "4".into(),
+                    bind: None,
+                },
+                ViewPrimitive::Metric {
+                    label: "Factor".into(),
+                    value: Expr::Div(
+                        Box::new(Expr::Control("portions".into())),
+                        Box::new(Expr::Number(4.0)),
+                    ),
+                    unit: None,
+                },
+            ],
+        },
+        controls_state: Default::default(),
+    };
+    ctx.note_texts.insert(note_id, String::new());
+    let EvaluatedView::Stack { children, .. } = evaluate_view(&text_input_spec, &ctx).unwrap()
+    else {
+        panic!("expected stack");
+    };
+    assert_eq!(
+        children[1],
+        EvaluatedView::Metric {
+            label: "Factor".into(),
+            value: EvalValue::Number(1.0),
+            unit: None,
+        }
+    );
+
+    // Table with one unextracted column renders Null instead of failing the whole view.
+    let table_md = "| Área | Presupuesto |\n| --- | --- |\n| Infra | 4500 |\n";
+    let table_spec = ViewSpec {
+        id: ViewSpecId::from_u128(32),
+        source_note: note_id,
+        label: "Budget".into(),
+        pinned: false,
+        referenced_notes: vec![],
+        extraction_rules: vec![ExtractionRule::TableRows {
+            columns: vec!["Área".into(), "Presupuesto".into()],
+            output_var: "rows".into(),
+        }],
+        drift_signature: String::new(),
+        anchor_line: None,
+        primitive: ViewPrimitive::Table {
+            columns: vec![
+                TableColumn {
+                    field: "Área".into(),
+                    label: "Área".into(),
+                },
+                TableColumn {
+                    field: "Saldo".into(),
+                    label: "Saldo".into(),
+                },
+            ],
+            rows: var("rows"),
+            sort_by: None,
+            descending: false,
+        },
+        controls_state: Default::default(),
+    };
+    let mut table_ctx = EvalContext::default();
+    table_ctx.note_texts.insert(note_id, table_md.into());
+    let EvaluatedView::Table { rows, .. } = evaluate_view(&table_spec, &table_ctx).unwrap() else {
+        panic!("expected table");
+    };
+    assert_eq!(
+        rows,
+        vec![vec![EvalValue::Text("Infra".into()), EvalValue::Null]]
+    );
+}

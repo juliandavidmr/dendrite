@@ -377,6 +377,7 @@ impl Editor {
             .unwrap_or_default();
         if let Some(note_id) = self.state.note.as_ref().map(|note| note.id)
             && let Ok(Some(analysis)) = self.state.load_ai_cache(note_id, &text)
+            && (!analysis.inline_calcs.is_empty() || !analysis.suggestions.is_empty())
         {
             self.remember_analysis(note_id, text.clone(), analysis);
         }
@@ -539,9 +540,12 @@ impl Editor {
                 if matches {
                     match result {
                         Ok(JobResult::Analysis(analysis)) => {
-                            let _ = editor
-                                .state
-                                .save_ai_cache(note_id, &note_markdown, &analysis);
+                            if !analysis.inline_calcs.is_empty() || !analysis.suggestions.is_empty()
+                            {
+                                let _ = editor
+                                    .state
+                                    .save_ai_cache(note_id, &note_markdown, &analysis);
+                            }
                             editor.remember_analysis(note_id, note_markdown, analysis);
                         }
                         Err(error) => {
@@ -829,15 +833,19 @@ impl Editor {
                         editor.annotations_dirty = true;
                     }
                     Ok(JobResult::Analysis(analysis)) => {
-                        if analysis.suggestions.is_empty() && analysis.inline_calcs.is_empty() {
+                        let empty =
+                            analysis.suggestions.is_empty() && analysis.inline_calcs.is_empty();
+                        if empty {
                             editor.status = "No additional suggestions".into();
                         }
                         if selected_analysis {
                             editor.install_analysis(&note_markdown, analysis);
                         } else {
-                            let _ = editor
-                                .state
-                                .save_ai_cache(note_id, &note_markdown, &analysis);
+                            if !empty {
+                                let _ = editor
+                                    .state
+                                    .save_ai_cache(note_id, &note_markdown, &analysis);
+                            }
                             editor.remember_analysis(note_id, note_markdown, analysis);
                         }
                     }
@@ -1129,6 +1137,7 @@ impl Editor {
                 ),
             });
         }
+        let total_views_count = self.state.pinned.len() + self.collected_suggestions().len();
         let inline_annotations = &self.annotation_cache.as_ref().unwrap().rows;
         let cycle = self.state.cycles.first().map(|cycle| {
             let labels = cycle
@@ -1164,7 +1173,7 @@ impl Editor {
         } else {
             "Analyzing note… Click to cancel"
         };
-        let views_icon_color = if views_panel_open {
+        let views_icon_color = if views_panel_open || total_views_count > 0 {
             theme::claude_warm()
         } else {
             theme::ink_secondary()
@@ -1302,16 +1311,31 @@ impl Editor {
                                     .ghost()
                                     .small()
                                     .compact()
-                                    .size(px(28.))
-                                    .px_0()
+                                    .when(total_views_count == 0, |b| b.size(px(28.)).px_0())
+                                    .when(total_views_count > 0, |b| b.h(px(28.)).px_2())
                                     .rounded(px(theme::RADIUS_MD))
                                     .when(views_panel_open, |b| b.bg(theme::sidebar_active()))
                                     .tooltip("Ask Dendrite & views")
-                                    .child(icons::icon_sized(
-                                        icons::SPARKLES,
-                                        15.0,
-                                        views_icon_color,
-                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(icons::icon_sized(
+                                                icons::SPARKLES,
+                                                15.0,
+                                                views_icon_color,
+                                            ))
+                                            .when(total_views_count > 0, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(theme::claude_warm())
+                                                        .child(total_views_count.to_string()),
+                                                )
+                                            }),
+                                    )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.views_panel = !this.views_panel;
                                         this.annotations_dirty = true;
@@ -1774,20 +1798,28 @@ impl Editor {
                 window,
                 cx,
             );
-            // Keep a short document's card directly after its last non-empty line,
-            // even when the note ends with a trailing newline.
-            let content_height = embedded_card.as_ref().and_then(|_| {
-                self.input.update(cx, |input, cx| {
-                    let rope = input.text();
-                    let text_len = rope.to_string().trim_end_matches(['\r', '\n']).len();
-                    let last_u16 = rope.offset_to_offset_utf16(text_len);
-                    let first = input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
-                    let last =
-                        input.bounds_for_range(last_u16..last_u16, Bounds::default(), window, cx)?;
-                    let height = last.origin.y - first.origin.y + last.size.height;
-                    (height >= last.size.height).then_some(height + px(2. * EDITOR_PAD_Y + 12.))
-                })
-            });
+            let suggestion_strip = self.render_suggestion_strip(cx);
+            // Keep a short document's card or suggestion strip directly after its
+            // last non-empty line, even when the note ends with a trailing newline.
+            let content_height =
+                (embedded_card.is_some() || suggestion_strip.is_some()).then(|| {
+                    self.input.update(cx, |input, cx| {
+                        let rope = input.text();
+                        let text_len = rope.to_string().trim_end_matches(['\r', '\n']).len();
+                        let last_u16 = rope.offset_to_offset_utf16(text_len);
+                        let first =
+                            input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
+                        let last = input.bounds_for_range(
+                            last_u16..last_u16,
+                            Bounds::default(),
+                            window,
+                            cx,
+                        )?;
+                        let height = last.origin.y - first.origin.y + last.size.height;
+                        (height >= last.size.height)
+                            .then_some(height + px(2. * EDITOR_PAD_Y + 12.))
+                    })
+                }).flatten();
             let mut single = div()
                 .id("writing-canvas")
                 .flex_1()
@@ -2216,6 +2248,8 @@ impl Editor {
 
             if let Some(card) = embedded_card {
                 single = single.child(card);
+            } else if let Some(strip) = suggestion_strip {
+                single = single.child(strip);
             }
             single
         };

@@ -50,10 +50,14 @@ ProactiveAnalysis shape (for proactive note analysis, return this single JSON ob
 }
 
 ExtractionRule variants and return types (pattern is a literal line prefix, "" for default Markdown recognition, or a "{field}: {value}" template — NOT regex):
-- {"KeyValueNumbers":{"pattern":"","output_var":"expenses"}} -> Record<string, number> (auto-converts to [{"key":..., "value":...}, ...] rows when passed to SimpleChart/Table/GroupedList, and works with Sum/Avg/Min/Max/Count or Field)
-- {"LineItems":{"pattern":"","fields":["item","amount"],"output_var":"items"}} -> List<Record>
+- {"KeyValueNumbers":{"pattern":"","output_var":"expenses"}} -> Record<string, number> (auto-converts to [{"key":..., "value":...}, ...] rows when passed to SimpleChart/Table/GroupedList, and works with Sum/Avg/Min/Max/Count or Field). Always use "pattern":"" unless matching a specific key prefix (never put "- " in pattern).
+- {"LineItems":{"pattern":"","fields":["key","value"],"output_var":"items"}} -> List<Record> (recognized field names from default Markdown parsing: "key", "value", "text", "checked", "pr", or [] to keep all).
 - {"TableRows":{"columns":["Item","Cost"],"output_var":"rows"}} -> List<Record>
 - {"NoteReference":{"note_id":"<UUID>","alias":"budget"}} -> Text note ID alias
+
+Strict compilation rules:
+- Always use Slider (never TextInput) for numeric inputs in interactive simulators, with "bind":{"Key":"<exact key from bindable_inputs.inputs>"}.
+- For Table, every columns[].field MUST match a column name declared in TableRows.columns (or "key"/"value" for KeyValueNumbers/LineItems). Never invent unextracted columns such as calculated balance/saldo columns.
 
 SourceBinding variants (optional "bind": null | <SourceBinding> on Slider, Checkbox, Select, RadioGroup, TextInput):
 - {"Key":"arriendo"} (binds to a unique key from bindable_inputs.inputs)

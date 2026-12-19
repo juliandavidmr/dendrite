@@ -1023,10 +1023,20 @@ fn bound_controls(
         | ViewPrimitive::RadioGroup { id, bind, .. }
         | ViewPrimitive::TextInput { id, bind, .. } => {
             let model = get_inputs(markdown, cached, discovered);
-            if let Some(SourceBinding::TableCell { row_key, column }) = bind
-                && let Some(cell) = bindings::match_table_cell(model, row_key, column)
-            {
-                controls.insert(id.clone(), ControlValue::Text(cell.text.clone()));
+            match bind {
+                Some(SourceBinding::TableCell { row_key, column }) => {
+                    if let Some(cell) = bindings::match_table_cell(model, row_key, column) {
+                        controls.insert(id.clone(), ControlValue::Text(cell.text.clone()));
+                    }
+                }
+                Some(SourceBinding::Key(key)) => {
+                    if let Some(input) = model.0.find_input_by_key(key)
+                        && let Some(token) = markdown.get(input.range.clone())
+                    {
+                        controls.insert(id.clone(), ControlValue::Text(token.to_owned()));
+                    }
+                }
+                _ => {}
             }
         }
         _ => {}

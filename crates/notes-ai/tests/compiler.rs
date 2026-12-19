@@ -535,3 +535,157 @@ fn dry_run_filters_broken_suggestions_and_allows_linked_candidate_refs() {
     assert_eq!(linked_analysis.suggestions.len(), 1);
     assert_eq!(linked_analysis.suggestions[0].view.referenced_notes, vec![rates_id]);
 }
+
+#[test]
+fn sanitizes_hallucinated_table_columns_and_accepts_live_luna_outputs() {
+    let budget_note = Note {
+        id: NoteId::from_u128(300),
+        title: "Presupuesto Q3".into(),
+        markdown: "# Presupuesto Q3\n\n| Área | Presupuesto | Gastado | Estado |\n| --- | --- | --- | --- |\n| Infra | 4500 | 3200 | Activo |\n".into(),
+        folder_id: None,
+        parent_note_id: None,
+        sync: SyncMeta {
+            revision: 1,
+            created_at_ms: 0,
+            modified_at_ms: 0,
+            deleted: false,
+        },
+    };
+    let budget_payload = json!({
+        "inline_calcs": [],
+        "suggestions": [{
+            "id": "q3-budget-breakdown",
+            "label": "Presupuesto Q3",
+            "description": "Compara presupuesto y gasto por área.",
+            "source_selection": null,
+            "view": {
+                "id": NoteId::from_u128(301),
+                "source_note": budget_note.id,
+                "label": "Presupuesto y gasto por área",
+                "pinned": false,
+                "referenced_notes": [],
+                "extraction_rules": [{"TableRows": {"columns": ["Área", "Presupuesto", "Gastado", "Estado"], "output_var": "rows"}}],
+                "drift_signature": "table",
+                "anchor_line": 2,
+                "primitive": {
+                    "Table": {
+                        "columns": [
+                            {"field": "Área", "label": "Área"},
+                            {"field": "Saldo", "label": "Saldo restante"},
+                            {"field": "Presupuesto", "label": "Presupuesto"}
+                        ],
+                        "rows": {"Var": "rows"},
+                        "sort_by": "Saldo",
+                        "descending": false
+                    }
+                },
+                "controls_state": {}
+            }
+        }]
+    });
+    let budget_analysis = ViewSpecCompiler::new(MockProvider(budget_payload.to_string()))
+        .analyze_note(&budget_note, None)
+        .unwrap();
+    assert_eq!(budget_analysis.suggestions.len(), 1);
+    let ViewPrimitive::Table {
+        columns, sort_by, ..
+    } = &budget_analysis.suggestions[0].view.primitive
+    else {
+        panic!("expected Table");
+    };
+    assert_eq!(columns.len(), 2);
+    assert!(columns.iter().all(|c| c.field != "Saldo"));
+    assert_eq!(sort_by, &None);
+
+    let pizza_note = Note {
+        id: NoteId::from_u128(310),
+        title: "Masa de pizza".into(),
+        markdown: "# Masa de pizza\n\nHarina (kg): 1.2\nHidratación: 0.65\nSal (g): 24\nPorciones = 4\n".into(),
+        folder_id: None,
+        parent_note_id: None,
+        sync: SyncMeta {
+            revision: 1,
+            created_at_ms: 0,
+            modified_at_ms: 0,
+            deleted: false,
+        },
+    };
+    let pizza_payload = json!({
+        "inline_calcs": [],
+        "suggestions": [{
+            "id": "pizza-dough-scaler",
+            "label": "Escalar receta",
+            "description": "Ajusta porciones",
+            "source_selection": null,
+            "view": {
+                "id": NoteId::from_u128(311),
+                "source_note": pizza_note.id,
+                "label": "Escalador",
+                "pinned": false,
+                "referenced_notes": [],
+                "extraction_rules": [],
+                "drift_signature": "pizza",
+                "anchor_line": 5,
+                "primitive": {
+                    "Stack": {
+                        "direction": "Vertical",
+                        "children": [
+                            {"TextInput": {"id": "portions", "label": "Porciones", "placeholder": "", "default_value": "4", "bind": {"Key": "porciones"}}},
+                            {"Metric": {"label": "Harina", "value": {"Mul": [{"Number": 1.2}, {"Div": [{"Control": "portions"}, {"Number": 4.0}]}]}, "unit": "kg"}}
+                        ]
+                    }
+                },
+                "controls_state": {}
+            }
+        }]
+    });
+    let pizza_analysis = ViewSpecCompiler::new(MockProvider(pizza_payload.to_string()))
+        .analyze_note(&pizza_note, None)
+        .unwrap();
+    assert_eq!(pizza_analysis.suggestions.len(), 1);
+
+    let finance_note = Note {
+        id: NoteId::from_u128(320),
+        title: "Finanzas".into(),
+        markdown: "Tengo $30 millones ahorrados.\n- Arriendo: $820.000\n- Alimentación: $500.000\n".into(),
+        folder_id: None,
+        parent_note_id: None,
+        sync: SyncMeta {
+            revision: 1,
+            created_at_ms: 0,
+            modified_at_ms: 0,
+            deleted: false,
+        },
+    };
+    let finance_payload = json!({
+        "inline_calcs": [],
+        "suggestions": [{
+            "id": "runway-sim",
+            "label": "Simular ahorros",
+            "description": "Duración",
+            "source_selection": null,
+            "view": {
+                "id": NoteId::from_u128(321),
+                "source_note": finance_note.id,
+                "label": "Simulador",
+                "pinned": false,
+                "referenced_notes": [],
+                "extraction_rules": [{"KeyValueNumbers": {"pattern": "- ", "output_var": "gastos"}}],
+                "drift_signature": "finance",
+                "anchor_line": 2,
+                "primitive": {
+                    "Metric": {
+                        "label": "Duración",
+                        "value": {"Div": [{"Number": 30000000.0}, {"Sum": {"Var": "gastos"}}]},
+                        "unit": "meses"
+                    }
+                },
+                "controls_state": {}
+            }
+        }]
+    });
+    let finance_analysis = ViewSpecCompiler::new(MockProvider(finance_payload.to_string()))
+        .analyze_note(&finance_note, None)
+        .unwrap();
+    assert_eq!(finance_analysis.suggestions.len(), 1);
+}

@@ -109,6 +109,7 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
         let mut view: ViewSpec = decode(&response).ok_or(AiError::InvalidViewSpec)?;
         let total_lines = note.markdown.lines().count();
         clamp_anchor_line(&mut view, total_lines);
+        sanitize_table_columns(&mut view);
         validate(&view, note.id, |id| {
             candidate_notes.iter().any(|candidate| candidate.0 == id)
         })?;
@@ -155,6 +156,9 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
         let mut suggestions: Vec<Suggestion> = decode(&response).ok_or(AiError::InvalidResponse)?;
         let empty = HashMap::new();
         validate_suggestions(&mut suggestions, note, &selection, &[], &empty)?;
+        for s in &mut suggestions {
+            sanitize_table_columns(&mut s.view);
+        }
         suggestions.retain(|s| dry_run_view(&s.view, note, &empty));
         Ok(suggestions)
     }
@@ -211,6 +215,9 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
             candidate_notes,
             candidate_texts,
         )?;
+        for s in &mut analysis.suggestions {
+            sanitize_table_columns(&mut s.view);
+        }
         analysis
             .suggestions
             .retain(|s| dry_run_view(&s.view, note, candidate_texts));
@@ -239,6 +246,7 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
         )?;
         let mut view: ViewSpec = decode(&response).ok_or(AiError::InvalidViewSpec)?;
         clamp_anchor_line(&mut view, note.markdown.lines().count());
+        sanitize_table_columns(&mut view);
         validate(&view, note.id, |id| current.referenced_notes.contains(&id))?;
         let empty = HashMap::new();
         if !dry_run_view(&view, note, &empty) {
@@ -458,6 +466,58 @@ fn clamp_anchor_line(view: &mut ViewSpec, total_lines: usize) {
     {
         view.anchor_line = None;
     }
+}
+
+/// Drops hallucinated columns from Table primitives when the source variable
+/// comes from a `TableRows` rule with explicit columns, keeping at least one column.
+fn sanitize_table_columns(view: &mut ViewSpec) {
+    let table_cols: HashMap<&str, &[String]> = view
+        .extraction_rules
+        .iter()
+        .filter_map(|rule| match rule {
+            ExtractionRule::TableRows {
+                columns,
+                output_var,
+            } if !columns.is_empty() => Some((output_var.as_str(), columns.as_slice())),
+            _ => None,
+        })
+        .collect();
+    if table_cols.is_empty() {
+        return;
+    }
+    fn walk(primitive: &mut ViewPrimitive, table_cols: &HashMap<&str, &[String]>) {
+        match primitive {
+            ViewPrimitive::Stack { children, .. } => {
+                for child in children {
+                    walk(child, table_cols);
+                }
+            }
+            ViewPrimitive::Table {
+                columns,
+                rows: notes_domain::Expr::Var(var_name),
+                sort_by,
+                ..
+            } => {
+                if let Some(allowed) = table_cols.get(var_name.as_str()) {
+                    let filtered: Vec<_> = columns
+                        .iter()
+                        .filter(|col| allowed.iter().any(|name| name == &col.field))
+                        .cloned()
+                        .collect();
+                    if !filtered.is_empty() {
+                        *columns = filtered;
+                        if let Some(sort_col) = sort_by.as_deref()
+                            && !allowed.iter().any(|name| name == sort_col)
+                        {
+                            *sort_by = None;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&mut view.primitive, &table_cols);
 }
 
 fn dry_run_view(

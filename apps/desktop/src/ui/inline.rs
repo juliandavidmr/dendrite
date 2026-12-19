@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, Bounds, Context, EntityInputHandler, MouseButton, Pixels, Window, div, prelude::*,
-    px,
+    AnyElement, Bounds, Context, EntityInputHandler, MouseButton, Pixels, SharedString, Window,
+    div, prelude::*, px,
 };
 use gpui_component::{
     Disableable, RopeExt, Sizable, StyledExt,
@@ -10,7 +10,8 @@ use gpui_component::{
 use notes_domain::{ExtractionRule, SourceBinding, ViewPrimitive, ViewSpec};
 
 use super::{
-    EDITOR_PAD_X, EDITOR_PAD_Y, Editor, InputEntity, PositionedAnnotation, derived, live, theme,
+    EDITOR_PAD_X, EDITOR_PAD_Y, Editor, InputEntity, PositionedAnnotation, derived, icons, live,
+    theme,
 };
 use crate::bindings::{self, DocumentModel};
 
@@ -292,6 +293,114 @@ impl Editor {
                         cx.notify();
                     })),
             )
+    }
+
+    pub(super) fn render_suggestion_strip(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.state.view.is_some() {
+            return None;
+        }
+        let suggestions = self.collected_suggestions();
+        let pinned = self.state.pinned.clone();
+        if suggestions.is_empty() && pinned.is_empty() {
+            return None;
+        }
+        let chip = theme::chip_button(false, cx);
+        let pinned_chip = theme::chip_button(true, cx);
+        Some(
+            div()
+                .id("canvas-suggestion-strip")
+                .flex_shrink_0()
+                .mx_4()
+                .my_2()
+                .px_3()
+                .py_2()
+                .rounded(px(theme::RADIUS_LG))
+                .border_1()
+                .border_color(theme::border_subtle())
+                .bg(theme::surface_subtle())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .pr_1()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(theme::ink_muted())
+                        .child(icons::icon_sized(
+                            icons::SPARKLES,
+                            12.5,
+                            theme::claude_warm(),
+                        ))
+                        .child("Live lenses"),
+                )
+                .children(pinned.into_iter().map(|spec| {
+                    let id = spec.id;
+                    Button::new(SharedString::from(format!("canvas-pinned-{}", id.0)))
+                        .label(spec.label)
+                        .custom(pinned_chip)
+                        .shadow(theme::shadow_chip())
+                        .rounded(px(theme::RADIUS_MD))
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.cancel_job();
+                            if super::report(&mut this.status, this.state.show_pinned(id), "")
+                                .is_some()
+                            {
+                                this.activate_view_ui();
+                            }
+                            this.schedule_drift(window, cx);
+                            cx.notify();
+                        }))
+                }))
+                .children(suggestions.into_iter().map(|suggestion| {
+                    let id = SharedString::from(format!("canvas-sugg-{}", suggestion.id));
+                    let mut button = Button::new(id)
+                        .label(suggestion.label)
+                        .custom(chip)
+                        .shadow(theme::shadow_chip())
+                        .rounded(px(theme::RADIUS_MD))
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_job();
+                            if super::report(
+                                &mut this.status,
+                                this.state.install(suggestion.view.clone()),
+                                "",
+                            )
+                            .is_some()
+                            {
+                                this.activate_view_ui();
+                            }
+                            cx.notify();
+                        }));
+                    if !suggestion.description.trim().is_empty() {
+                        button = button.tooltip(suggestion.description);
+                    }
+                    button
+                }))
+                .child(
+                    Button::new("canvas-ask-dendrite")
+                        .label("Ask…")
+                        .ghost()
+                        .xsmall()
+                        .compact()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.views_panel = true;
+                            this.annotations_dirty = true;
+                            this.ask.update(cx, |input, cx| input.focus(window, cx));
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_embedded_view(

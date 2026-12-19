@@ -496,18 +496,26 @@ fn resolve_control_edit(
             }
             None
         }
-        ControlValue::Text(text) => {
-            if let Some(SourceBinding::TableCell { row_key, column }) = bind
-                && bindings::match_table_cell(model, row_key, column).is_some()
+        ControlValue::Text(text) => match bind {
+            Some(SourceBinding::TableCell { row_key, column })
+                if bindings::match_table_cell(model, row_key, column).is_some() =>
             {
-                return Some(DocumentEdit::SetTableCellText {
+                Some(DocumentEdit::SetTableCellText {
                     row_key: row_key.clone(),
                     column: column.clone(),
                     value: text.clone(),
-                });
+                })
             }
-            None
-        }
+            Some(SourceBinding::Key(key)) => {
+                let parsed = notes_eval::parse_number(text)?;
+                let input = model.0.find_input_by_key(key)?;
+                Some(DocumentEdit::SetNumber {
+                    key: input.key.clone(),
+                    value: parsed.value,
+                })
+            }
+            _ => None,
+        },
     }
 }
 
