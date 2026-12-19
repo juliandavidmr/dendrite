@@ -1456,6 +1456,7 @@ fn merge_ai_annotations(
     } else {
         ambiguous_lines(text)
     };
+    let current: Vec<_> = line_spans(text).collect();
     for calc in ai_calcs {
         if covered.contains(&calc.line)
             || calc.formula.trim().is_empty()
@@ -1505,11 +1506,19 @@ fn merge_ai_annotations(
             None if ai_pending => ("Updating…".to_owned(), true),
             None => continue,
         };
+        let (line, trimmed_line, span) = match section_result_line(text, &current, calc) {
+            Some(line) if covered.contains(&line) => continue,
+            Some(line) => {
+                let span = current[line].clone();
+                (line, text[span.clone()].trim_end(), span)
+            }
+            None => (calc.line, trimmed_line, span.clone()),
+        };
         let anchor_byte = span.start + trimmed_line.len();
         let ends_with_equals = trimmed_line.ends_with('=') || line_ends_with_prompt(trimmed_line);
-        covered.insert(calc.line);
+        covered.insert(line);
         rows.push(AnnotationRow {
-            line: calc.line,
+            line,
             anchor_byte,
             kind: calc.kind,
             expression: calc.formula.clone(),
@@ -1522,6 +1531,54 @@ fn merge_ai_annotations(
     }
     rows.sort_by_key(|row| row.line);
     rows
+}
+
+/// AI sums are sometimes anchored to the label that introduces a list ("Costos fijos") instead
+/// of the list. A result on a line without numbers moves to the last line of the section below
+/// it holding one of the formula's numbers (any number when the formula has none).
+fn section_result_line(
+    text: &str,
+    spans: &[Range<usize>],
+    calc: &CompiledInlineCalc,
+) -> Option<usize> {
+    let line_at = |index: usize| text[spans[index].clone()].trim();
+    if !matches!(calc.kind, InlineCalcKind::Equality)
+        || calc.line >= spans.len()
+        || line_at(calc.line).contains(|c: char| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let wanted = number_tokens(&calc.formula);
+    let (mut any, mut matching, mut in_section) = (None, None, false);
+    for index in calc.line + 1..spans.len() {
+        let line = line_at(index);
+        if line.is_empty() {
+            if in_section {
+                break;
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            break;
+        }
+        in_section = true;
+        let numbers = number_tokens(line);
+        if numbers.is_empty() {
+            continue;
+        }
+        any = Some(index);
+        if numbers.iter().any(|number| wanted.contains(number)) {
+            matching = Some(index);
+        }
+    }
+    if wanted.is_empty() { any } else { matching }
+}
+
+fn number_tokens(text: &str) -> Vec<&str> {
+    text.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == ','))
+        .map(|token| token.trim_matches(['.', ',']))
+        .filter(|token| !token.is_empty())
+        .collect()
 }
 
 fn evaluate_inline_calc(text: &str, calc: &CompiledInlineCalc) -> Option<String> {
@@ -1546,16 +1603,21 @@ fn evaluate_inline_calc(text: &str, calc: &CompiledInlineCalc) -> Option<String>
     }
 }
 
+/// A title or preview line as the reader sees it: inline Markdown marks (`~~`, `**`, `` ` ``,
+/// links) dropped, keeping their text.
+pub(crate) fn plain_inline(text: &str) -> String {
+    notes_domain::runs_plain_text(&notes_domain::parse_inline_markdown(text))
+}
+
 fn title_from_markdown(markdown: &str) -> String {
     markdown
         .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim().trim_start_matches('#').trim())
-        .filter(|title| !title.is_empty())
-        .unwrap_or("Untitled")
-        .chars()
-        .take(100)
-        .collect()
+        .map(|line| plain_inline(line.trim().trim_start_matches('#').trim()))
+        .find(|title| !title.trim().is_empty())
+        .map_or_else(
+            || "Untitled".to_owned(),
+            |title| title.trim().chars().take(100).collect(),
+        )
 }
 
 pub(crate) fn preview_from_markdown(markdown: &str) -> String {
@@ -1563,9 +1625,9 @@ pub(crate) fn preview_from_markdown(markdown: &str) -> String {
         .lines()
         .filter(|line| !line.trim().is_empty())
         .nth(1)
-        .map(|line| line.trim().trim_start_matches(['#', '-', '*', '>']).trim())
-        .filter(|line| !line.is_empty())
-        .map(|line| line.chars().take(80).collect())
+        .map(|line| plain_inline(line.trim().trim_start_matches(['#', '-', '*', '>']).trim()))
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.trim().chars().take(80).collect())
         .unwrap_or_default()
 }
 

@@ -777,3 +777,50 @@ fn export_copies_images_byte_for_byte_next_to_the_markdown() {
     assert_eq!(exported, PNG_1X1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn ai_section_sum_moves_from_the_label_to_its_last_addend() {
+    let calc = |line, formula: &str| CompiledInlineCalc {
+        line,
+        kind: InlineCalcKind::Equality,
+        formula: formula.into(),
+        display: "170".into(),
+        value: Some(170.0),
+        extraction_rules: vec![],
+        expr: None,
+    };
+    let md = "Costos fijos\nServidor: 120\nDominio: 15\nMonitoreo: 35\nNota sin cifras\n\nOtra sección: 9";
+    let calcs = vec![calc(0, "120 + 15 + 35")];
+    let snap = capture_line_snapshots(md, &calcs);
+    let rows = merged_annotations(md, &calcs, &snap, false);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].line, 3, "lands on 'Monitoreo: 35'");
+    assert_eq!(rows[0].anchor_byte, md.find("Monitoreo: 35").unwrap() + 13);
+
+    // A label separated from its list by a blank line still finds it.
+    let md = "# Costos\n\nServidor: 120\nDominio: 15";
+    let calcs = vec![calc(0, "120 + 15")];
+    let snap = capture_line_snapshots(md, &calcs);
+    assert_eq!(merged_annotations(md, &calcs, &snap, false)[0].line, 3);
+
+    // A line that already has numbers keeps its result.
+    let md = "Total 120 + 15\nServidor: 120";
+    let calcs = vec![calc(0, "120 + 15")];
+    let snap = capture_line_snapshots(md, &calcs);
+    assert_eq!(merged_annotations(md, &calcs, &snap, false)[0].line, 0);
+}
+
+#[test]
+fn titles_and_previews_drop_inline_markdown_marks() {
+    assert_eq!(
+        title_from_markdown("~~Checklist~~ de lectura\n"),
+        "Checklist de lectura"
+    );
+    assert_eq!(title_from_markdown("# **Plan** `v2`"), "Plan v2");
+    assert_eq!(title_from_markdown("\n~~~~\n"), "~~~~");
+    assert_eq!(title_from_markdown("  \n"), "Untitled");
+    assert_eq!(
+        preview_from_markdown("T\n- **uno** y [dos](x)"),
+        "uno y dos"
+    );
+}

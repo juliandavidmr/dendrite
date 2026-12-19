@@ -1,21 +1,26 @@
+use std::sync::Arc;
+
 use gpui::{
-    Context, Entity, PathPromptOptions, SharedString, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, PathPromptOptions, SharedString, Subscription, Task, Window,
+    div, prelude::*, px,
 };
 use gpui_component::{
     IndexPath, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
-    select::{SearchableVec, Select, SelectEvent, SelectState},
+    select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
 };
 use notes_ai::{
     FastModeSupport, cli_fast_mode_support, cloud_fast_mode_support, ollama_fast_mode_support,
 };
+use notes_context::{Exec, SystemExec};
 use notes_domain::{AiRoutingConfig, CloudProviderKind, DesktopCli, ProviderConfig, TaskCategory};
 
 use super::{Editor, InputEntity, field, report, theme};
 
 type Dropdown = SelectState<SearchableVec<SharedString>>;
+type ProviderDropdown = SelectState<SearchableVec<ProviderItem>>;
 
 const CUSTOM_MODEL: &str = "Custom model…";
 
@@ -28,15 +33,15 @@ const TASKS: [(Option<TaskCategory>, &str); 6] = [
     (Some(TaskCategory::NoteDisambiguation), "Disambiguation"),
 ];
 
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Kind {
     Fallback,
     Cloud(CloudProviderKind),
     Ollama,
     Cli(DesktopCli),
 }
 
-const PROVIDERS: [(Kind, &str); 11] = [
+pub(super) const PROVIDERS: [(Kind, &str); 11] = [
     (Kind::Fallback, "Fallback"),
     (Kind::Cloud(CloudProviderKind::OpenAi), "OpenAI"),
     (Kind::Cloud(CloudProviderKind::Anthropic), "Anthropic"),
@@ -53,8 +58,125 @@ const PROVIDERS: [(Kind, &str); 11] = [
     (Kind::Cli(DesktopCli::OpenCode), "OpenCode CLI"),
 ];
 
+/// Binary each desktop CLI provider spawns; used to detect whether it is installed.
+pub(super) fn cli_binary(cli: DesktopCli) -> &'static str {
+    match cli {
+        DesktopCli::Agy => "agy",
+        DesktopCli::Claude => "claude",
+        DesktopCli::Codex => "codex",
+        DesktopCli::Grok => "grok",
+        DesktopCli::OpenCode => "opencode",
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReasoningEffort {
+enum CliAvailability {
+    /// Detection has not finished yet; the option stays selectable.
+    Checking,
+    Installed,
+    Missing,
+}
+
+/// A provider option. Desktop CLIs carry an installed tag; missing ones render
+/// muted and are rejected on confirm (this gpui-component has no per-item disable).
+#[derive(Clone)]
+struct ProviderItem {
+    label: SharedString,
+    availability: Option<CliAvailability>,
+}
+
+impl ProviderItem {
+    fn tag(&self) -> Option<AnyElement> {
+        let (text, installed) = match self.availability? {
+            CliAvailability::Installed => ("Installed", true),
+            CliAvailability::Missing => ("Not installed", false),
+            CliAvailability::Checking => return None,
+        };
+        Some(
+            div()
+                .flex_none()
+                .px_1p5()
+                .rounded(px(theme::RADIUS_PILL))
+                .text_size(px(theme::TEXT_UI_TINY))
+                .when(installed, |tag| {
+                    tag.bg(theme::tint_warm())
+                        .border_1()
+                        .border_color(theme::tint_warm_border())
+                        .text_color(theme::claude_warm())
+                })
+                .when(!installed, |tag| {
+                    tag.bg(theme::surface_subtle())
+                        .text_color(theme::ink_subtle())
+                })
+                .child(text)
+                .into_any_element(),
+        )
+    }
+
+    fn row(&self) -> AnyElement {
+        div()
+            .when(self.availability == Some(CliAvailability::Missing), |row| {
+                row.text_color(theme::ink_subtle())
+            })
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(div().min_w_0().truncate().child(self.label.clone()))
+            .children(self.tag())
+            .into_any_element()
+    }
+}
+
+impl SelectItem for ProviderItem {
+    type Value = SharedString;
+
+    fn title(&self) -> SharedString {
+        match self.availability {
+            Some(CliAvailability::Installed) => format!("{} (installed)", self.label).into(),
+            Some(CliAvailability::Missing) => format!("{} (not installed)", self.label).into(),
+            _ => self.label.clone(),
+        }
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(self.row())
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.row()
+    }
+
+    fn value(&self) -> &SharedString {
+        &self.label
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        self.label.to_lowercase().contains(&query.to_lowercase())
+    }
+}
+
+fn provider_items(installed: Option<&[DesktopCli]>) -> Vec<ProviderItem> {
+    PROVIDERS
+        .iter()
+        .map(|(kind, label)| ProviderItem {
+            label: SharedString::from(*label),
+            availability: match kind {
+                Kind::Cli(cli) => Some(match installed {
+                    None => CliAvailability::Checking,
+                    Some(found) if found.contains(cli) => CliAvailability::Installed,
+                    Some(_) => CliAvailability::Missing,
+                }),
+                _ => None,
+            },
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReasoningEffort {
     Default,
     Low,
     Medium,
@@ -92,7 +214,7 @@ impl ReasoningEffort {
             .unwrap_or(0)
     }
 
-    fn to_extra_args(self, cli: DesktopCli) -> Vec<String> {
+    pub(super) fn to_extra_args(self, cli: DesktopCli) -> Vec<String> {
         let level = match self {
             Self::Default => return Vec::new(),
             Self::Low => "low",
@@ -147,7 +269,7 @@ impl ReasoningEffort {
     }
 }
 
-fn preset_models(kind: Kind) -> &'static [&'static str] {
+pub(super) fn preset_models(kind: Kind) -> &'static [&'static str] {
     match kind {
         Kind::Fallback | Kind::Cloud(CloudProviderKind::OpenAiCompatible) => &[],
         Kind::Cloud(CloudProviderKind::OpenAi) => &[
@@ -308,7 +430,7 @@ pub(super) fn routing_status_text(config: &AiRoutingConfig) -> String {
     )
 }
 
-fn provider_kind(config: &ProviderConfig) -> Kind {
+pub(super) fn provider_kind(config: &ProviderConfig) -> Kind {
     match config {
         ProviderConfig::CloudByok { kind, .. } => Kind::Cloud(*kind),
         ProviderConfig::Ollama { .. } => Kind::Ollama,
@@ -316,14 +438,14 @@ fn provider_kind(config: &ProviderConfig) -> Kind {
     }
 }
 
-fn provider_label(kind: Kind) -> &'static str {
+pub(super) fn provider_label(kind: Kind) -> &'static str {
     PROVIDERS
         .iter()
         .find(|(candidate, _)| *candidate == kind)
         .map_or("Fallback", |(_, label)| *label)
 }
 
-fn provider_model(config: &ProviderConfig) -> String {
+pub(super) fn provider_model(config: &ProviderConfig) -> String {
     let model = match config {
         ProviderConfig::CloudByok { model, .. } => model,
         ProviderConfig::Ollama { model, .. } => model,
@@ -353,12 +475,48 @@ fn provider_reasoning(config: &ProviderConfig) -> ReasoningEffort {
     }
 }
 
+/// Endpoint and API-key environment variable a fresh route for `kind` starts with.
+pub(super) fn default_endpoint_and_key(kind: Kind) -> (&'static str, &'static str) {
+    match kind {
+        Kind::Cloud(CloudProviderKind::OpenAi) => (
+            "https://api.openai.com/v1/chat/completions",
+            "OPENAI_API_KEY",
+        ),
+        Kind::Cloud(CloudProviderKind::Anthropic) => {
+            ("https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY")
+        }
+        Kind::Cloud(CloudProviderKind::Gemini) => (
+            "https://generativelanguage.googleapis.com/v1beta",
+            "GEMINI_API_KEY",
+        ),
+        Kind::Ollama => ("http://localhost:11434", ""),
+        _ => ("", ""),
+    }
+}
+
+/// What the machine offers right now: installed CLIs, a local Ollama, and cloud API keys
+/// present in this process's environment (the same place cloud routes read them from).
+#[derive(Clone, Debug, Default)]
+pub(super) struct Detected {
+    pub clis: Vec<DesktopCli>,
+    pub ollama: bool,
+    pub cloud_keys: Vec<CloudProviderKind>,
+}
+
 pub(super) struct Settings {
     task: Option<TaskCategory>,
     provider: Kind,
     enabled: bool,
     custom_model: bool,
-    provider_select: Entity<Dropdown>,
+    /// Desktop CLIs found on the login-shell PATH; `None` while detecting.
+    installed_clis: Option<Vec<DesktopCli>>,
+    /// Ollama binary and cloud API keys found by the same detection pass.
+    pub(super) ollama_installed: bool,
+    pub(super) cloud_keys: Vec<CloudProviderKind>,
+    cli_detect_job: Option<Task<()>>,
+    /// Why the current form can't be saved yet (shown inline instead of a toast).
+    route_hint: Option<&'static str>,
+    provider_select: Entity<ProviderDropdown>,
     model_select: Entity<Dropdown>,
     effort_select: Entity<Dropdown>,
     endpoint: InputEntity,
@@ -370,13 +528,9 @@ pub(super) struct Settings {
 
 impl Settings {
     pub fn new(window: &mut Window, cx: &mut Context<Editor>) -> Self {
-        let provider_items = PROVIDERS
-            .iter()
-            .map(|(_, label)| SharedString::from(*label))
-            .collect::<Vec<_>>();
         let provider_select = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(provider_items),
+                SearchableVec::new(provider_items(None)),
                 Some(IndexPath::new(0)),
                 window,
                 cx,
@@ -400,20 +554,62 @@ impl Settings {
         let endpoint = field("Provider endpoint URL", window, cx);
         let model = field("Enter custom model name", window, cx);
 
+        let key = field("API key environment variable", window, cx);
+        // Text fields save when the user leaves them or presses Enter, so a
+        // half-typed endpoint never overwrites a working route.
+        let autosave_on_commit = |this: &mut Editor,
+                                  _: &InputEntity,
+                                  event: &InputEvent,
+                                  window: &mut Window,
+                                  cx: &mut Context<Editor>| {
+            match event {
+                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                    this.autosave_route(window, cx);
+                }
+                _ => cx.notify(),
+            }
+        };
+
         let subscriptions = vec![
-            cx.subscribe(&model, |_, _, _: &InputEvent, cx| cx.notify()),
-            cx.subscribe(&endpoint, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe_in(&model, window, autosave_on_commit),
+            cx.subscribe_in(&endpoint, window, autosave_on_commit),
+            cx.subscribe_in(&key, window, autosave_on_commit),
             cx.subscribe_in(
                 &provider_select,
                 window,
-                |this, _, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+                |this, _, event: &SelectEvent<SearchableVec<ProviderItem>>, window, cx| {
                     if let SelectEvent::Confirm(Some(label)) = event
                         && let Some((kind, _)) = PROVIDERS
                             .iter()
                             .find(|(_, candidate)| *candidate == label.as_ref())
                         && *kind != this.settings.provider
                     {
+                        if let Kind::Cli(cli) = kind
+                            && this
+                                .settings
+                                .installed_clis
+                                .as_ref()
+                                .is_some_and(|found| !found.contains(cli))
+                        {
+                            this.reselect_current_provider(window, cx);
+                            this.status.set_info(format!(
+                                "{label} is not installed. Install `{}` and reopen settings.",
+                                cli_binary(*cli)
+                            ));
+                            cx.notify();
+                            return;
+                        }
                         this.choose_provider(*kind, window, cx);
+                        this.autosave_route(window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &effort_select,
+                window,
+                |this, _, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(_)) = event {
+                        this.autosave_route(window, cx);
                     }
                 },
             ),
@@ -433,7 +629,7 @@ impl Settings {
                         } else {
                             this.settings.custom_model = false;
                         }
-                        cx.notify();
+                        this.autosave_route(window, cx);
                     }
                 },
             ),
@@ -444,6 +640,11 @@ impl Settings {
             provider: Kind::Fallback,
             enabled: false,
             custom_model: false,
+            installed_clis: None,
+            ollama_installed: false,
+            cloud_keys: Vec::new(),
+            cli_detect_job: None,
+            route_hint: None,
             provider_select,
             model_select,
             effort_select,
@@ -454,7 +655,7 @@ impl Settings {
                     .placeholder("Shared sync key (64 hex digits)")
                     .masked(true)
             }),
-            key: field("API key environment variable", window, cx),
+            key,
             _subscriptions: subscriptions,
         }
     }
@@ -465,10 +666,109 @@ impl Editor {
         self.show_settings = !self.show_settings;
         if self.show_settings {
             self.load_route(window, cx);
+            self.detect_installed_clis(false, window, cx);
         } else {
+            // Leaving the page commits a field that still has focus.
+            self.autosave_route(window, cx);
             self.schedule_proactive_suggest(window, cx);
         }
         cx.notify();
+    }
+
+    /// Desktop CLIs found so far; `None` until the first detection pass finishes.
+    pub(super) fn installed_clis(&self) -> Option<&[DesktopCli]> {
+        self.settings.installed_clis.as_deref()
+    }
+
+    /// Looks up each desktop CLI (and Ollama) on the login-shell PATH plus cloud API keys
+    /// in the background, refreshes the provider list's installed tags, then lets
+    /// first-run auto-configuration pick a route. `fresh` re-resolves PATH so tools
+    /// installed after launch are found.
+    pub(super) fn detect_installed_clis(
+        &mut self,
+        fresh: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Tests must never probe the user's real machine.
+        if cfg!(test) || self.settings.cli_detect_job.is_some() {
+            return;
+        }
+        let existing = if fresh {
+            None
+        } else {
+            self.context.exec.clone()
+        };
+        let executor = cx.background_executor().clone();
+        self.settings.cli_detect_job = Some(cx.spawn_in(window, async move |this, cx| {
+            let (exec, detected) = executor
+                .spawn(async move {
+                    let exec = existing.unwrap_or_else(|| Arc::new(SystemExec::discover()));
+                    let clis: Vec<DesktopCli> = PROVIDERS
+                        .iter()
+                        .filter_map(|(kind, _)| match kind {
+                            Kind::Cli(cli) => Some(*cli),
+                            _ => None,
+                        })
+                        .filter(|cli| exec.which(cli_binary(*cli)).is_some())
+                        .collect();
+                    let cloud_keys = [
+                        CloudProviderKind::Anthropic,
+                        CloudProviderKind::OpenAi,
+                        CloudProviderKind::Gemini,
+                    ]
+                    .into_iter()
+                    .filter(|kind| {
+                        let (_, key) = default_endpoint_and_key(Kind::Cloud(*kind));
+                        std::env::var(key).is_ok_and(|value| !value.trim().is_empty())
+                    })
+                    .collect();
+                    let detected = Detected {
+                        clis,
+                        ollama: exec.which("ollama").is_some(),
+                        cloud_keys,
+                    };
+                    (exec, detected)
+                })
+                .await;
+            let _ = this.update_in(cx, |editor, window, cx| {
+                editor.settings.cli_detect_job = None;
+                if fresh {
+                    editor.context.exec = Some(exec);
+                } else {
+                    editor.context.exec.get_or_insert(exec);
+                }
+                editor.settings.ollama_installed = detected.ollama;
+                editor.settings.cloud_keys = detected.cloud_keys.clone();
+                editor.apply_installed_clis(detected.clis.clone(), window, cx);
+                editor.on_providers_detected(&detected, window, cx);
+            });
+        }));
+    }
+
+    fn apply_installed_clis(
+        &mut self,
+        installed: Vec<DesktopCli>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = provider_items(Some(&installed));
+        self.settings.installed_clis = Some(installed);
+        self.settings.provider_select.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(items), window, cx);
+        });
+        self.reselect_current_provider(window, cx);
+        cx.notify();
+    }
+
+    fn reselect_current_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = PROVIDERS
+            .iter()
+            .position(|(candidate, _)| *candidate == self.settings.provider)
+            .map(IndexPath::new);
+        self.settings.provider_select.update(cx, |select, cx| {
+            select.set_selected_index(selected, window, cx);
+        });
     }
 
     fn sync_model_select(
@@ -570,7 +870,7 @@ impl Editor {
         )
     }
 
-    fn load_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn load_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let config = &self.state.settings;
         let route = match self.settings.task {
             Some(task) => config.routes.get(&task),
@@ -626,6 +926,7 @@ impl Editor {
         };
         self.settings.provider = kind;
         self.settings.enabled = enabled;
+        self.settings.route_hint = None;
         let provider_index = PROVIDERS
             .iter()
             .position(|(candidate, _)| *candidate == kind)
@@ -654,21 +955,7 @@ impl Editor {
     fn choose_provider(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.provider = kind;
         self.settings.enabled = false;
-        let (endpoint, key) = match kind {
-            Kind::Cloud(CloudProviderKind::OpenAi) => (
-                "https://api.openai.com/v1/chat/completions",
-                "OPENAI_API_KEY",
-            ),
-            Kind::Cloud(CloudProviderKind::Anthropic) => {
-                ("https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY")
-            }
-            Kind::Cloud(CloudProviderKind::Gemini) => (
-                "https://generativelanguage.googleapis.com/v1beta",
-                "GEMINI_API_KEY",
-            ),
-            Kind::Ollama => ("http://localhost:11434", ""),
-            _ => ("", ""),
-        };
+        let (endpoint, key) = default_endpoint_and_key(kind);
         self.settings
             .endpoint
             .update(cx, |input, cx| input.set_value(endpoint, window, cx));
@@ -682,7 +969,9 @@ impl Editor {
         cx.notify();
     }
 
-    fn save_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Persists the route shown in the form as soon as it is complete. Incomplete
+    /// input is left unsaved and explained inline; unchanged input is a no-op.
+    fn autosave_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.selected_model(cx);
         let form = &self.settings;
         let endpoint = form.endpoint.read(cx).value().trim().to_string();
@@ -718,14 +1007,24 @@ impl Editor {
                 model: (!model.is_empty() && model != "default").then_some(model),
                 extra_args: self.selected_effort(cx).to_extra_args(cli),
             }),
-            _ => {
-                self.status.set_error("Enter a valid endpoint, model, and API key environment variable where required.");
+            Kind::Cloud(_) => {
+                self.settings.route_hint = Some(
+                    "Not saved yet: enter an https:// endpoint, a model, and an API key environment variable.",
+                );
+                cx.notify();
+                return;
+            }
+            Kind::Ollama => {
+                self.settings.route_hint =
+                    Some("Not saved yet: enter an http(s):// endpoint and a model.");
                 cx.notify();
                 return;
             }
         };
+        let task = form.task;
+        self.settings.route_hint = None;
         let mut config = self.state.settings.clone();
-        match (form.task, route) {
+        match (task, route) {
             (None, route) => config.default_provider = route,
             (Some(task), Some(route)) => {
                 config.routes.insert(task, route);
@@ -734,13 +1033,20 @@ impl Editor {
                 config.routes.remove(&task);
             }
         }
+        if config == self.state.settings {
+            cx.notify();
+            return;
+        }
         if report(
             &mut self.status,
             self.state.save_settings(config),
-            "Routing saved locally",
+            "Routing saved",
         )
         .is_some()
         {
+            if task.is_none() {
+                self.mark_provider_chosen();
+            }
             self.last_suggested = None;
             self.schedule_proactive_suggest(window, cx);
         }
@@ -1115,23 +1421,29 @@ impl Editor {
                             Checkbox::new("ollama-opt-in")
                                 .label("Enable Ollama")
                                 .checked(form.enabled)
-                                .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                                .on_click(cx.listener(|this, enabled: &bool, window, cx| {
                                     this.settings.enabled = *enabled;
-                                    cx.notify();
+                                    this.autosave_route(window, cx);
                                 })),
                         )
                     })
+                    .when_some(form.route_hint, |section, hint| {
+                        section.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme::danger())
+                                .child(hint),
+                        )
+                    })
                     .child(
-                        div().flex().items_center().pt_1().child(
-                            Button::new("save-route")
-                                .label("Save route")
-                                .primary()
-                                .rounded(px(theme::RADIUS_MD))
-                                .small()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.save_route(window, cx)
-                                })),
-                        ),
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme::ink_subtle())
+                            .child("Changes save automatically. CLI providers must be installed on this Mac to be selected."),
                     ),
             )
             // Section 2: Code Execution
@@ -1262,7 +1574,10 @@ fn labeled_field(label: &'static str, input: &InputEntity) -> gpui::Div {
         .child(Input::new(input).small())
 }
 
-fn labeled_select(label: &'static str, select: &Entity<Dropdown>) -> gpui::Div {
+fn labeled_select<T>(label: &'static str, select: &Entity<SelectState<T>>) -> gpui::Div
+where
+    T: gpui_component::select::SelectDelegate + 'static,
+{
     div()
         .w_full()
         .min_w_0()

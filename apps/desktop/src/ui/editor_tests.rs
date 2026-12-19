@@ -708,3 +708,101 @@ fn slash_image_is_offered_under_spanish_and_english_names(cx: &mut TestAppContex
         );
     }
 }
+
+/// Lines of every unfocused text block, as (block index, line count) from the last frame.
+fn rendered_line_counts(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<(usize, f32)> {
+    editor.read_with(cx, |editor, _| {
+        let layouts = editor.blocks.text_layouts.borrow();
+        editor
+            .blocks
+            .doc
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| Some((index, layouts.get(&block.id)?)))
+            .flat_map(|(index, lines)| {
+                lines.iter().map(move |(_, layout, _)| {
+                    (index, layout.bounds().size.height / layout.line_height())
+                })
+            })
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn a_calculation_pill_never_squeezes_its_line_into_a_column(cx: &mut TestAppContext) {
+    use notes_domain::{CompiledInlineCalc, InlineCalcKind, ProactiveAnalysis};
+    let markdown = "Costos fijos\nServidor: 120\nDominio: 15\nMonitoreo: 35";
+    let (editor, cx, _) = setup(cx, &[markdown]);
+    focus_block(&editor, cx, 1, 0);
+    editor.update(cx, |editor, cx| {
+        let markdown = editor.state.note.as_ref().unwrap().markdown.clone();
+        editor.install_analysis(
+            &markdown,
+            ProactiveAnalysis {
+                inline_calcs: vec![CompiledInlineCalc {
+                    line: 0,
+                    kind: InlineCalcKind::Equality,
+                    formula: "120 + 15 + 35".into(),
+                    display: "170".into(),
+                    value: Some(170.0),
+                    extraction_rules: vec![],
+                    expr: None,
+                }],
+                suggestions: vec![],
+            },
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let counts = rendered_line_counts(&editor, cx);
+    assert!(!counts.is_empty());
+    for (index, lines) in counts {
+        assert!(lines <= 1.0, "block {index} wrapped into {lines} lines");
+    }
+    // The section sum leaves the "Costos fijos" label for its last addend and sits right after
+    // that text instead of at the far edge of the line.
+    assert!(cx.debug_bounds("calc-pill-0").is_none());
+    let pill = cx
+        .debug_bounds("calc-pill-3")
+        .expect("pill on 'Monitoreo: 35'");
+    let text = editor.read_with(cx, |editor, _| {
+        let id = editor.blocks.doc.blocks[3].id;
+        editor.blocks.text_layouts.borrow()[&id][0].1.bounds()
+    });
+    let gap = pill.origin.x - text.right();
+    assert!(
+        gap >= gpui::px(0.) && gap < gpui::px(24.),
+        "pill is {gap:?} from its text"
+    );
+    assert!(pill.origin.y < text.bottom(), "pill dropped below its line");
+    let row = |cx: &mut VisualTestContext, index| cx.debug_bounds(index).unwrap().size.height;
+    assert_eq!(
+        row(cx, "block-row-3"),
+        row(cx, "block-row-2"),
+        "the pill makes its row taller"
+    );
+}
+
+#[gpui::test]
+fn a_long_annotated_line_still_wraps_inside_the_editor(cx: &mut TestAppContext) {
+    let long = format!("{} 2 + 3 =", "palabra ".repeat(60));
+    let markdown = format!("Intro\n{long}");
+    let (editor, cx, _) = setup(cx, &[&markdown]);
+    focus_block(&editor, cx, 0, 0);
+    editor.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let (lines, layout_width) = editor.read_with(cx, |editor, _| {
+        let id = editor.blocks.doc.blocks[1].id;
+        let layouts = editor.blocks.text_layouts.borrow();
+        let (_, layout, _) = &layouts[&id][0];
+        let bounds = layout.bounds();
+        (bounds.size.height / layout.line_height(), bounds.size.width)
+    });
+    let viewport = cx.update(|window, _| window.viewport_size().width);
+    assert!(lines > 1.0, "long line did not wrap ({lines} lines)");
+    assert!(
+        layout_width < viewport,
+        "{layout_width:?} overflows {viewport:?}"
+    );
+}

@@ -14,7 +14,9 @@ mod image_block;
 mod inline;
 mod live;
 mod navigation;
+mod number_format;
 mod palette;
+mod provider_picker;
 mod settings;
 mod sidebar;
 mod status;
@@ -47,6 +49,7 @@ use notes_domain::{
     ProviderConfig, Suggestion, TaskCategory, ViewSpec, ViewSpecId,
 };
 use notes_storage::NoteCandidate;
+use theme::SingleLine as _;
 
 use crate::app_state::{
     AnnotationRow, Desktop, InlineCalcSnapshot, Result, block_annotations, capture_line_snapshots,
@@ -173,6 +176,8 @@ pub struct Editor {
     palette_input: InputEntity,
     nav: navigation::NavHistory,
     trash_open: bool,
+    /// Sidebar model picker and the provider setup guide.
+    picker: provider_picker::PickerState,
     /// Local-tool context engine: entities, facts, claims, tool badges and the bell.
     context: context::ContextState,
     /// Horizontal padding of the writing surface, derived from the available width.
@@ -347,6 +352,7 @@ impl Editor {
             palette_input,
             nav: navigation::NavHistory::default(),
             trash_open: false,
+            picker: Default::default(),
             context: Default::default(),
             content_pad_x: EDITOR_PAD_X,
             focus_handle: cx.focus_handle(),
@@ -369,6 +375,8 @@ impl Editor {
                 }
             }));
         editor.init_context(window, cx);
+        // Finds installed AI providers; with nothing configured yet it picks one.
+        editor.detect_installed_clis(false, window, cx);
         editor.reveal_active_ancestors();
         editor.load_editor(window, cx);
         editor.focus_note_start(window, cx);
@@ -1222,7 +1230,7 @@ impl Editor {
                                 .py_0p5()
                                 .text_xs()
                                 .font_medium()
-                                .truncate()
+                                .single_line()
                                 .child(message),
                         )
                     }),
@@ -1353,7 +1361,7 @@ impl Editor {
                         .min_w_0()
                         .text_xs()
                         .text_color(theme::danger())
-                        .truncate()
+                        .single_line()
                         .child(err_message),
                 )
                 .child(
@@ -1485,6 +1493,7 @@ impl Render for Editor {
         let bell_panel = self.render_bell_panel(drawer_w + 12.0, cx);
         let palette = self.render_palette(cx);
         let trash = self.render_trash(cx);
+        let provider_guide = self.render_provider_guide(cx);
         let root = div()
             .id("dendrite-root")
             .key_context("Dendrite")
@@ -1503,6 +1512,14 @@ impl Render for Editor {
                 if this.palette.is_some() {
                     cx.stop_propagation();
                     this.close_palette(window, cx);
+                } else if this.picker.guide.is_some() {
+                    cx.stop_propagation();
+                    this.picker.guide = None;
+                    cx.notify();
+                } else if this.picker.open {
+                    cx.stop_propagation();
+                    this.close_model_picker();
+                    cx.notify();
                 } else if this.context.bell_open {
                     cx.stop_propagation();
                     this.context.bell_open = false;
@@ -1545,6 +1562,7 @@ impl Render for Editor {
             .when_some(bell_panel, |root, panel| root.child(panel))
             .when_some(context_menu, |root, menu| root.child(menu))
             .when_some(trash, |root, trash| root.child(trash))
+            .when_some(provider_guide, |root, guide| root.child(guide))
             .when_some(palette, |root, palette| root.child(palette))
     }
 }

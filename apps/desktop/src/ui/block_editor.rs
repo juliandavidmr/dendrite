@@ -471,6 +471,14 @@ pub(super) struct BlockEditorState {
     pub slash_scroll: gpui::ScrollHandle,
     /// Window origin of the focused block's text, for popovers anchored at the caret.
     pub active_input_origin: std::rc::Rc<Cell<Point<Pixels>>>,
+    /// Width of the focused block's text from the last frame, to tell whether a result pill
+    /// still fits after the last character.
+    pub active_input_width: std::rc::Rc<Cell<Pixels>>,
+    /// Frames left to re-render after that width changed: the input re-wraps a frame or two
+    /// later, and pills placed from its old layout would sit mid-text until then.
+    pub active_input_settle: std::rc::Rc<Cell<u8>>,
+    /// Width of each unfocused annotated block from the last frame (same purpose).
+    pub annotated_widths: std::rc::Rc<RefCell<std::collections::HashMap<BlockId, Pixels>>>,
     /// Placeholder currently set on the shared input (it depends on the block type).
     pub input_placeholder: &'static str,
     /// Decoded image handles by asset hash (`None` = missing or unreadable asset).
@@ -520,6 +528,9 @@ impl BlockEditorState {
             slash_dismissed: None,
             slash_scroll: gpui::ScrollHandle::new(),
             active_input_origin: std::rc::Rc::new(Cell::new(Point::default())),
+            active_input_width: std::rc::Rc::new(Cell::new(px(0.))),
+            active_input_settle: std::rc::Rc::default(),
+            annotated_widths: std::rc::Rc::default(),
             input_placeholder: "",
             images: std::collections::HashMap::new(),
             image_resize: None,
@@ -821,6 +832,93 @@ fn styled_text_for_runs(
     }
 
     StyledText::new(full).with_highlights(highlights)
+}
+
+const CALC_PILL_HEIGHT: f32 = 22.0;
+/// Space between a line's last character and its result pill.
+const CALC_PILL_GAP: f32 = 8.0;
+
+/// gpui-component's input wraps text 10px short of its width; unfocused text keeps the same
+/// margin so a block does not re-wrap the moment it is clicked.
+const INPUT_RIGHT_MARGIN: f32 = 10.0;
+
+/// Room for rounding so a line measured to fit never wraps its last word.
+const NATURAL_WIDTH_SLACK: f32 = 2.0;
+
+/// `runs` as one string plus gpui runs carrying the weight and slant they are rendered with,
+/// so measurements wrap exactly where the painted text does.
+fn shaping_runs(runs: &[TextRun], bold: bool, italic: bool) -> (SharedString, Vec<gpui::TextRun>) {
+    let mut text = String::new();
+    let mut shaped = Vec::with_capacity(runs.len());
+    for run in runs.iter().filter(|run| !run.text.is_empty()) {
+        text.push_str(&run.text);
+        let mut font = gpui::font(theme::FONT_SANS);
+        if bold || run.marks.bold {
+            font.weight = FontWeight::BOLD;
+        }
+        if italic || run.marks.italic {
+            font.style = FontStyle::Italic;
+        }
+        shaped.push(gpui::TextRun {
+            len: run.text.len(),
+            font,
+            color: theme::ink(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    (text.into(), shaped)
+}
+
+/// Unwrapped width of one line of `runs`.
+fn natural_line_width(
+    runs: &[TextRun],
+    font_size: Pixels,
+    bold: bool,
+    italic: bool,
+    window: &mut Window,
+) -> Pixels {
+    let (text, shaped) = shaping_runs(runs, bold, italic);
+    if text.is_empty() {
+        return px(0.);
+    }
+    window
+        .text_system()
+        .shape_line(text, font_size, &shaped, None)
+        .width
+}
+
+/// Where one line of `runs` ends once wrapped `wrap_width` wide: the trailing edge of its
+/// last character, relative to the text's top-left corner.
+fn wrapped_line_end(
+    runs: &[TextRun],
+    font_size: Pixels,
+    line_height: Pixels,
+    bold: bool,
+    italic: bool,
+    wrap_width: Pixels,
+    window: &mut Window,
+) -> Option<Point<Pixels>> {
+    let (text, shaped) = shaping_runs(runs, bold, italic);
+    let len = text.len();
+    if len == 0 {
+        return None;
+    }
+    let lines = window
+        .text_system()
+        .shape_text(text, font_size, &shaped, Some(wrap_width), None)
+        .ok()?;
+    lines.first()?.position_for_index(len, line_height)
+}
+
+/// Widest a revealed formula gets inside its pill before it is truncated.
+const CALC_PILL_EXPRESSION_MAX: f32 = 360.0;
+
+/// What a result pill shows: its label and, once revealed, the formula behind it.
+struct PillParts {
+    label: String,
+    expression: Option<SharedString>,
 }
 
 /// The link target of the run containing byte `offset`, if that run is a link.
@@ -3404,6 +3502,7 @@ impl Editor {
         div()
             .id(block_id.0)
             .group("block-row")
+            .debug_selector(move || format!("block-row-{index}"))
             .w_full()
             .min_w_0()
             .when(index > 0 && !compact, |row| row.mt_1())
@@ -3456,28 +3555,76 @@ impl Editor {
             .into_any_element()
     }
 
-    fn render_calculation_pill(&self, row: &AnnotationRow, cx: &mut Context<Self>) -> AnyElement {
-        let line = row.line;
+    fn pill_parts(&self, row: &AnnotationRow) -> PillParts {
+        // Only the result by default; clicking the pill reveals the formula behind it (the
+        // tooltip shows it too). Next to its formula a result always reads "a + b = c", even
+        // when the line itself already ends in "=".
+        let is_inspected = self.inspected_annotation == Some(row.line);
+        let show_expression = !row.is_loading && !row.expression.is_empty() && is_inspected;
         let label = super::format_annotation_label(
             row.kind,
-            &row.display,
-            row.ends_with_equals,
+            &super::number_format::localize(&row.display),
+            row.ends_with_equals && !show_expression,
             row.is_loading,
         );
-        let expression = SharedString::from(row.expression.clone());
-        let tooltip = expression.clone();
-        let is_inspected = self.inspected_annotation == Some(line);
-        let show_expression =
-            !row.is_loading && !expression.is_empty() && (row.is_ai || is_inspected);
+        PillParts {
+            label,
+            expression: show_expression.then(|| row.expression.clone().into()),
+        }
+    }
+
+    /// Rendered width of the pills for `rows`, gaps included, to decide where they fit.
+    fn calc_pills_width(&self, rows: &[&AnnotationRow], window: &mut Window) -> Pixels {
+        let size = window.rem_size() * 0.75; // text_xs
+        let measure = |text: SharedString, weight: FontWeight, window: &mut Window| {
+            let mut font = gpui::font(theme::FONT_SANS);
+            font.weight = weight;
+            let run = gpui::TextRun {
+                len: text.len(),
+                font,
+                color: theme::ink(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window
+                .text_system()
+                .shape_line(text, size, &[run], None)
+                .width
+        };
+        let mut total = px(0.);
+        for (index, row) in rows.iter().enumerate() {
+            let parts = self.pill_parts(row);
+            // px_2 on both sides plus the 1px border.
+            total += px(18.) + measure(parts.label.into(), FontWeight::MEDIUM, window);
+            if let Some(expression) = parts.expression {
+                total += measure(expression, FontWeight::NORMAL, window)
+                    .min(px(CALC_PILL_EXPRESSION_MAX))
+                    + px(4.);
+            }
+            if index > 0 {
+                total += px(4.);
+            }
+        }
+        total
+    }
+
+    fn render_calculation_pill(&self, row: &AnnotationRow, cx: &mut Context<Self>) -> AnyElement {
+        let line = row.line;
+        let PillParts { label, expression } = self.pill_parts(row);
+        let tooltip = SharedString::from(row.expression.clone());
         let is_loading = row.is_loading;
         div()
             .id(("block-ann", line))
+            .debug_selector(move || format!("calc-pill-{line}"))
             .flex()
             .items_center()
             .gap_1()
             .max_w_full()
+            .min_w_0()
+            // Shorter than a body line (24px) so a result never makes its row taller.
+            .h(px(CALC_PILL_HEIGHT))
             .px_2()
-            .py_0p5()
             .rounded(px(theme::RADIUS_PILL))
             .bg(if row.is_error {
                 theme::tint_danger()
@@ -3504,11 +3651,11 @@ impl Editor {
                         cx.notify();
                     }))
             })
-            .when(show_expression, |pill| {
+            .when_some(expression, |pill, expression| {
                 pill.child(
                     div()
                         .min_w_0()
-                        .max_w(px(if is_inspected { 360. } else { 190. }))
+                        .max_w(px(CALC_PILL_EXPRESSION_MAX))
                         .truncate()
                         .font_normal()
                         .child(expression),
@@ -3527,7 +3674,10 @@ impl Editor {
         placeholder: &str,
         bold: bool,
         italic: bool,
+        font_size: Pixels,
+        line_height: Pixels,
         annotations: &[BlockAnnotation],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut layouts = self.blocks.text_layouts.borrow_mut();
@@ -3535,7 +3685,11 @@ impl Editor {
             let text = styled_text_for_runs(runs, color, placeholder, bold, italic);
             let empty = runs.iter().all(|run| run.text.is_empty());
             layouts.insert(block_id, vec![(0, text.layout().clone(), empty)]);
-            return text.into_any_element();
+            return div()
+                .w_full()
+                .pr(px(INPUT_RIGHT_MARGIN))
+                .child(text)
+                .into_any_element();
         }
         let mut line_layouts = Vec::new();
 
@@ -3566,23 +3720,112 @@ impl Editor {
             .collect();
         layouts.insert(block_id, line_layouts);
         drop(layouts);
+
+        // Text width from the last frame (unknown on the first one: the pill then simply
+        // drops below a wrapped line until the width arrives).
+        let wrap_width = self
+            .blocks
+            .annotated_widths
+            .borrow()
+            .get(&block_id)
+            .map(|width| *width - px(INPUT_RIGHT_MARGIN));
+        let widths = self.blocks.annotated_widths.clone();
+        let editor = cx.entity().downgrade();
+        let probe = gpui::canvas(
+            move |bounds, _, cx| {
+                let previous = widths.borrow_mut().insert(block_id, bounds.size.width);
+                if previous != Some(bounds.size.width) {
+                    let editor = editor.clone();
+                    cx.defer(move |cx| {
+                        editor.update(cx, |_, cx| cx.notify()).ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let mut rows = Vec::with_capacity(texts.len());
+        for (index, (text, line)) in texts.into_iter().zip(&lines).enumerate() {
+            let line_rows: Vec<&AnnotationRow> = annotations
+                .iter()
+                .filter(|(local_line, _)| *local_line == index)
+                .map(|(_, row)| row)
+                .collect();
+            if line_rows.is_empty() {
+                rows.push(div().w_full().child(text).into_any_element());
+                continue;
+            }
+            let mut pills = || {
+                line_rows
+                    .iter()
+                    .map(|row| self.render_calculation_pill(row, cx))
+                    .collect::<Vec<_>>()
+            };
+            let natural = natural_line_width(line, font_size, bold, italic, window);
+            let room = self.calc_pills_width(&line_rows, window) + px(CALC_PILL_GAP);
+            // A wrapped line whose last visual line still has room: the pill follows that
+            // last character, like it does on a single line.
+            let wrapped_end = wrap_width
+                .filter(|width| natural > *width)
+                .and_then(|width| {
+                    wrapped_line_end(line, font_size, line_height, bold, italic, width, window)
+                        .filter(|end| end.x + room <= width)
+                });
+            if let Some(end) = wrapped_end {
+                rows.push(
+                    div()
+                        .w_full()
+                        .relative()
+                        .child(text)
+                        .child(
+                            div()
+                                .absolute()
+                                .left(end.x + px(CALC_PILL_GAP))
+                                .top(end.y)
+                                .h(line_height)
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .children(pills()),
+                        )
+                        .into_any_element(),
+                );
+                continue;
+            }
+            // Otherwise a wrapping row: the text grows up to its natural width (so the pill
+            // sits right after it) and shrinks to the row when longer, wrapping inside; the
+            // pill drops below when it no longer fits. Growing gives the text a definite
+            // width — a shrink-only text item can be laid out at ~0px, one glyph per line.
+            rows.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(CALC_PILL_GAP))
+                    .child(
+                        div()
+                            .flex_auto()
+                            .min_w_0()
+                            .max_w(natural + px(NATURAL_WIDTH_SLACK))
+                            .child(text),
+                    )
+                    .children(pills())
+                    .into_any_element(),
+            );
+        }
         div()
             .w_full()
+            .relative()
+            .pr(px(INPUT_RIGHT_MARGIN))
             .flex()
             .flex_col()
-            .children(texts.into_iter().enumerate().map(|(index, text)| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().min_w_0().child(text))
-                    .children(
-                        annotations
-                            .iter()
-                            .filter(|(local_line, _)| *local_line == index)
-                            .map(|(_, row)| self.render_calculation_pill(row, cx)),
-                    )
-            }))
+            .child(probe)
+            .children(rows)
             .into_any_element()
     }
 
@@ -3648,7 +3891,10 @@ impl Editor {
                             " ",
                             false,
                             false,
+                            px(theme::TEXT_BODY),
+                            px(theme::LINE_HEIGHT_BODY),
                             annotations,
+                            window,
                             cx,
                         ))
                         .into_any_element()
@@ -3706,7 +3952,10 @@ impl Editor {
                                 },
                                 true,
                                 false,
+                                size,
+                                lh,
                                 annotations,
+                                window,
                                 cx,
                             ))
                             .into_any_element()
@@ -3748,7 +3997,10 @@ impl Editor {
                             " ",
                             false,
                             false,
+                            px(theme::TEXT_BODY),
+                            px(theme::LINE_HEIGHT_BODY),
                             annotations,
+                            window,
                             cx,
                         ))
                         .into_any_element()
@@ -3807,7 +4059,10 @@ impl Editor {
                             " ",
                             false,
                             false,
+                            px(theme::TEXT_BODY),
+                            px(theme::LINE_HEIGHT_BODY),
                             annotations,
+                            window,
                             cx,
                         ))
                         .into_any_element()
@@ -3882,7 +4137,10 @@ impl Editor {
                             " ",
                             false,
                             false,
+                            px(theme::TEXT_BODY),
+                            px(theme::LINE_HEIGHT_BODY),
                             annotations,
+                            window,
                             cx,
                         ))
                         .into_any_element()
@@ -3958,7 +4216,10 @@ impl Editor {
                                 " ",
                                 false,
                                 false,
+                                px(theme::TEXT_BODY),
+                                px(theme::LINE_HEIGHT_BODY),
                                 annotations,
+                                window,
                                 cx,
                             ))
                             .into_any_element()
@@ -4008,7 +4269,10 @@ impl Editor {
                                 " ",
                                 false,
                                 false,
+                                px(theme::TEXT_BODY),
+                                px(theme::LINE_HEIGHT_BODY),
                                 annotations,
+                                window,
                                 cx,
                             ))
                             .into_any_element()
@@ -4262,11 +4526,12 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let positions = if annotations.is_empty() {
+        let positions: Vec<(Bounds<Pixels>, &AnnotationRow, bool)> = if annotations.is_empty() {
             Vec::new()
         } else {
             self.blocks.active_input.update(cx, |input, cx| {
                 let text = input.value();
+                let last_line = text.matches('\n').count();
                 annotations
                     .iter()
                     .filter_map(|(line, row)| {
@@ -4274,12 +4539,33 @@ impl Editor {
                         let utf16 = input.text().offset_to_offset_utf16(byte);
                         let bounds =
                             input.bounds_for_range(utf16..utf16, Bounds::default(), window, cx)?;
-                        (bounds.origin.x > px(0.) && bounds.origin.y >= px(0.))
-                            .then_some((bounds, row))
+                        (bounds.origin.x > px(0.) && bounds.origin.y >= px(0.)).then_some((
+                            bounds,
+                            row,
+                            *line == last_line,
+                        ))
                     })
                     .collect()
             })
         };
+        // Same rule as unfocused text: the pill follows the line's last character while it
+        // fits; on the block's last line it otherwise drops below instead of being clipped.
+        let wrap_width = self.blocks.active_input_width.get() - px(INPUT_RIGHT_MARGIN);
+        let placements: Vec<(Point<Pixels>, Pixels, &AnnotationRow)> = positions
+            .into_iter()
+            .map(|(bounds, row, is_last_line)| {
+                let room = self.calc_pills_width(&[row], window) + px(CALC_PILL_GAP);
+                let fits = wrap_width <= px(0.) || bounds.origin.x + room <= wrap_width;
+                if fits || !is_last_line {
+                    let at = point(bounds.origin.x + px(CALC_PILL_GAP), bounds.origin.y);
+                    (at, bounds.size.height, row)
+                } else {
+                    let at = point(px(0.), bounds.origin.y + bounds.size.height);
+                    (at, px(CALC_PILL_HEIGHT), row)
+                }
+            })
+            .collect();
+        let pill_below = placements.iter().any(|(at, _, _)| at.x == px(0.));
         let floating_format_bar = self.render_inline_format_toolbar(window, cx);
         let caret_menu = self
             .render_slash_menu(cx)
@@ -4290,13 +4576,30 @@ impl Editor {
                     .map(|menu| (menu, 8.0 + count * 32.0))
             })
             .and_then(|(menu, height)| self.caret_popover(menu, height, window, cx));
+        let settle = self.blocks.active_input_settle.clone();
+        if settle.get() > 0 {
+            settle.set(settle.get() - 1);
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
         let origin = self.blocks.active_input_origin.clone();
+        let width = self.blocks.active_input_width.clone();
+        let editor = cx.entity().downgrade();
         div()
             .w_full()
             .relative()
+            .when(pill_below, |input| input.pb(px(CALC_PILL_HEIGHT)))
             .child(
                 gpui::canvas(
-                    move |bounds, _, _| origin.set(bounds.origin),
+                    move |bounds, _, cx| {
+                        origin.set(bounds.origin);
+                        if width.replace(bounds.size.width) != bounds.size.width {
+                            settle.set(3);
+                            let editor = editor.clone();
+                            cx.defer(move |cx| {
+                                editor.update(cx, |_, cx| cx.notify()).ok();
+                            });
+                        }
+                    },
                     |_, _, _, _| {},
                 )
                 .absolute()
@@ -4428,13 +4731,13 @@ impl Editor {
             )
             .when_some(floating_format_bar, |container, bar| container.child(bar))
             .when_some(caret_menu, |container, menu| container.child(menu))
-            .children(positions.into_iter().map(|(bounds, row)| {
+            .children(placements.into_iter().map(|(at, height, row)| {
                 div()
                     .absolute()
-                    .left(bounds.origin.x + px(8.))
+                    .left(at.x)
                     .right_0()
-                    .top(bounds.origin.y)
-                    .h(bounds.size.height)
+                    .top(at.y)
+                    .h(height)
                     .flex()
                     .items_center()
                     .overflow_hidden()

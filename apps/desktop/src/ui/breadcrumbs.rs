@@ -2,7 +2,7 @@
 
 use gpui::{Context, MouseButton, SharedString, div, prelude::*, px};
 
-use super::{Editor, theme};
+use super::{Editor, theme, theme::SingleLine as _};
 use crate::app_state::Crumb;
 
 impl Editor {
@@ -89,7 +89,7 @@ impl Editor {
                                             .rounded(px(theme::RADIUS_SM))
                                             .min_w_0()
                                             .max_w(px(220.))
-                                            .truncate()
+                                            .single_line()
                                             .text_size(px(theme::TEXT_UI_SMALL))
                                             .text_color(if current {
                                                 theme::ink()

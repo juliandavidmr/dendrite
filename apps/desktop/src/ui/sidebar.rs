@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use super::theme::SingleLine as _;
+
 use gpui::{
     Context, CursorStyle, EmptyView, MouseButton, Render, SharedString, Window, WindowControlArea,
     div, prelude::*, px,
@@ -116,7 +118,7 @@ pub(super) fn build_sidebar_rows(
             .filter(|h| matched_ids.is_none_or(|ids| ids.contains(&h.id)))
             .map(|h| SidebarRow::Note {
                 id: h.id,
-                title: h.title.clone(),
+                title: crate::app_state::plain_inline(&h.title),
                 preview: preview_for(h.id),
                 depth: 0,
                 expanded: false,
@@ -215,7 +217,7 @@ pub(super) fn build_sidebar_rows(
                 let expanded = expanded_notes.contains(&id);
                 rows.push(SidebarRow::Note {
                     id,
-                    title: note.title.clone(),
+                    title: crate::app_state::plain_inline(&note.title),
                     preview: preview_for(id),
                     depth,
                     expanded,
@@ -306,7 +308,22 @@ impl Editor {
             None => None,
         };
 
-        let routing_status = settings::routing_status_text(&self.state.settings);
+        let routing_status = if self.provider_configured() {
+            settings::routing_status_text(&self.state.settings)
+        } else {
+            "Choose an AI model".to_owned()
+        };
+        let picker_open = self.picker.open;
+        let model_picker = if picker_open {
+            Some(self.render_model_picker(cx))
+        } else {
+            None
+        };
+        let ai_nudge = if self.needs_provider_setup() {
+            Some(self.render_ai_nudge(cx).into_any_element())
+        } else {
+            None
+        };
         let fast_mode = self.state.settings.fast_mode;
 
         div()
@@ -677,6 +694,7 @@ impl Editor {
                             .flex()
                             .flex_col()
                             .gap_1()
+                            .when_some(ai_nudge, |bar, nudge| bar.child(nudge))
                             .when_some(
                                 self.status.visible_info(std::time::Instant::now()),
                                 |bar, info| {
@@ -695,8 +713,13 @@ impl Editor {
                             // The tooltip exposes the full text when the summary is truncated.
                             .child(
                                 div()
+                                    .relative()
                                     .flex()
                                     .items_center()
+                                    // Anchor for the picker: it opens upward from the row's top-left.
+                                    .when_some(model_picker, |row, picker| {
+                                        row.child(div().absolute().top_0().left_0().child(picker))
+                                    })
                                     .child({
                                         let routing_full = routing_status.clone();
                                         div()
@@ -706,10 +729,11 @@ impl Editor {
                                             .cursor_pointer()
                                             .rounded(px(theme::RADIUS_MD))
                                             .hover(|row| row.bg(theme::sidebar_hover()))
+                                            .when(picker_open, |row| {
+                                                row.bg(theme::sidebar_active())
+                                            })
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                if !this.show_settings {
-                                                    this.toggle_settings(window, cx);
-                                                }
+                                                this.toggle_model_picker(window, cx);
                                             }))
                                             .flex()
                                             .items_center()
@@ -1155,8 +1179,7 @@ impl Editor {
                     .text_size(px(13.))
                     .when(active, |t| t.font_medium().text_color(theme::ink()))
                     .when(!active, |t| t.text_color(theme::ink_secondary()))
-                    .whitespace_nowrap()
-                    .truncate()
+                    .single_line()
                     .child(title),
             )
             .when_some(badge, |row, text| {

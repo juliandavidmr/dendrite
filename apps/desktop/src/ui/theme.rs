@@ -485,3 +485,14 @@ pub fn install(cx: &mut App) {
     colors.title_bar_border = border_subtle();
     colors.scrollbar_thumb_hover = ink_muted();
 }
+
+/// One line of text that ends in "…" when it does not fit. gpui's `truncate()` turns wrapping
+/// off, and an unwrapped text keeps the size of its first measurement, so it can clip at the
+/// edge without an ellipsis; clamping a wrapping line truncates at the final width instead.
+pub trait SingleLine: gpui::Styled + Sized {
+    fn single_line(self) -> Self {
+        self.text_ellipsis().line_clamp(1)
+    }
+}
+
+impl<T: gpui::Styled> SingleLine for T {}
