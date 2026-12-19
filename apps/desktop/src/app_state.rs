@@ -639,6 +639,7 @@ impl Desktop {
         )
     }
 
+    #[cfg(test)]
     pub fn evaluated_preview(
         &self,
         markdown: &str,
@@ -696,6 +697,7 @@ impl Desktop {
         Ok(evaluate_view(spec, &ctx)?)
     }
 
+    #[cfg(test)]
     pub fn evaluated(&self) -> Result<EvaluatedView> {
         self.evaluate(self.view.as_ref().ok_or("No active Derived View")?)
     }

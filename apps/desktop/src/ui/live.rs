@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+};
 
 use gpui::{Context, EntityInputHandler, Window};
 use notes_domain::{ControlValue, NoteId, ViewSpecId};
@@ -39,7 +42,7 @@ struct EvalCache {
     markdown: String,
     preview_controls: BTreeMap<String, ControlValue>,
     view_controls: BTreeMap<String, ControlValue>,
-    filters: BTreeMap<String, String>,
+    filters: HashMap<String, String>,
     result: std::result::Result<EvaluatedView, String>,
 }
 

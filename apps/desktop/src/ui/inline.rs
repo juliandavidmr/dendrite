@@ -7,7 +7,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
 };
 
-use notes_domain::{ViewPrimitive, ViewSpec};
+use notes_domain::ViewPrimitive;
 
 use super::{EDITOR_PAD_X, EDITOR_PAD_Y, Editor, PositionedAnnotation, derived, live, theme};
 
@@ -25,7 +25,7 @@ pub(super) enum ViewVisibility {
     Hidden,
 }
 
-pub(super) fn default_placement(spec: &ViewSpec) -> ViewPlacement {
+pub(super) fn default_placement(primitive: &ViewPrimitive) -> ViewPlacement {
     fn inspect(primitive: &ViewPrimitive) -> (bool, usize) {
         match primitive {
             ViewPrimitive::Table { .. }
@@ -41,7 +41,7 @@ pub(super) fn default_placement(spec: &ViewSpec) -> ViewPlacement {
         }
     }
 
-    let (dense, leaf_count) = inspect(&spec.primitive);
+    let (dense, leaf_count) = inspect(primitive);
     if dense || leaf_count >= 5 {
         ViewPlacement::Drawer
     } else {
@@ -53,7 +53,7 @@ impl Editor {
     pub(super) fn effective_view_placement(&self) -> Option<ViewPlacement> {
         self.state.view.as_ref().map(|spec| {
             self.view_placement_override
-                .unwrap_or_else(|| default_placement(spec))
+                .unwrap_or_else(|| default_placement(&spec.primitive))
         })
     }
 
@@ -333,36 +333,13 @@ fn small_button(id: &'static str, label: &'static str) -> Button {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use notes_domain::{
-        ChartKind, DriftSignature, Expr, LayoutDirection, NoteId, ViewPrimitive, ViewSpec,
-        ViewSpecId,
-    };
+    use notes_domain::{ChartKind, Expr, LayoutDirection, ViewPrimitive};
 
     use super::*;
 
-    fn spec_with(primitive: ViewPrimitive) -> ViewSpec {
-        ViewSpec {
-            id: ViewSpecId::new(),
-            source_note: NoteId::new(),
-            referenced_notes: vec![],
-            label: "Test".into(),
-            extraction_rules: vec![],
-            primitive,
-            controls_state: BTreeMap::new(),
-            drift_signature: DriftSignature {
-                headings: vec![],
-                list_shape: None,
-                field_keys: vec![],
-            },
-            pinned: false,
-        }
-    }
-
     #[test]
     fn contextual_placement_keeps_compact_views_inline_and_dense_views_in_drawer() {
-        let compact = spec_with(ViewPrimitive::Stack {
+        let compact = ViewPrimitive::Stack {
             direction: LayoutDirection::Vertical,
             children: vec![
                 ViewPrimitive::Metric {
@@ -379,16 +356,16 @@ mod tests {
                     default_value: 10.0,
                 },
             ],
-        });
+        };
         assert_eq!(default_placement(&compact), ViewPlacement::Inline);
 
-        let chart = spec_with(ViewPrimitive::SimpleChart {
+        let chart = ViewPrimitive::SimpleChart {
             kind: ChartKind::Bar,
             title: "Spend".into(),
             x_field: "name".into(),
             y_field: "amount".into(),
             data: Expr::Var("items".into()),
-        });
+        };
         assert_eq!(default_placement(&chart), ViewPlacement::Drawer);
     }
 }
