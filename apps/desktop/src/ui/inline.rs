@@ -3,7 +3,7 @@ use gpui::{
     SharedString, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    Disableable, RopeExt, Sizable, StyledExt,
+    Disableable, RopeExt, Selectable, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     input::Input,
 };
@@ -314,8 +314,14 @@ impl Editor {
                 )
             })
             .child(
-                small_button("pin-live-view", if pinned { "Unpin" } else { "Pin" })
-                    .tooltip("Persist this lens with the note")
+                Button::new("pin-live-view")
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .size(px(24.))
+                    .selected(pinned)
+                    .child(icons::icon_sized(icons::PIN, 15., theme::ink()))
+                    .tooltip(if pinned { "Unpin view" } else { "Pin view" })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.cancel_job();
                         if this.flush_editor(cx) {
@@ -351,7 +357,13 @@ impl Editor {
                 })),
             )
             .child(
-                small_button("hide-live-view", "Hide")
+                Button::new("hide-live-view")
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .size(px(24.))
+                    .child(icons::icon_sized(icons::EYE, 15., theme::ink()))
+                    .tooltip("Hide view")
                     .disabled(scenario)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_lens_mode(LensMode::Hidden);

@@ -534,11 +534,7 @@ impl Editor {
                             .h(px(8.))
                             .border_t_1()
                             .border_color(theme::border_sidebar())
-                            .rounded(px(theme::RADIUS_SM))
-                            .border_1()
-                            .flex()
-                            .items_center()
-                            .justify_end()
+                            .flex_shrink_0()
                             .can_drop(|dragged, _, _| dragged.is::<DragItem>())
                             .drag_over::<DragItem>(|style, _, _, _| {
                                 style
@@ -557,7 +553,6 @@ impl Editor {
                             .min_h_0()
                             .overflow_y_scroll()
                             .px_2()
-                            .pb_2()
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -610,15 +605,10 @@ impl Editor {
                                 div()
                                     .id("sidebar-empty-drop-area")
                                     .flex_1()
-                                    .min_h(px(48.))
-                                    .rounded(px(theme::RADIUS_MD))
-                                    .border_1()
-                                    .border_color(theme::sidebar_bg().opacity(0.0))
+                                    .min_h_0()
                                     .can_drop(|dragged, _, _| dragged.is::<DragItem>())
                                     .drag_over::<DragItem>(|style, _, _, _| {
-                                        style
-                                            .bg(theme::drop_target_bg())
-                                            .border_color(theme::drop_target_border())
+                                        style.bg(theme::drop_target_bg())
                                     })
                                     .on_drop(cx.listener(|this, item: &DragItem, _, cx| {
                                         this.drop_to_root(item.clone(), cx);

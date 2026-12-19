@@ -2,6 +2,8 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, Hsla, Result, SharedString, Styled, Svg, px, svg};
 
+pub const EYE: &str = "icons/eye.svg";
+pub const PIN: &str = "icons/pin.svg";
 pub const PANEL_LEFT: &str = "icons/panel-left.svg";
 pub const SEND: &str = "icons/send.svg";
 pub const TRASH: &str = "icons/trash.svg";
@@ -55,7 +57,12 @@ const AI_BLOOM_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="2
 
 const ZAP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>"#;
 
+const EYE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.7-6 10-6 10 6 10 6-3.7 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/></svg>"#;
+const PIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M16 9V4l1-1H7l1 1v5c0 2-1 3-3 4v2h14v-2c-2-1-3-2-3-4ZM12 15v6"/></svg>"#;
+
 const ALL_PATHS: &[&str] = &[
+    EYE,
+    PIN,
     PANEL_LEFT,
     SEND,
     TRASH,
@@ -88,6 +95,8 @@ pub struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let bytes = match path {
+            EYE => Some(EYE_SVG),
+            PIN => Some(PIN_SVG),
             PANEL_LEFT => Some(PANEL_LEFT_SVG),
             SEND => Some(SEND_SVG),
             TRASH => Some(TRASH_SVG),
@@ -133,7 +142,11 @@ impl AssetSource for Assets {
 }
 
 pub fn icon_sized(path: &'static str, size: f32, color: Hsla) -> Svg {
-    svg().path(path).size(px(size)).flex_shrink_0().text_color(color)
+    svg()
+        .path(path)
+        .size(px(size))
+        .flex_shrink_0()
+        .text_color(color)
 }
 
 #[cfg(test)]

@@ -75,7 +75,6 @@ struct EditorDocCache {
     drifted: bool,
     local_suggestions: Vec<Suggestion>,
     code_blocks: Vec<CodeBlock>,
-    headings: Vec<writing::Heading>,
 }
 
 struct SplitCanvas {
@@ -164,7 +163,6 @@ pub struct Editor {
     sidebar_width: f32,
     views_panel: bool,
     exact_number: Option<inline::ExactNumberEdit>,
-    outline_open: bool,
     writing_scroll: gpui::ScrollHandle,
     inspecting: bool,
     show_settings: bool,
@@ -279,7 +277,6 @@ impl Editor {
             sidebar_width: theme::SIDEBAR_WIDTH,
             views_panel: false,
             exact_number: None,
-            outline_open: false,
             writing_scroll: gpui::ScrollHandle::new(),
             inspecting: false,
             show_settings: false,
@@ -361,7 +358,6 @@ impl Editor {
         self.code_output.clear();
         self.selection = None;
         self.exact_number = None;
-        self.outline_open = false;
         self.writing_scroll = gpui::ScrollHandle::new();
         self.ai_suggestions.clear();
         self.ai_inline_calcs.clear();
@@ -959,7 +955,6 @@ impl Editor {
                 drifted,
                 local_suggestions,
                 code_blocks,
-                headings: writing::headings(&note.markdown),
             });
         }
     }
@@ -1598,9 +1593,6 @@ impl Editor {
         } else {
             self.selection_tools(&self.input, window, cx)
         };
-        if let Some(outline) = self.note_outline(cx) {
-            root = root.child(outline);
-        }
         if let Some(prompt) = self.exact_number_prompt(cx) {
             root = root.child(prompt);
         }

@@ -2,12 +2,6 @@ use super::*;
 use gpui::{AnyElement, Focusable};
 use gpui_component::{checkbox::Checkbox, input::Position};
 
-pub(super) struct Heading {
-    pub(super) row: usize,
-    pub(super) level: usize,
-    pub(super) title: String,
-}
-
 fn prose_rows(source: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut fence = None;
     source.lines().enumerate().filter(move |(_, line)| {
@@ -26,30 +20,6 @@ fn prose_rows(source: &str) -> impl Iterator<Item = (usize, &str)> {
             true
         }
     })
-}
-
-pub(super) fn headings(source: &str) -> Vec<Heading> {
-    prose_rows(source)
-        .filter_map(|(row, line)| {
-            let trimmed = line.trim_start_matches(' ');
-            let level = trimmed.bytes().take_while(|&byte| byte == b'#').count();
-            if line.len() - trimmed.len() > 3 || !(1..=6).contains(&level) {
-                return None;
-            }
-            let body = trimmed[level..].strip_prefix([' ', '\t'])?.trim();
-            let with_suffix_removed = body.trim_end_matches('#');
-            let title = if with_suffix_removed.ends_with([' ', '\t']) {
-                with_suffix_removed.trim_end()
-            } else {
-                body
-            };
-            (!title.is_empty()).then(|| Heading {
-                row,
-                level,
-                title: title.into(),
-            })
-        })
-        .collect()
 }
 
 fn list_enter(line: &str) -> Option<(usize, String)> {
@@ -195,57 +165,6 @@ impl Editor {
         cx.notify();
     }
 
-    pub(super) fn note_outline(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.ensure_doc_cache();
-        let headings = &self.doc_cache.as_ref()?.headings;
-        if headings.is_empty() {
-            return None;
-        }
-        let open = self.outline_open;
-        Some(
-            div()
-                .mx_4()
-                .mb_1()
-                .flex()
-                .flex_col()
-                .items_start()
-                .child(
-                    Button::new("toggle-note-outline")
-                        .label(if open { "Hide outline" } else { "Show outline" })
-                        .ghost()
-                        .xsmall()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.outline_open = !this.outline_open;
-                            cx.notify();
-                        })),
-                )
-                .when(open, |body| {
-                    body.child(
-                        div()
-                            .id("note-outline")
-                            .w_full()
-                            .max_h(px(120.))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .children(headings.iter().map(|heading| {
-                                let row = heading.row;
-                                div().pl(px(8. + 12. * (heading.level - 1) as f32)).child(
-                                    Button::new(("outline-row", row))
-                                        .label(heading.title.clone())
-                                        .ghost()
-                                        .xsmall()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.jump_to_note_row(row, window, cx)
-                                        })),
-                                )
-                            })),
-                    )
-                })
-                .into_any_element(),
-        )
-    }
-
     pub(super) fn continue_list(
         &mut self,
         target: &InputEntity,
@@ -384,20 +303,12 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.ensure_doc_cache();
-        let rows = self
-            .doc_cache
-            .as_ref()
-            .into_iter()
-            .flat_map(|cache| &cache.headings)
-            .map(|heading| (heading.row, heading.level))
-            .collect::<Vec<_>>();
         let checks = self
             .live_model()
             .map(|model| model.0.checklist_items.clone())
             .unwrap_or_default();
         let diffs = self.what_if_diffs();
-        let (headings, checks) = target.update(cx, |input, cx| {
+        let checks = target.update(cx, |input, cx| {
             let rope = input.text();
             let count = rope.offset_to_point(rope.len()).row + 1;
             let in_segment = |row: usize| (offset..offset + count).contains(&row);
@@ -411,12 +322,7 @@ impl Editor {
                 (y >= px(0.) && b.size.width > px(0.))
                     .then_some((px(EDITOR_PAD_X) + b.origin.x, px(EDITOR_PAD_Y) + y))
             };
-            let headings = rows
-                .into_iter()
-                .filter(|(r, _)| in_segment(*r))
-                .filter_map(|(r, level)| Some((at(r, 0)?.1, level)))
-                .collect::<Vec<_>>();
-            let checks = checks
+            checks
                 .into_iter()
                 .filter(|c| in_segment(c.line))
                 .filter_map(|c| {
@@ -430,28 +336,13 @@ impl Editor {
                     let xy = at(c.line, column.checked_sub(1)?)?;
                     Some((xy, c))
                 })
-                .collect::<Vec<_>>();
-            (headings, checks)
+                .collect::<Vec<_>>()
         });
         div()
             .absolute()
             .top_0()
             .left_0()
             .size_full()
-            .children(headings.into_iter().map(|(top, level)| {
-                div()
-                    .absolute()
-                    .left(px(4.))
-                    .top(top)
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(if level == 1 {
-                        theme::ink()
-                    } else {
-                        theme::ink_secondary()
-                    })
-                    .child(format!("H{level}"))
-            }))
             .children(checks.into_iter().map(|((left, top), item)| {
                 let checked = diffs
                     .iter()
@@ -512,14 +403,11 @@ mod tests {
     }
 
     #[test]
-    fn heading_levels_ignore_fenced_examples() {
-        let headings = headings("# Recipe\r\n~~~md\n## Not a heading\n~~~\n## Steps ###\n");
-        assert_eq!(
-            headings
-                .iter()
-                .map(|h| (h.row, h.level, h.title.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(0, 1, "Recipe"), (4, 2, "Steps")]
-        );
+    fn list_continuation_ignores_fenced_examples() {
+        let source = "- Recipe\r\n~~~md\n- Not a list item\n~~~\n- Steps\n";
+        let rows: Vec<_> = prose_rows(source)
+            .filter_map(|(row, line)| list_enter(line).map(|_| row))
+            .collect();
+        assert_eq!(rows, vec![0, 4]);
     }
 }
