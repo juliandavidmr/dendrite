@@ -649,8 +649,10 @@ impl Editor {
                                         .child(self.status.clone()),
                                 )
                             })
-                            // Active routing summary: model · tool · reasoning (+ fast mode bolt)
-                            .child(
+                            // Active routing summary: model · tool · reasoning (+ fast mode bolt).
+                            // Wraps to at most 2 lines; the tooltip always exposes the full text.
+                            .child({
+                                let routing_full = routing_status.clone();
                                 div()
                                     .id("sidebar-routing-status")
                                     .flex()
@@ -659,6 +661,17 @@ impl Editor {
                                     .px_1p5()
                                     .text_size(px(11.))
                                     .text_color(theme::ink_muted())
+                                    .tooltip(move |window, cx| {
+                                        let text = routing_full.clone();
+                                        Tooltip::element(move |_, _| {
+                                            div()
+                                                .max_w(px(320.))
+                                                .text_size(px(12.))
+                                                .text_color(theme::ink())
+                                                .child(text.clone())
+                                        })
+                                        .build(window, cx)
+                                    })
                                     .when(fast_mode, |row| {
                                         row.child(icons::icon_sized(
                                             icons::ZAP,
@@ -670,11 +683,12 @@ impl Editor {
                                         div()
                                             .min_w_0()
                                             .flex_1()
-                                            .whitespace_nowrap()
-                                            .truncate()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .line_clamp(2)
                                             .child(routing_status),
-                                    ),
-                            )
+                                    )
+                            })
                             .child(
                                 div()
                                     .flex()
