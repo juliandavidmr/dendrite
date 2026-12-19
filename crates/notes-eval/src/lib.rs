@@ -20,3 +20,5 @@ mod structure;
 pub use structure::{
     DriftReport, compute_drift_signature, detect_drift, detect_suggestion_opportunities,
 };
+mod block_eval;
+pub use block_eval::{BindingResolution, BlockDocumentModel, apply_edits_to_blocks};

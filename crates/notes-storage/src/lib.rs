@@ -12,8 +12,8 @@ use std::{
 };
 
 use notes_domain::{
-    DependencyEdge, Folder, FolderId, MAX_FOLDER_DEPTH, MAX_NOTE_HIERARCHY_DEPTH, Note, NoteId,
-    ProactiveAnalysis, SyncMeta, ViewSpec, ViewSpecId,
+    BlockDocument, DependencyEdge, Folder, FolderId, MAX_FOLDER_DEPTH, MAX_NOTE_HIERARCHY_DEPTH,
+    Note, NoteId, ProactiveAnalysis, SyncMeta, ViewSpec, ViewSpecId,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -300,28 +300,48 @@ fn read_folder(row: &rusqlite::Row<'_>) -> rusqlite::Result<Folder> {
     })
 }
 
+pub(crate) fn serialize_blocks(doc: Option<&BlockDocument>) -> Result<Option<String>, StoreError> {
+    doc.map(|d| serde_json::to_string(&d.without_ephemeral_views()))
+        .transpose()
+        .map_err(StoreError::from)
+}
+
 fn read_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
+    let blocks_json: Option<String> = row.get(3)?;
+    let document = blocks_json
+        .as_deref()
+        .map(|raw| {
+            serde_json::from_str::<BlockDocument>(raw).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    3,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .transpose()?;
     Ok(Note {
         id: note_id(row, 0)?,
         title: row.get(1)?,
         markdown: row.get(2)?,
-        folder_id: opt_folder_id(row, 3)?,
-        parent_note_id: opt_note_id(row, 4)?,
+        document,
+        folder_id: opt_folder_id(row, 4)?,
+        parent_note_id: opt_note_id(row, 5)?,
         sync: SyncMeta {
-            revision: row.get(5)?,
-            created_at_ms: row.get(6)?,
-            modified_at_ms: row.get(7)?,
-            deleted: row.get(8)?,
+            revision: row.get(6)?,
+            created_at_ms: row.get(7)?,
+            modified_at_ms: row.get(8)?,
+            deleted: row.get(9)?,
         },
     })
 }
 
 const FOLDER_FIELDS: &str = "id, name, parent_id, sort_order, created_at_ms, modified_at_ms";
 const NOTE_FIELDS: &str =
-    "id, title, markdown, folder_id, parent_note_id, revision, created_at_ms, modified_at_ms, deleted";
+    "id, title, markdown, blocks_json, folder_id, parent_note_id, revision, created_at_ms, modified_at_ms, deleted";
 const INSERT_NOTE: &str =
-    "INSERT INTO notes (id,title,markdown,folder_id,parent_note_id,revision,created_at_ms,modified_at_ms,deleted,fts_id)
-     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,(SELECT coalesce(max(fts_id),0)+1 FROM notes))";
+    "INSERT INTO notes (id,title,markdown,blocks_json,folder_id,parent_note_id,revision,created_at_ms,modified_at_ms,deleted,fts_id)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,(SELECT coalesce(max(fts_id),0)+1 FROM notes))";
 
 fn normalize_folder_name(name: &str) -> Result<&str, StoreError> {
     let trimmed = name.trim();
@@ -473,12 +493,15 @@ impl NoteStore for SqliteNoteStore {
         };
         let id = new_id(&tx)?;
         let now = now_ms();
+        let initial_doc = BlockDocument::from_markdown(markdown);
+        let blocks_json = serialize_blocks(Some(&initial_doc))?;
         let note = tx.query_row(
             &format!("{INSERT_NOTE} RETURNING {NOTE_FIELDS}"),
             params![
                 id.0.to_string(),
                 title,
                 markdown,
+                blocks_json,
                 effective_folder.map(|f| f.0.to_string()),
                 parent_note_id.map(|p| p.0.to_string()),
                 1,
@@ -708,19 +731,22 @@ impl NoteStore for SqliteNoteStore {
 
     fn upsert_note(&mut self, note: &Note) -> Result<Note, StoreError> {
         let now = now_ms();
+        let blocks_json = serialize_blocks(note.document.as_ref())?;
         self.0
             .query_row(
                 &format!(
                     "{INSERT_NOTE}
               ON CONFLICT(id) DO UPDATE SET title = excluded.title, markdown = excluded.markdown,
-                  revision = notes.revision + 1, modified_at_ms = max(notes.modified_at_ms + 1, ?8)
-              WHERE notes.revision = ?10 AND notes.deleted = 0
+                  blocks_json = excluded.blocks_json,
+                  revision = notes.revision + 1, modified_at_ms = max(notes.modified_at_ms + 1, ?9)
+              WHERE notes.revision = ?11 AND notes.deleted = 0
               RETURNING {NOTE_FIELDS}"
                 ),
                 params![
                     note.id.0.to_string(),
                     note.title,
                     note.markdown,
+                    blocks_json,
                     note.folder_id.map(|f| f.0.to_string()),
                     note.parent_note_id.map(|p| p.0.to_string()),
                     1,
@@ -775,9 +801,11 @@ impl NoteStore for SqliteNoteStore {
     }
 
     fn save(&mut self, note: &Note) -> Result<(), StoreError> {
+        let blocks_json = serialize_blocks(note.document.as_ref())?;
         let changed = self.0.execute(
             &format!("{INSERT_NOTE}
              ON CONFLICT(id) DO UPDATE SET title = excluded.title, markdown = excluded.markdown,
+                 blocks_json = excluded.blocks_json,
                  folder_id = excluded.folder_id, parent_note_id = excluded.parent_note_id,
                  revision = excluded.revision, modified_at_ms = excluded.modified_at_ms, deleted = excluded.deleted
              WHERE excluded.revision > notes.revision AND notes.deleted = 0"),
@@ -785,6 +813,7 @@ impl NoteStore for SqliteNoteStore {
                 note.id.0.to_string(),
                 note.title,
                 note.markdown,
+                blocks_json,
                 note.folder_id.map(|f| f.0.to_string()),
                 note.parent_note_id.map(|p| p.0.to_string()),
                 note.sync.revision,

@@ -9,6 +9,7 @@ fn saves_searches_and_exports_source_separately_from_pinned_views() {
         id,
         title: String::new(),
         markdown: "# Notebook\n\n2 + 3 =\n".into(),
+        document: None,
         folder_id: None,
         parent_note_id: None,
         sync: SyncMeta {
@@ -29,6 +30,7 @@ fn saves_searches_and_exports_source_separately_from_pinned_views() {
         extraction_rules: vec![],
         drift_signature: "number-lines".into(),
         anchor_line: None,
+        anchor_block: None,
         controls_state: Default::default(),
         primitive: ViewPrimitive::Metric {
             label: "Total".into(),
@@ -152,6 +154,7 @@ fn sample_view(source_note: NoteId) -> ViewSpec {
         extraction_rules: vec![],
         drift_signature: String::new(),
         anchor_line: None,
+        anchor_block: None,
         controls_state: Default::default(),
         primitive: ViewPrimitive::Metric {
             label: "Total".into(),

@@ -69,10 +69,12 @@ fn apply(db: &Connection, old: &SyncSnapshot, next: &SyncSnapshot) -> Result<(),
             .folder_id
             .filter(|fid| existing_folders.contains_key(fid))
             .map(|f| f.0.to_string());
+        let blocks_json = crate::serialize_blocks(note.document.as_ref())?;
         db.execute(
             &format!(
                 "{INSERT_NOTE}
              ON CONFLICT(id) DO UPDATE SET title = excluded.title, markdown = excluded.markdown,
+             blocks_json = excluded.blocks_json,
              folder_id = excluded.folder_id,
              revision = notes.revision + 1, modified_at_ms = excluded.modified_at_ms,
              deleted = excluded.deleted"
@@ -81,6 +83,7 @@ fn apply(db: &Connection, old: &SyncSnapshot, next: &SyncSnapshot) -> Result<(),
                 note.id.0.to_string(),
                 note.title,
                 note.markdown,
+                blocks_json,
                 folder_id,
                 Option::<String>::None,
                 note.sync.revision,

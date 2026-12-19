@@ -160,6 +160,36 @@ pub fn drop_target_border() -> Hsla {
     claude_warm()
 }
 
+pub fn block_text_color(color: notes_domain::TextColor) -> Hsla {
+    match color {
+        notes_domain::TextColor::Default => ink(),
+        notes_domain::TextColor::Gray => rgb(0x70706B).into(),
+        notes_domain::TextColor::Red => rgb(0xB9382C).into(),
+        notes_domain::TextColor::Orange => rgb(0xC6613F).into(),
+        notes_domain::TextColor::Amber => rgb(0xA16207).into(),
+        notes_domain::TextColor::Green => rgb(0x2F6B4F).into(),
+        notes_domain::TextColor::Blue => rgb(0x2C59B5).into(),
+        notes_domain::TextColor::Purple => rgb(0x6D45A5).into(),
+    }
+}
+
+pub fn block_highlight_bg(color: notes_domain::TextColor) -> Hsla {
+    match color {
+        notes_domain::TextColor::Default => rgba_hsla_parts(0, 0, 0, 0.0).into(),
+        notes_domain::TextColor::Gray => rgba_hsla_parts(112, 112, 107, 0.12).into(),
+        notes_domain::TextColor::Red => rgba_hsla_parts(185, 56, 44, 0.12).into(),
+        notes_domain::TextColor::Orange => rgba_hsla_parts(198, 97, 63, 0.13).into(),
+        notes_domain::TextColor::Amber => rgba_hsla_parts(161, 98, 7, 0.14).into(),
+        notes_domain::TextColor::Green => rgba_hsla_parts(47, 107, 79, 0.13).into(),
+        notes_domain::TextColor::Blue => rgba_hsla_parts(44, 89, 181, 0.12).into(),
+        notes_domain::TextColor::Purple => rgba_hsla_parts(109, 69, 165, 0.12).into(),
+    }
+}
+
+pub fn block_selection_bg() -> Hsla {
+    rgba_hsla_parts(198, 97, 63, 0.09).into()
+}
+
 pub fn danger() -> Hsla {
     rgb(DANGER_HEX).into()
 }

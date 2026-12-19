@@ -2928,6 +2928,7 @@ mod tests {
             id: NoteId::from_u128(id),
             title: "Test".into(),
             markdown: markdown.into(),
+            document: None,
             folder_id: None,
             parent_note_id: None,
             sync: SyncMeta {
@@ -3284,6 +3285,7 @@ mod tests {
                         extraction_rules: vec![],
                         drift_signature: String::new(),
                         anchor_line: None,
+                        anchor_block: None,
                         controls_state: Default::default(),
                         primitive: ViewPrimitive::Metric {
                             label: "Total".into(),

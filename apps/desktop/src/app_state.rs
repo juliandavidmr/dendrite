@@ -10,9 +10,9 @@ use std::{
 
 use notes_ai::{AiRouter, CurlTransport, MockProvider, ViewSpecCompiler};
 use notes_domain::{
-    AiRoutingConfig, CompiledInlineCalc, ControlValue, Folder, FolderId, InlineCalcKind, Note,
-    NoteId, ProactiveAnalysis, ProviderConfig, SourceBinding, Suggestion, ViewPrimitive, ViewSpec,
-    ViewSpecId,
+    AiRoutingConfig, BlockDocument, CompiledInlineCalc, ControlValue, Folder, FolderId,
+    InlineCalcKind, Note, NoteId, ProactiveAnalysis, ProviderConfig, SourceBinding, Suggestion,
+    ViewPrimitive, ViewSpec, ViewSpecId,
 };
 use notes_eval::{
     EvalContext, EvalValue, EvaluatedView, annotate, detect_drift, detect_suggestion_opportunities,
@@ -455,6 +455,7 @@ Flour per serving: 125
             }],
             drift_signature: String::new(),
             anchor_line: Some(5),
+            anchor_block: None,
             primitive: ViewPrimitive::Metric {
                 label: "Total flour".into(),
                 value: Expr::Mul(ingredient("Servings"), ingredient("Flour per serving")),
@@ -559,7 +560,8 @@ Flour per serving: 125
         let note = self.note.as_mut().ok_or("No note selected")?;
         if note.markdown != markdown {
             note.title = title_from_markdown(&markdown);
-            note.markdown = markdown;
+            note.markdown = markdown.clone();
+            note.document = Some(BlockDocument::from_markdown(&markdown));
             if let Some(header) = self.headers.iter_mut().find(|row| row.id == note.id) {
                 header.title = note.title.clone();
             }
@@ -569,6 +571,35 @@ Flour per serving: 125
                 .borrow_mut()
                 .insert(note.id, (note.sync.revision, note.markdown.clone()));
             self.dirty = true;
+        }
+        Ok(())
+    }
+
+    pub fn stage_document(&mut self, document: BlockDocument) -> Result<()> {
+        let note = self.note.as_mut().ok_or("No note selected")?;
+        let persisted = document.without_ephemeral_views();
+        let markdown = persisted.to_markdown();
+        if note.document.as_ref() != Some(&persisted) || note.markdown != markdown {
+            note.title = title_from_markdown(&markdown);
+            note.markdown = markdown;
+            note.document = Some(persisted);
+            if let Some(header) = self.headers.iter_mut().find(|row| row.id == note.id) {
+                header.title = note.title.clone();
+            }
+            self.previews
+                .insert(note.id, preview_from_markdown(&note.markdown));
+            self.note_cache
+                .borrow_mut()
+                .insert(note.id, (note.sync.revision, note.markdown.clone()));
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    pub fn edit_document(&mut self, document: BlockDocument) -> Result<()> {
+        self.stage_document(document)?;
+        if self.dirty {
+            self.flush_edit()?;
         }
         Ok(())
     }

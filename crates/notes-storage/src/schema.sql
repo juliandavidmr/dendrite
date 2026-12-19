@@ -13,6 +13,7 @@ CREATE TABLE notes (
     id TEXT PRIMARY KEY NOT NULL,
     title TEXT NOT NULL,
     markdown TEXT NOT NULL,
+    blocks_json TEXT,
     folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
     parent_note_id TEXT REFERENCES notes(id) ON DELETE SET NULL,
     revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision >= 0),

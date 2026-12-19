@@ -55,14 +55,27 @@ fn migrate_v1_to_v2(tx: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn migrate_v2_to_v3(tx: &Connection) -> Result<(), StoreError> {
+    if !column_exists(tx, "notes", "blocks_json")? {
+        tx.execute_batch("ALTER TABLE notes ADD COLUMN blocks_json TEXT;")?;
+    }
+    tx.pragma_update(None, "user_version", 3)?;
+    Ok(())
+}
+
 pub(crate) fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
+        3 => {
+            tx.execute_batch(NOTE_AI_CACHE_SCHEMA)?;
+        }
         2 => {
             tx.execute_batch(NOTE_AI_CACHE_SCHEMA)?;
+            migrate_v2_to_v3(&tx)?;
         }
         1 => {
             migrate_v1_to_v2(&tx)?;
+            migrate_v2_to_v3(&tx)?;
         }
         0 => {
             let legacy: bool = tx.query_row(
@@ -106,7 +119,7 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), StoreError> 
                 }
                 tx.execute_batch("DROP TABLE phase0_views; DROP TABLE phase0_notes;")?;
             }
-            tx.pragma_update(None, "user_version", 2)?;
+            tx.pragma_update(None, "user_version", 3)?;
         }
         version => return Err(StoreError::UnsupportedSchema(version)),
     }

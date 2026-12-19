@@ -638,7 +638,9 @@ fn valid_expression_references(value: &Value, references: &HashSet<NoteId>) -> b
 fn valid_bind(bind: Option<&SourceBinding>) -> bool {
     match bind {
         None => true,
-        Some(SourceBinding::Key(key)) => !key.trim().is_empty(),
+        Some(SourceBinding::Key(key)) | Some(SourceBinding::BlockValue { key, .. }) => {
+            !key.trim().is_empty()
+        }
         Some(SourceBinding::TableCell { row_key, column }) => {
             !row_key.trim().is_empty() && !column.trim().is_empty()
         }

@@ -177,6 +177,7 @@ fn project(bundle: &SyncBundle, current: &SyncSnapshot) -> SyncSnapshot {
                     id: *note_id,
                     title: String::new(),
                     markdown: String::new(),
+                    document: None,
                     folder_id: None,
                     parent_note_id: None,
                     sync: SyncMeta {

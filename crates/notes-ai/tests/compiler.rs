@@ -9,6 +9,7 @@ fn note() -> Note {
         id: NoteId::from_u128(1),
         title: "Sample".into(),
         markdown: "Café: 30\nTaxi: 40".into(),
+        document: None,
         folder_id: None,
         parent_note_id: None,
         sync: SyncMeta {
@@ -374,6 +375,7 @@ fn analyze_note_decodes_equality_projection_and_notice_kinds() {
         id: NoteId::from_u128(10),
         title: "Pancakes".into(),
         markdown: "Pancakes para 4 personas:\n- 200 g harina\n- 2 huevos\nQuiero hacer para 10 personas.\nTotal costo: 5000 + 3000".into(),
+        document: None,
         folder_id: None,
         parent_note_id: None,
         sync: SyncMeta {
@@ -542,6 +544,7 @@ fn sanitizes_hallucinated_table_columns_and_accepts_live_luna_outputs() {
         id: NoteId::from_u128(300),
         title: "Presupuesto Q3".into(),
         markdown: "# Presupuesto Q3\n\n| Área | Presupuesto | Gastado | Estado |\n| --- | --- | --- | --- |\n| Infra | 4500 | 3200 | Activo |\n".into(),
+        document: None,
         folder_id: None,
         parent_note_id: None,
         sync: SyncMeta {
@@ -601,6 +604,7 @@ fn sanitizes_hallucinated_table_columns_and_accepts_live_luna_outputs() {
         id: NoteId::from_u128(310),
         title: "Masa de pizza".into(),
         markdown: "# Masa de pizza\n\nHarina (kg): 1.2\nHidratación: 0.65\nSal (g): 24\nPorciones = 4\n".into(),
+        document: None,
         folder_id: None,
         parent_note_id: None,
         sync: SyncMeta {
@@ -648,6 +652,7 @@ fn sanitizes_hallucinated_table_columns_and_accepts_live_luna_outputs() {
         id: NoteId::from_u128(320),
         title: "Finanzas".into(),
         markdown: "Tengo $30 millones ahorrados.\n- Arriendo: $820.000\n- Alimentación: $500.000\n".into(),
+        document: None,
         folder_id: None,
         parent_note_id: None,
         sync: SyncMeta {

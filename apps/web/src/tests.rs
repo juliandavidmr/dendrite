@@ -11,6 +11,7 @@ fn note(value: u128, title: &str, markdown: &str) -> Note {
         id: id(value),
         title: title.into(),
         markdown: markdown.into(),
+        document: None,
         folder_id: None,
         parent_note_id: None,
         sync: SyncMeta {
@@ -48,6 +49,7 @@ fn updates_visible_dependents_after_their_prerequisites() {
         extraction_rules: vec![],
         drift_signature: String::new(),
         anchor_line: None,
+        anchor_block: None,
         primitive: ViewPrimitive::Metric {
             label: "Budget".into(),
             value: Expr::NoteVar {

@@ -231,6 +231,7 @@ fn renders_each_primitive_and_respects_live_control_precedence() {
         referenced_notes: vec![],
         drift_signature: String::new(),
         anchor_line: None,
+        anchor_block: None,
         extraction_rules: vec![
             ExtractionRule::LineItems {
                 pattern: String::new(),
@@ -448,6 +449,7 @@ fn chart_and_table_accept_key_value_record_rows_directly() {
         }],
         drift_signature: String::new(),
         anchor_line: None,
+        anchor_block: None,
         primitive: ViewPrimitive::Stack {
             direction: LayoutDirection::Vertical,
             children: vec![
@@ -517,6 +519,7 @@ fn expr_field_and_note_var_evaluate_cross_note_quote() {
         }],
         drift_signature: String::new(),
         anchor_line: None,
+        anchor_block: None,
         primitive: ViewPrimitive::Metric {
             label: "Total".into(),
             value: Expr::Add(
@@ -612,6 +615,7 @@ fn bullet_pattern_text_coercion_line_item_sum_and_missing_table_column_work() {
         extraction_rules: vec![],
         drift_signature: String::new(),
         anchor_line: None,
+        anchor_block: None,
         primitive: ViewPrimitive::Stack {
             direction: LayoutDirection::Vertical,
             children: vec![
@@ -662,6 +666,7 @@ fn bullet_pattern_text_coercion_line_item_sum_and_missing_table_column_work() {
         }],
         drift_signature: String::new(),
         anchor_line: None,
+        anchor_block: None,
         primitive: ViewPrimitive::Table {
             columns: vec![
                 TableColumn {

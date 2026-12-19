@@ -1086,6 +1086,7 @@ mod tests {
             extraction_rules: vec![],
             drift_signature: String::new(),
             anchor_line: None,
+            anchor_block: None,
             primitive: ViewPrimitive::Slider {
                 id: "arriendo".into(),
                 label: "Arriendo".into(),

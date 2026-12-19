@@ -423,6 +423,7 @@ fn example_1_finanzas_chart_bindings_and_inline_calc_preserve_thousands() {
         }],
         drift_signature: String::new(),
         anchor_line: Some(6),
+        anchor_block: None,
         primitive: ViewPrimitive::SimpleChart {
             kind: ChartKind::Pie,
             title: "Gastos".into(),
@@ -550,6 +551,7 @@ fn example_4_cross_note_tarifas_link_discovery_pin_and_recompute() {
         }],
         drift_signature: String::new(),
         anchor_line: None,
+        anchor_block: None,
         primitive: ViewPrimitive::Metric {
             label: "Total".into(),
             value: Expr::Add(

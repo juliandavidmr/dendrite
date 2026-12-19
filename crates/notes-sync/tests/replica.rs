@@ -11,6 +11,7 @@ fn note(title: &str) -> Note {
         id: NoteId::from_u128(1),
         title: title.into(),
         markdown: String::new(),
+        document: None,
         folder_id: None,
         parent_note_id: None,
         sync: SyncMeta {
@@ -32,6 +33,7 @@ fn view() -> ViewSpec {
         extraction_rules: vec![],
         drift_signature: String::new(),
         anchor_line: None,
+        anchor_block: None,
         primitive: ViewPrimitive::Stack {
             direction: LayoutDirection::Vertical,
             children: vec![],

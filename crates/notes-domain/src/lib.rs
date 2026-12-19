@@ -1,7 +1,11 @@
+pub mod blocks;
+
 use std::{collections::BTreeMap, fmt, ops::Range};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+pub use blocks::*;
 
 pub const MAX_FOLDER_DEPTH: usize = 200;
 pub const MAX_NOTE_HIERARCHY_DEPTH: usize = 200;
@@ -52,10 +56,26 @@ pub struct Note {
     pub title: String,
     pub markdown: String,
     #[serde(default)]
+    pub document: Option<BlockDocument>,
+    #[serde(default)]
     pub folder_id: Option<FolderId>,
     #[serde(default)]
     pub parent_note_id: Option<NoteId>,
     pub sync: SyncMeta,
+}
+
+impl Note {
+    pub fn resolved_document(&self) -> BlockDocument {
+        self.document
+            .clone()
+            .unwrap_or_else(|| BlockDocument::from_markdown(&self.markdown))
+    }
+
+    pub fn set_document(&mut self, document: BlockDocument) {
+        let persisted = document.without_ephemeral_views();
+        self.markdown = persisted.to_markdown();
+        self.document = Some(persisted);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -130,6 +150,8 @@ pub struct ViewSpec {
     pub drift_signature: String,
     #[serde(default)]
     pub anchor_line: Option<usize>,
+    #[serde(default)]
+    pub anchor_block: Option<BlockId>,
     pub primitive: ViewPrimitive,
     pub controls_state: BTreeMap<String, ControlValue>,
 }
@@ -137,6 +159,7 @@ pub struct ViewSpec {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SourceBinding {
     Key(String),
+    BlockValue { block_id: BlockId, key: String },
     TableCell { row_key: String, column: String },
     ChecklistItem { index: usize },
 }

@@ -171,6 +171,7 @@ pub fn detect_suggestion_opportunities(
                 }],
                 drift_signature: compute_drift_signature(text),
                 anchor_line: None,
+                anchor_block: None,
                 primitive: ViewPrimitive::Checklist { items },
                 controls_state: BTreeMap::new(),
             },
@@ -207,6 +208,7 @@ pub fn detect_suggestion_opportunities(
                 }],
                 drift_signature: compute_drift_signature(text),
                 anchor_line: None,
+                anchor_block: None,
                 primitive: ViewPrimitive::Table {
                     columns,
                     rows: items,
@@ -300,6 +302,7 @@ pub fn detect_suggestion_opportunities(
                     }],
                     drift_signature: compute_drift_signature(text),
                     anchor_line,
+                    anchor_block: None,
                     primitive: ViewPrimitive::Stack {
                         direction: LayoutDirection::Vertical,
                         children,
@@ -366,6 +369,7 @@ pub fn detect_suggestion_opportunities(
                 extraction_rules: Vec::new(),
                 drift_signature: compute_drift_signature(text),
                 anchor_line,
+                anchor_block: None,
                 primitive: ViewPrimitive::Stack {
                     direction: LayoutDirection::Vertical,
                     children,
@@ -397,6 +401,7 @@ pub fn detect_suggestion_opportunities(
                     }],
                     drift_signature: compute_drift_signature(text),
                     anchor_line,
+                    anchor_block: None,
                     primitive: ViewPrimitive::SimpleChart {
                         kind: ChartKind::Bar,
                         title: chart_label.into(),
@@ -431,6 +436,7 @@ pub fn detect_suggestion_opportunities(
                 }],
                 drift_signature: compute_drift_signature(text),
                 anchor_line: None,
+                anchor_block: None,
                 primitive: ViewPrimitive::Table {
                     columns: vec![TableColumn {
                         field: "text".into(),

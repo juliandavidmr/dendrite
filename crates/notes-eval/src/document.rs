@@ -457,7 +457,9 @@ impl DocumentModel {
     ) -> Option<&DocumentInput> {
         if let Some(binding) = bind {
             return match binding {
-                SourceBinding::Key(key) => self.find_input_by_key(key),
+                SourceBinding::Key(key) | SourceBinding::BlockValue { key, .. } => {
+                    self.find_input_by_key(key)
+                }
                 _ => None,
             };
         }
