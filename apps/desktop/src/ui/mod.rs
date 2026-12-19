@@ -1,3 +1,4 @@
+mod block_editor;
 mod code;
 mod context_menu;
 mod derived;
@@ -36,8 +37,8 @@ use notes_runner::CodeBlock;
 use notes_storage::NoteCandidate;
 
 use crate::app_state::{
-    AnnotationRow, Desktop, InlineCalcSnapshot, Result, capture_line_snapshots, compiler,
-    merged_annotations,
+    AnnotationRow, Desktop, InlineCalcSnapshot, Result, block_annotations, capture_line_snapshots,
+    compiler,
 };
 use context_menu::{ContextMenuState, ContextMenuTarget};
 use sidebar::FolderDraftMode;
@@ -128,6 +129,7 @@ struct Choice {
 
 pub struct Editor {
     state: Desktop,
+    blocks: block_editor::BlockEditorState,
     input: InputEntity,
     search: InputEntity,
     folder_input: InputEntity,
@@ -200,6 +202,7 @@ fn report<T>(status: &mut SharedString, result: Result<T>, success: &'static str
 
 impl Editor {
     pub fn new(state: Desktop, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let blocks = block_editor::BlockEditorState::new(window, cx);
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .multi_line(true)
@@ -212,6 +215,20 @@ impl Editor {
         let inspector = cx.new(|cx| InputState::new(window, cx).multi_line(true).rows(12));
         let settings = settings::Settings::new(window, cx);
         let subscriptions = vec![
+            cx.subscribe_in(
+                &blocks.active_input,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::Change => this.on_active_block_input_change(window, cx),
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(&blocks.table_input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.commit_table_cell(window, cx);
+                }
+            }),
             cx.subscribe_in(&input, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.edit(window, cx);
@@ -242,6 +259,7 @@ impl Editor {
         });
         let mut editor = Self {
             state,
+            blocks,
             input,
             search,
             folder_input,
@@ -375,22 +393,22 @@ impl Editor {
         self.inspecting = false;
         self.controls.clear();
         self.views_panel = matches!(self.effective_lens_mode(), Some(inline::LensMode::Drawer));
-        let text = self
+        let (text, doc) = self
             .state
             .note
             .as_ref()
-            .map(|note| note.markdown.clone())
-            .unwrap_or_default();
+            .map(|note| (note.markdown.clone(), note.resolved_document()))
+            .unwrap_or_else(|| (String::new(), notes_domain::BlockDocument::empty()));
         if let Some(note_id) = self.state.note.as_ref().map(|note| note.id)
             && let Ok(Some(analysis)) = self.state.load_ai_cache(note_id, &text)
             && (!analysis.inline_calcs.is_empty() || !analysis.suggestions.is_empty())
         {
             self.remember_analysis(note_id, text.clone(), analysis);
         }
+        self.blocks.load_document(doc, window, cx);
         self.syncing_split = true;
         self.input.update(cx, |input, cx| {
             input.set_value(text, window, cx);
-            input.focus(window, cx);
         });
         self.syncing_split = false;
         self.schedule_drift(window, cx);
@@ -408,7 +426,7 @@ impl Editor {
             executor.timer(Duration::from_millis(350)).await;
             let _ = this.update_in(cx, |editor, _, cx| {
                 editor.save_job = None;
-                editor.flush_editor(cx);
+                editor.flush_note();
                 cx.notify();
             });
         }));
@@ -500,12 +518,7 @@ impl Editor {
             let still_current = this
                 .update_in(cx, |editor, _, cx| {
                     let matches = editor.state.settings == settings
-                        && job_source_matches(
-                            editor.state.note.as_ref(),
-                            &editor.input.read(cx).value(),
-                            note_id,
-                            &note_markdown,
-                        );
+                        && job_source_matches(editor.state.note.as_ref(), note_id, &note_markdown);
                     if matches {
                         editor.suggest_busy = true;
                     } else {
@@ -539,12 +552,7 @@ impl Editor {
                 editor.suggest_busy = false;
                 editor.suggest_job = None;
                 let matches = editor.state.settings == settings
-                    && job_source_matches(
-                        editor.state.note.as_ref(),
-                        &editor.input.read(cx).value(),
-                        note_id,
-                        &note_markdown,
-                    );
+                    && job_source_matches(editor.state.note.as_ref(), note_id, &note_markdown);
                 if matches {
                     match result {
                         Ok(JobResult::Analysis(analysis)) => {
@@ -636,33 +644,19 @@ impl Editor {
     }
 
     pub(super) fn flush_editor(&mut self, cx: &App) -> bool {
+        if self.finish_table_cell(cx) {
+            let result = self.stage_block_document();
+            if report(&mut self.status, result, "").is_none() {
+                return false;
+            }
+        }
+        self.flush_note()
+    }
+
+    fn flush_note(&mut self) -> bool {
         self.cancel_save_job();
         if report(&mut self.status, self.state.flush_controls(), "").is_none() {
             return false;
-        }
-        let text = self.input.read(cx).value();
-        let text_changed = self
-            .state
-            .note
-            .as_ref()
-            .is_some_and(|note| note.markdown != text.as_ref());
-        if text_changed
-            && report(
-                &mut self.status,
-                self.state.stage_edit(text.to_string()),
-                "",
-            )
-            .is_none()
-        {
-            return false;
-        }
-        if text_changed {
-            self.cancel_job();
-            self.cancel_suggest_job();
-            self.ai_suggestions.clear();
-            self.annotation_cache = None;
-            self.annotations_dirty = true;
-            self.restore_analysis();
         }
         if self.dirty_save || self.state.is_dirty() {
             let ok = report(&mut self.status, self.state.flush_edit(), "Saved locally").is_some();
@@ -811,12 +805,7 @@ impl Editor {
                 editor.busy = false;
                 editor.job = None;
                 if editor.state.settings != settings
-                    || !job_source_matches(
-                        editor.state.note.as_ref(),
-                        &editor.input.read(cx).value(),
-                        note_id,
-                        &note_markdown,
-                    )
+                    || !job_source_matches(editor.state.note.as_ref(), note_id, &note_markdown)
                 {
                     cx.notify();
                     return;
@@ -1123,16 +1112,19 @@ impl Editor {
                 pending: ai_pending,
                 rows: cache_annotation_offsets(
                     text,
-                    merged_annotations(
-                        text,
-                        &self.ai_inline_calcs,
-                        &self.ai_calc_snapshots,
-                        ai_pending,
-                    ),
+                    self.state.note.as_ref().map_or_else(Vec::new, |note| {
+                        block_annotations(
+                            note,
+                            &self.ai_inline_calcs,
+                            &self.ai_calc_snapshots,
+                            ai_pending,
+                        )
+                    }),
                 ),
             });
         }
         let total_views_count = self.state.pinned.len() + self.collected_suggestions().len();
+        #[allow(unused_variables)]
         let inline_annotations = &self.annotation_cache.as_ref().unwrap().rows;
         let cycle = self.state.cycles.first().map(|cycle| {
             let labels = cycle
@@ -1454,6 +1446,48 @@ impl Editor {
             );
         }
 
+        let status_banner = status_is_error(&self.status).then(|| self.status.clone());
+        if let Some(err_message) = status_banner {
+            root = root.child(
+                div()
+                    .id("status-error-banner")
+                    .mx_4()
+                    .mb_1()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(theme::tint_danger())
+                    .border_1()
+                    .border_color(theme::danger().opacity(0.3))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme::danger())
+                            .truncate()
+                            .child(err_message),
+                    )
+                    .child(
+                        Button::new("dismiss-status-error")
+                            .label("Dismiss")
+                            .ghost()
+                            .xsmall()
+                            .compact()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.status = "".into();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        return root.child(self.render_block_editor(editor_width, window, cx));
+
+        #[allow(unreachable_code)]
         let note_layout_pending = self.note_layout_pending;
         if self.annotations_dirty || self.note_layout_pending {
             self.annotations_dirty = false;
@@ -2499,14 +2533,8 @@ fn has_real_suggestion_provider(config: &AiRoutingConfig) -> bool {
     }
 }
 
-fn job_source_matches(
-    note: Option<&Note>,
-    editor_text: &str,
-    note_id: NoteId,
-    markdown: &str,
-) -> bool {
-    editor_text == markdown
-        && note.is_some_and(|note| note.id == note_id && note.markdown == markdown)
+fn job_source_matches(note: Option<&Note>, note_id: NoteId, markdown: &str) -> bool {
+    note.is_some_and(|note| note.id == note_id && note.markdown == markdown)
 }
 
 fn proactive_suggest_eligible(
@@ -2833,6 +2861,7 @@ fn mention_at(text: &str, cursor: usize) -> Option<Range<usize>> {
 mod tests {
     use super::*;
     use crate::app_state::annotations;
+    use crate::app_state::merged_annotations;
 
     #[test]
     fn picker_only_accepts_at_token_at_cursor() {
@@ -2942,17 +2971,11 @@ mod tests {
         let short = make_note(1, "Hi there");
         let empty = make_note(1, "   \n\t  ");
 
-        assert!(job_source_matches(
-            Some(&rich),
-            &rich.markdown,
-            rich.id,
-            &rich.markdown,
-        ));
+        assert!(job_source_matches(Some(&rich), rich.id, &rich.markdown,));
         assert!(!job_source_matches(
             Some(&rich),
-            "Monthly rent $1300, utilities $150",
             rich.id,
-            &rich.markdown,
+            "Monthly rent $1300, utilities $150",
         ));
 
         // Unconfigured fallback -> skipped.

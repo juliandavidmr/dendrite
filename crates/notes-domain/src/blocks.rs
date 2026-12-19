@@ -1009,7 +1009,9 @@ impl BlockDocument {
             let byte_start = markdown.len();
             markdown.push_str(&chunk);
             let byte_end = markdown.len();
-            let line_count = chunk.bytes().filter(|&b| b == b'\n').count() + 1;
+            // Leading empty blocks emit no Markdown line.
+            let line_count =
+                chunk.bytes().filter(|&b| b == b'\n').count() + usize::from(!markdown.is_empty());
             spans.push(BlockLineSpan {
                 block_id: block.id,
                 block_index,
@@ -1637,6 +1639,18 @@ fn parse_table_row(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leading_empty_blocks_keep_calculation_line_aligned() {
+        let doc = BlockDocument {
+            version: BLOCK_DOCUMENT_VERSION,
+            blocks: vec![Block::paragraph(""), Block::paragraph("2 + 2 =")],
+        };
+        for projection in [doc.to_markdown_with_map(), doc.to_eval_markdown_with_map()] {
+            assert_eq!(projection.markdown, "2 + 2 =");
+            assert_eq!(projection.block_for_line(0), Some(doc.blocks[1].id));
+        }
+    }
 
     #[test]
     fn converting_and_moving_blocks_preserves_stable_ids() {

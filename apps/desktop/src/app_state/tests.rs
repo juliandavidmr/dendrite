@@ -7,6 +7,22 @@ fn app() -> Desktop {
 }
 
 #[test]
+fn inline_calculations_ignore_block_marks_and_keep_markdown_anchors() {
+    let mut app = app();
+    app.create().unwrap();
+    let doc = BlockDocument::from_markdown("💡\n2 + **2** =");
+    app.stage_document(doc).unwrap();
+    let note = app.note.as_ref().unwrap();
+    assert_eq!(note.markdown, "💡\n2 + **2** =");
+
+    let rows = block_annotations(note, &[], &InlineCalcSnapshot::default(), false);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].display, "4");
+    assert_eq!(rows[0].line, 1);
+    assert_eq!(rows[0].anchor_byte, note.markdown.len());
+}
+
+#[test]
 fn note_edits_update_search_and_delete_removes_result() {
     let mut app = app();
     app.create().unwrap();

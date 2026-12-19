@@ -98,7 +98,7 @@ See [Product decisions](docs/discovery.md), [Stack comparison](docs/stack-compar
 3. Configure an AI provider in **Settings**, then use **Ask Dendrite** to create a view. Pin a view to keep it; use **What if** to preview changes without modifying your note.
 4. Export your notes as Markdown when you need a portable copy.
 
-**Code execution:** Use **Run** next to a fenced `js`, `javascript`, `bash`, or `sh` block. Editing, opening, and AI actions never run blocks. JavaScript uses a restricted interpreter. Bash is disabled by default and runs with your account permissions if you enable **Allow Desktop Bash Execution** in Settings.
+**Code execution:** Use **Run** next to a fenced `js`, `javascript`, `bash`, or `sh` block. If a block has no supported language, choose **JavaScript** or **Bash** in its header first. Editing, opening, and AI actions never run blocks. JavaScript uses a restricted interpreter. Bash is disabled by default and runs with your account permissions if you enable **Allow Desktop Bash Execution** in Settings.
 
 **Sync between devices:** In Settings, enter the same randomly generated 32-byte key (64 hex digits) on each device. Export an encrypted sync bundle, transfer it and the key separately, then import and merge the bundle on the other device. Only import from trusted peers. Sync uses last-writer-wins at the note, pinned-view, and edge-list level; it does not merge text line by line. There is no account, relay, or automatic transfer. Bundles include sync history, including earlier versions and deletions, and are limited to 16 MiB.
 

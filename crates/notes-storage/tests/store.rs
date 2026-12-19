@@ -709,3 +709,37 @@ fn migrates_v1_database_to_v2_preserving_notes_and_adding_hierarchy_columns() {
     assert_eq!(moved.folder_id, Some(folder.id));
     assert_eq!(store.list_folders().unwrap(), vec![folder]);
 }
+
+#[test]
+fn persists_block_document_marks_colors_and_pinned_views_while_stripping_ephemeral_views() {
+    use notes_domain::{BlockDocument, MarkAction, TextColor};
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join("blocks.sqlite");
+    let pinned_view_id = ViewSpecId::from_u128(77);
+    let ephemeral_view_id = ViewSpecId::from_u128(88);
+
+    let note_id = {
+        let mut store = SqliteNoteStore::open(&path).unwrap();
+        let mut note = store.create_note("Pizza", "# Pizza\nServings: 4").unwrap();
+        let mut doc = BlockDocument::from_markdown("# Pizza\nServings: 4");
+        let servings_id = doc.blocks[1].id;
+        doc.apply_mark(servings_id, 0..8, MarkAction::ToggleUnderline);
+        doc.set_blocks_color(&[servings_id], Some(TextColor::Purple));
+        doc.upsert_view_block(pinned_view_id, false, Some(servings_id));
+        doc.upsert_view_block(ephemeral_view_id, true, None);
+        note.set_document(doc);
+        store.upsert_note(&note).unwrap();
+        note.id
+    };
+
+    let store = SqliteNoteStore::open(&path).unwrap();
+    let reopened = store.get(note_id).unwrap().unwrap();
+    let doc = reopened.document.expect("block document should persist");
+    assert_eq!(doc.blocks.len(), 3);
+    assert_eq!(doc.blocks[1].color, Some(TextColor::Purple));
+    assert!(doc.blocks[1].runs().unwrap()[0].marks.underline);
+    assert!(doc.view_block_id(pinned_view_id).is_some());
+    assert!(doc.view_block_id(ephemeral_view_id).is_none());
+    assert_eq!(store.search("Servings").unwrap(), vec![note_id]);
+}

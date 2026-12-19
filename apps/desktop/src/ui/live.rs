@@ -3,11 +3,13 @@ use std::{
     ops::Range,
 };
 
-use gpui::{Context, EntityInputHandler, Window};
+use gpui::{Context, Window};
 use notes_domain::{ControlValue, NoteId, SourceBinding, ViewSpecId};
 use notes_eval::{EvaluatedView, compute_drift_signature, normalize_zero};
 
-use super::{Editor, report, utf8_to_utf16_offset};
+#[cfg(test)]
+use super::utf8_to_utf16_offset;
+use super::{Editor, report};
 use crate::{
     app_state::{Desktop, Result},
     bindings::{self, DocumentEdit, NumericBinding},
@@ -304,7 +306,7 @@ impl Editor {
         let Some(note) = self.state.note.as_ref() else {
             return;
         };
-        if !value.is_finite() || note.markdown != self.input.read(cx).value().as_ref() {
+        if !value.is_finite() {
             return;
         }
         let value = normalize_zero(value);
@@ -358,9 +360,6 @@ impl Editor {
         let Some(note) = self.state.note.as_ref() else {
             return;
         };
-        if note.markdown != self.input.read(cx).value().as_ref() {
-            return;
-        }
         if !self.is_scenario() {
             self.live.scenario = None;
         }
@@ -407,10 +406,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(note) = self.state.note.as_ref() else {
-            return;
-        };
-        if note.markdown != self.input.read(cx).value().as_ref() {
+        if self.state.note.is_none() {
             return;
         }
         if !self.is_scenario() {
@@ -472,27 +468,23 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let actual = self.input.read(cx).value();
-        if !preview.current(&self.state) || actual.as_ref() != preview.source {
+        if !preview.current(&self.state) {
             return Err("The note or view changed; no preview changes were applied".into());
         }
-        let markdown = preview.markdown();
-        if let Some((range, replacement)) = changed_text(&actual, markdown) {
-            let preserve_ai = compute_drift_signature(&actual) == compute_drift_signature(markdown);
-            let utf16 = utf8_to_utf16_offset(&actual, range.start)
-                ..utf8_to_utf16_offset(&actual, range.end);
-            self.suppress_ai_reset = preserve_ai;
-            self.input.update(cx, |input, cx| {
-                input.replace_text_in_range(Some(utf16), replacement, window, cx);
-            });
-            if self.input.read(cx).value().as_ref() != markdown {
-                self.suppress_ai_reset = false;
-                return Err("The editor did not accept the numeric changes".into());
-            }
-            self.edit(window, cx);
-            self.suppress_ai_reset = false;
-            self.sync_split_texts(window, cx);
+        let edits: Vec<DocumentEdit> = preview.edits.values().cloned().collect();
+        if edits.is_empty() {
+            return Ok(());
         }
+        let updated_doc = notes_eval::apply_edits_to_blocks(&self.blocks.doc, &edits)
+            .ok_or("The editor could not apply these changes to the block document")?;
+        let preserve_ai =
+            compute_drift_signature(&preview.source) == compute_drift_signature(preview.markdown());
+        self.push_block_undo();
+        self.suppress_ai_reset = preserve_ai;
+        self.blocks.doc = updated_doc;
+        self.sync_focused_block_input(window, cx);
+        self.commit_block_document(window, cx);
+        self.suppress_ai_reset = false;
         Ok(())
     }
 }
@@ -664,6 +656,7 @@ pub(super) fn slider_number(value: f32, min: f64, max: f64, step: f64) -> Option
         .then(|| normalize_zero(number.clamp(min, max)))
 }
 
+#[cfg(test)]
 fn changed_text<'a>(old: &str, new: &'a str) -> Option<(Range<usize>, &'a str)> {
     if old == new {
         return None;

@@ -322,10 +322,12 @@ impl Editor {
                     .selected(pinned)
                     .child(icons::icon_sized(icons::PIN, 15., theme::ink()))
                     .tooltip(if pinned { "Unpin view" } else { "Pin view" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.cancel_job();
                         if this.flush_editor(cx) {
                             super::report(&mut this.status, this.state.pin(!pinned), "");
+                            this.sync_view_block_in_doc();
+                            this.commit_block_document(window, cx);
                         }
                         cx.notify();
                     })),

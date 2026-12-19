@@ -1,6 +1,6 @@
 use super::*;
 use gpui::{AnyElement, Focusable};
-use gpui_component::{checkbox::Checkbox, input::Position};
+use gpui_component::checkbox::Checkbox;
 
 fn prose_rows(source: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut fence = None;
@@ -111,52 +111,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (target, local, segment) = if let Some(split) = &self.split_canvas {
-            let (segment, local) = split_row(split.anchor_line, row);
-            (
-                if segment == 0 {
-                    split.top.clone()
-                } else {
-                    split.bottom.clone()
-                },
-                local,
-                Some(segment),
-            )
-        } else {
-            (self.input.clone(), row, None)
-        };
-        target.update(cx, |input, cx| {
-            if local > input.text().offset_to_point(input.text().len()).row {
-                return;
-            }
-            input.set_cursor_position(Position::new(local as u32, 0), window, cx);
-        });
-        if let Some(segment) = segment {
-            let scroll = self.writing_scroll.clone();
-            window.on_next_frame(move |window, cx| {
-                let Some(child) = scroll.bounds_for_item(segment) else {
-                    return;
-                };
-                let y = target
-                    .update(cx, |input, cx| {
-                        let byte = input.text().line_start_offset(local);
-                        let anchor = input.text().offset_to_offset_utf16(byte);
-                        let first = input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
-                        let target = input.bounds_for_range(
-                            anchor..anchor,
-                            Bounds::default(),
-                            window,
-                            cx,
-                        )?;
-                        Some(target.origin.y - first.origin.y)
-                    })
-                    .unwrap_or(px(0.));
-                let view = scroll.bounds();
-                let offset =
-                    (view.top() - child.top() - y).clamp(-scroll.max_offset().height, px(0.));
-                scroll.set_offset(point(px(0.), offset));
-                window.refresh();
-            });
+        let projection = self.blocks.doc.to_eval_markdown_with_map();
+        if let Some(block_id) = projection.block_for_line(row) {
+            self.focus_block(block_id, Some(0), window, cx);
         }
         self.selection = None;
         self.inspected_annotation = None;

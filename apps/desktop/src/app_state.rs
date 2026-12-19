@@ -596,6 +596,7 @@ Flour per serving: 125
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn edit_document(&mut self, document: BlockDocument) -> Result<()> {
         self.stage_document(document)?;
         if self.dirty {
@@ -1125,6 +1126,7 @@ fn bound_controls(
     }
 }
 
+#[derive(Clone)]
 pub struct AnnotationRow {
     pub line: usize,
     pub anchor_byte: usize,
@@ -1229,7 +1231,38 @@ pub fn merged_annotations(
     snapshot: &InlineCalcSnapshot,
     ai_pending: bool,
 ) -> Vec<AnnotationRow> {
-    let mut rows = annotations(text);
+    merge_ai_annotations(text, annotations(text), ai_calcs, snapshot, ai_pending)
+}
+
+pub fn block_annotations(
+    note: &Note,
+    ai_calcs: &[CompiledInlineCalc],
+    snapshot: &InlineCalcSnapshot,
+    ai_pending: bool,
+) -> Vec<AnnotationRow> {
+    let Some(doc) = &note.document else {
+        return merged_annotations(&note.markdown, ai_calcs, snapshot, ai_pending);
+    };
+    let plain = doc.to_eval_markdown_with_map().markdown;
+    let lines: Vec<_> = line_spans(&note.markdown).collect();
+    let rows = annotations(&plain)
+        .into_iter()
+        .filter_map(|mut row| {
+            let span = lines.get(row.line)?;
+            row.anchor_byte = span.start + note.markdown[span.clone()].trim_end().len();
+            Some(row)
+        })
+        .collect();
+    merge_ai_annotations(&note.markdown, rows, ai_calcs, snapshot, ai_pending)
+}
+
+fn merge_ai_annotations(
+    text: &str,
+    mut rows: Vec<AnnotationRow>,
+    ai_calcs: &[CompiledInlineCalc],
+    snapshot: &InlineCalcSnapshot,
+    ai_pending: bool,
+) -> Vec<AnnotationRow> {
     if ai_calcs.is_empty() {
         return rows;
     }
