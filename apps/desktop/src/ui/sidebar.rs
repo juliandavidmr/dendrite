@@ -1128,41 +1128,40 @@ impl Editor {
                     );
                 }),
             )
-            .when(has_children, |row| {
-                row.child(
-                    div()
-                        .id(SharedString::from(format!("note-toggle-{}", id.0)))
-                        .w(px(14.))
-                        .h(px(20.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(has_children, |slot| {
-                            slot.rounded(px(theme::RADIUS_SM))
-                                .hover(|s| s.bg(theme::sidebar_active()))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if !this.expanded_notes.remove(&id) {
-                                            this.expanded_notes.insert(id);
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(icons::icon_sized(
-                                    if expanded {
-                                        icons::CHEVRON_DOWN
-                                    } else {
-                                        icons::CHEVRON_RIGHT
-                                    },
-                                    12.0,
-                                    theme::ink_muted(),
-                                ))
-                        }),
-                )
-            })
+            // Always reserve the chevron slot so leaf notes line up with their expandable siblings.
+            .child(
+                div()
+                    .id(SharedString::from(format!("note-toggle-{}", id.0)))
+                    .w(px(14.))
+                    .h(px(20.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(has_children, |slot| {
+                        slot.rounded(px(theme::RADIUS_SM))
+                            .hover(|s| s.bg(theme::sidebar_active()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if !this.expanded_notes.remove(&id) {
+                                        this.expanded_notes.insert(id);
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icons::icon_sized(
+                                if expanded {
+                                    icons::CHEVRON_DOWN
+                                } else {
+                                    icons::CHEVRON_RIGHT
+                                },
+                                12.0,
+                                theme::ink_muted(),
+                            ))
+                    }),
+            )
             .child(icons::icon_sized(
                 icons::FILE_TEXT,
                 14.0,
