@@ -159,6 +159,7 @@ pub struct Editor {
     folder_draft: Option<FolderDraftMode>,
     context_menu: Option<ContextMenuState>,
     sidebar: bool,
+    sidebar_width: f32,
     views_panel: bool,
     inspecting: bool,
     show_settings: bool,
@@ -270,6 +271,7 @@ impl Editor {
             folder_draft: None,
             context_menu: None,
             sidebar: true,
+            sidebar_width: theme::SIDEBAR_WIDTH,
             views_panel: false,
             inspecting: false,
             show_settings: false,
@@ -334,10 +336,7 @@ impl Editor {
         self.last_open_lens = inline::LensMode::Embedded;
         self.split_canvas = None;
         self.doc_cache = None;
-        self.views_panel = matches!(
-            self.effective_lens_mode(),
-            Some(inline::LensMode::Drawer)
-        );
+        self.views_panel = matches!(self.effective_lens_mode(), Some(inline::LensMode::Drawer));
         self.annotations_dirty = true;
     }
 
@@ -368,10 +367,7 @@ impl Editor {
         self.inspected_annotation = None;
         self.inspecting = false;
         self.controls.clear();
-        self.views_panel = matches!(
-            self.effective_lens_mode(),
-            Some(inline::LensMode::Drawer)
-        );
+        self.views_panel = matches!(self.effective_lens_mode(), Some(inline::LensMode::Drawer));
         let text = self
             .state
             .note
@@ -517,7 +513,9 @@ impl Editor {
             }
             let job_settings = settings.clone();
             let (linked_candidates, linked_texts) = this
-                .update_in(cx, |editor, _, _| editor.state.linked_candidates_with_texts())
+                .update_in(cx, |editor, _, _| {
+                    editor.state.linked_candidates_with_texts()
+                })
                 .unwrap_or_default();
             let result = executor
                 .spawn(async move {
@@ -545,9 +543,10 @@ impl Editor {
                         Ok(JobResult::Analysis(analysis)) => {
                             if !analysis.inline_calcs.is_empty() || !analysis.suggestions.is_empty()
                             {
-                                let _ = editor
-                                    .state
-                                    .save_ai_cache(note_id, &note_markdown, &analysis);
+                                let _ =
+                                    editor
+                                        .state
+                                        .save_ai_cache(note_id, &note_markdown, &analysis);
                             }
                             editor.remember_analysis(note_id, note_markdown, analysis);
                         }
@@ -768,9 +767,7 @@ impl Editor {
         self.busy = true;
         let settings = self.state.settings.clone();
         let (extra_candidates, extra_texts) = match &job {
-            Job::Compile { candidates, .. } => {
-                (Vec::new(), self.state.candidate_texts(candidates))
-            }
+            Job::Compile { candidates, .. } => (Vec::new(), self.state.candidate_texts(candidates)),
             Job::Analyze(_) => self.state.linked_candidates_with_texts(),
             Job::Revise { view, .. } => {
                 let ids: Vec<(NoteId, String)> = view
@@ -799,13 +796,7 @@ impl Editor {
             let job_settings = settings.clone();
             let result = executor
                 .spawn(async move {
-                    run_job_with_candidates(
-                        job_settings,
-                        &note,
-                        job,
-                        extra_candidates,
-                        extra_texts,
-                    )
+                    run_job_with_candidates(job_settings, &note, job, extra_candidates, extra_texts)
                 })
                 .await;
             let _ = this.update_in(cx, |editor, _, cx| {
@@ -845,9 +836,10 @@ impl Editor {
                             editor.install_analysis(&note_markdown, analysis);
                         } else {
                             if !empty {
-                                let _ = editor
-                                    .state
-                                    .save_ai_cache(note_id, &note_markdown, &analysis);
+                                let _ =
+                                    editor
+                                        .state
+                                        .save_ai_cache(note_id, &note_markdown, &analysis);
                             }
                             editor.remember_analysis(note_id, note_markdown, analysis);
                         }
@@ -869,13 +861,6 @@ impl Editor {
         if report(&mut self.status, self.state.apply(), "Applied to note").is_some() {
             self.load_editor(window, cx);
         }
-    }
-
-    fn export(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(id) = self.state.note.as_ref().map(|note| note.id) else {
-            return;
-        };
-        self.export_note_by_id(id, window, cx);
     }
 
     pub(super) fn export_note_by_id(
@@ -1038,8 +1023,7 @@ impl Editor {
             let model = self.live_model()?;
             inline::resolve_anchor_line(&spec, &markdown, &model.0)
         };
-        let Some((top_text, bottom_text, sep_len)) =
-            split_markdown_at_line(&markdown, anchor_line)
+        let Some((top_text, bottom_text, sep_len)) = split_markdown_at_line(&markdown, anchor_line)
         else {
             self.split_canvas = None;
             return None;
@@ -1159,7 +1143,7 @@ impl Editor {
         };
         let viewport_width = window.viewport_size().width;
         let sidebar_w = if self.sidebar {
-            theme::SIDEBAR_WIDTH
+            self.sidebar_width
         } else {
             0.0
         };
@@ -1699,29 +1683,31 @@ impl Editor {
                         .relative()
                         .w_full()
                         .flex_shrink_0()
-                        .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
-                            if event.keystroke.key == "down" {
-                                let at_last = {
-                                    let input = top_for_key.read(cx);
-                                    let rope = input.text();
-                                    let cur_row = rope.offset_to_point(input.cursor()).row;
-                                    let end_row = rope.offset_to_point(rope.len()).row;
-                                    cur_row >= end_row
-                                };
-                                if at_last {
-                                    bottom_for_key.update(cx, |b, cx| {
-                                        b.set_cursor_position(
-                                            gpui_component::input::Position::new(0, 0),
-                                            window,
-                                            cx,
-                                        );
-                                        b.focus(window, cx);
-                                    });
-                                    cx.stop_propagation();
-                                    window.prevent_default();
+                        .capture_key_down(cx.listener(
+                            move |_, event: &KeyDownEvent, window, cx| {
+                                if event.keystroke.key == "down" {
+                                    let at_last = {
+                                        let input = top_for_key.read(cx);
+                                        let rope = input.text();
+                                        let cur_row = rope.offset_to_point(input.cursor()).row;
+                                        let end_row = rope.offset_to_point(rope.len()).row;
+                                        cur_row >= end_row
+                                    };
+                                    if at_last {
+                                        bottom_for_key.update(cx, |b, cx| {
+                                            b.set_cursor_position(
+                                                gpui_component::input::Position::new(0, 0),
+                                                window,
+                                                cx,
+                                            );
+                                            b.focus(window, cx);
+                                        });
+                                        cx.stop_propagation();
+                                        window.prevent_default();
+                                    }
                                 }
-                            }
-                        }))
+                            },
+                        ))
                         .child(
                             Input::new(&top_entity)
                                 .appearance(false)
@@ -1821,13 +1807,7 @@ impl Editor {
                             window,
                             cx,
                         )?;
-                        compute_content_height(
-                            trimmed_len,
-                            rows,
-                            first,
-                            last,
-                            note_layout_pending,
-                        )
+                        compute_content_height(trimmed_len, rows, first, last, note_layout_pending)
                     })
                 })
                 .flatten();
@@ -3282,7 +3262,9 @@ mod tests {
     fn status_is_error_flags_failures_and_ignores_routine_messages() {
         assert!(status_is_error(&"AI: timed out".into()));
         assert!(status_is_error(&"Could not generate the view: boom".into()));
-        assert!(status_is_error(&"This value cannot be written to the note".into()));
+        assert!(status_is_error(
+            &"This value cannot be written to the note".into()
+        ));
         assert!(!status_is_error(&"".into()));
         assert!(!status_is_error(&"Saved locally".into()));
         assert!(!status_is_error(&"Unsaved…".into()));

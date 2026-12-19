@@ -132,12 +132,17 @@ jobs:
             --target "${{ matrix.target }}" \
             --formats "${{ matrix.formats }}" \
             --out-dir dist
-          ls -la dist
+          ls -la apps/desktop/dist
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
         with:
           name: installers-${{ matrix.name }}
-          path: dist/*
+          path: |
+            apps/desktop/dist/*.dmg
+            apps/desktop/dist/*.exe
+            apps/desktop/dist/*.msi
+            apps/desktop/dist/*.deb
+            apps/desktop/dist/*.AppImage
           if-no-files-found: error
 
   publish-release:

@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    Context, CursorStyle, MouseButton, Render, SharedString, Window, WindowControlArea, div,
-    prelude::*, px,
+    Context, CursorStyle, EmptyView, MouseButton, Render, SharedString, Window, WindowControlArea,
+    div, prelude::*, px,
 };
 use gpui_component::{
     InteractiveElementExt as _, Sizable, StyledExt,
@@ -14,6 +14,8 @@ use notes_domain::{Folder, FolderId, MAX_FOLDER_DEPTH, NoteId};
 
 use super::{Editor, context_menu::ContextMenuTarget, icons, settings, theme};
 use crate::app_state::NoteHeader;
+
+struct SidebarResize;
 
 const MAX_VISUAL_INDENT_LEVEL: usize = 8;
 const INDENT_STEP_PX: f32 = 14.0;
@@ -287,7 +289,9 @@ impl Editor {
         };
 
         let folder_draft_label = match &self.folder_draft {
-            Some(FolderDraftMode::Create { parent_id: Some(pid) }) => {
+            Some(FolderDraftMode::Create {
+                parent_id: Some(pid),
+            }) => {
                 let name = self
                     .state
                     .folders()
@@ -311,7 +315,7 @@ impl Editor {
             .flex()
             .child(
                 div()
-                    .w(px(theme::SIDEBAR_WIDTH))
+                    .w(px(self.sidebar_width))
                     .h_full()
                     .flex_shrink_0()
                     .bg(theme::sidebar_bg())
@@ -329,7 +333,8 @@ impl Editor {
                             .items_center()
                             .gap_1p5()
                             .when(is_macos, |bar| {
-                                bar.on_double_click(|_, window, _| window.titlebar_double_click())
+                                bar.pb(px(2.))
+                                    .on_double_click(|_, window, _| window.titlebar_double_click())
                             })
                             .child(
                                 Button::new("sidebar-toggle")
@@ -384,11 +389,8 @@ impl Editor {
                                     .hover(|s| s.bg(theme::sidebar_hover()))
                                     .active(|s| s.bg(theme::sidebar_active()))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        let folder_id = this
-                                            .state
-                                            .note
-                                            .as_ref()
-                                            .and_then(|n| n.folder_id);
+                                        let folder_id =
+                                            this.state.note.as_ref().and_then(|n| n.folder_id);
                                         this.create_note_in(folder_id, None, window, cx);
                                     }))
                                     .child(icons::icon_sized(
@@ -410,7 +412,9 @@ impl Editor {
                                     .gap_2()
                                     .text_size(px(13.5))
                                     .text_color(theme::ink_secondary())
-                                    .hover(|s| s.bg(theme::sidebar_hover()).text_color(theme::ink()))
+                                    .hover(|s| {
+                                        s.bg(theme::sidebar_hover()).text_color(theme::ink())
+                                    })
                                     .active(|s| s.bg(theme::sidebar_active()))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.start_create_folder(None, window, cx);
@@ -433,19 +437,17 @@ impl Editor {
                                     .hover(|s| s.bg(theme::sidebar_hover()))
                                     .child(icons::icon_sized(
                                         icons::SEARCH,
-                                        14.5,
+                                        15.0,
                                         theme::ink_muted(),
                                     ))
                                     .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .child(
-                                                Input::new(&self.search)
-                                                    .appearance(false)
-                                                    .small()
-                                                    .cleanable(true),
-                                            ),
+                                        div().min_w_0().flex_1().child(
+                                            Input::new(&self.search)
+                                                .appearance(false)
+                                                .pl_0()
+                                                .small()
+                                                .cleanable(true),
+                                        ),
                                     ),
                             ),
                     )
@@ -523,7 +525,7 @@ impl Editor {
                                 ),
                         )
                     })
-                    // Section label that also acts as a root drop target to un-nest items
+                    // Keep a root drop target even when the list fills the sidebar.
                     .child(
                         div()
                             .id("sidebar-root-drop-header")
@@ -536,10 +538,7 @@ impl Editor {
                             .border_color(theme::sidebar_bg().opacity(0.0))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .text_size(px(12.))
-                            .font_medium()
-                            .text_color(theme::ink_muted())
+                            .justify_end()
                             .can_drop(|dragged, _, _| dragged.is::<DragItem>())
                             .drag_over::<DragItem>(|style, _, _, _| {
                                 style
@@ -549,7 +548,19 @@ impl Editor {
                             .on_drop(cx.listener(|this, item: &DragItem, _, cx| {
                                 this.drop_to_root(item.clone(), cx);
                             }))
-                            .child("Notes"),
+                            .child(
+                                Button::new("sidebar-new-root-note")
+                                    .ghost()
+                                    .small()
+                                    .compact()
+                                    .size(px(24.))
+                                    .px_0()
+                                    .tooltip("New note at root")
+                                    .child(icons::icon_sized(icons::PLUS, 14., theme::ink_muted()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_note_in(None, None, window, cx);
+                                    })),
+                            ),
                     )
                     // Scrollable single-line tree
                     .child(
@@ -563,17 +574,9 @@ impl Editor {
                             .flex()
                             .flex_col()
                             .gap_0p5()
-                            .children(rows.into_iter().map(|row| match row {
-                                SidebarRow::Folder {
-                                    id,
-                                    name,
-                                    depth,
-                                    expanded,
-                                    has_children,
-                                    item_count,
-                                    is_nested,
-                                } => self
-                                    .render_folder_row(
+                            .children(rows.into_iter().map(|row| {
+                                match row {
+                                    SidebarRow::Folder {
                                         id,
                                         name,
                                         depth,
@@ -581,19 +584,19 @@ impl Editor {
                                         has_children,
                                         item_count,
                                         is_nested,
-                                        cx,
-                                    )
-                                    .into_any_element(),
-                                SidebarRow::Note {
-                                    id,
-                                    title,
-                                    preview,
-                                    depth,
-                                    expanded,
-                                    has_children,
-                                    is_nested,
-                                } => self
-                                    .render_note_row(
+                                    } => self
+                                        .render_folder_row(
+                                            id,
+                                            name,
+                                            depth,
+                                            expanded,
+                                            has_children,
+                                            item_count,
+                                            is_nested,
+                                            cx,
+                                        )
+                                        .into_any_element(),
+                                    SidebarRow::Note {
                                         id,
                                         title,
                                         preview,
@@ -601,10 +604,20 @@ impl Editor {
                                         expanded,
                                         has_children,
                                         is_nested,
-                                        active_id == Some(id),
-                                        cx,
-                                    )
-                                    .into_any_element(),
+                                    } => self
+                                        .render_note_row(
+                                            id,
+                                            title,
+                                            preview,
+                                            depth,
+                                            expanded,
+                                            has_children,
+                                            is_nested,
+                                            active_id == Some(id),
+                                            cx,
+                                        )
+                                        .into_any_element(),
+                                }
                             }))
                             .child(
                                 div()
@@ -663,6 +676,14 @@ impl Editor {
                                 let routing_full = routing_status.clone();
                                 div()
                                     .id("sidebar-routing-status")
+                                    .cursor_pointer()
+                                    .rounded(px(theme::RADIUS_MD))
+                                    .hover(|row| row.bg(theme::sidebar_hover()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if !this.show_settings {
+                                            this.toggle_settings(window, cx);
+                                        }
+                                    }))
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
@@ -698,58 +719,26 @@ impl Editor {
                                     )
                             })
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("settings")
-                                            .ghost()
-                                            .small()
-                                            .compact()
-                                            .px_2()
-                                            .rounded(px(theme::RADIUS_MD))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .text_size(px(13.))
-                                                    .text_color(theme::ink_secondary())
-                                                    .child(icons::icon_sized(
-                                                        icons::SETTINGS,
-                                                        14.5,
-                                                        theme::ink_muted(),
-                                                    ))
-                                                    .child("Settings"),
-                                            )
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.toggle_settings(window, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("export")
-                                            .ghost()
-                                            .small()
-                                            .compact()
-                                            .size(px(28.))
-                                            .px_0()
-                                            .rounded(px(theme::RADIUS_MD))
-                                            .tooltip("Export note (.md)")
-                                            .child(icons::icon_sized(
-                                                icons::DOWNLOAD,
-                                                14.5,
-                                                theme::ink_muted(),
-                                            ))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.export(window, cx)
-                                            })),
-                                    ),
+                                Button::new("settings")
+                                    .ghost()
+                                    .small()
+                                    .compact()
+                                    .size(px(28.))
+                                    .px_0()
+                                    .rounded(px(theme::RADIUS_MD))
+                                    .tooltip("Settings")
+                                    .child(icons::icon_sized(
+                                        icons::SETTINGS,
+                                        14.5,
+                                        theme::ink_muted(),
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_settings(window, cx)
+                                    })),
                             ),
                     ),
             )
-            // 1px vertical boundary with clickable edge strip to collapse sidebar
+            // 1px divider with a wider grab area.
             .child(
                 div()
                     .relative()
@@ -759,7 +748,7 @@ impl Editor {
                     .bg(theme::border_sidebar())
                     .child(
                         div()
-                            .id("sidebar-edge-toggle")
+                            .id("sidebar-edge-resize")
                             .group("sidebar-edge")
                             .absolute()
                             .top(px(theme::TOP_BAR_HEIGHT))
@@ -771,17 +760,19 @@ impl Editor {
                             .items_center()
                             .justify_center()
                             .tooltip(|window, cx| {
-                                Tooltip::new("Click to collapse sidebar").build(window, cx)
+                                Tooltip::new("Drag to resize sidebar").build(window, cx)
                             })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.sidebar = false;
-                                    this.annotations_dirty = true;
-                                    cx.notify();
-                                }),
-                            )
+                            .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| EmptyView))
+                            .on_drag_move(cx.listener(
+                                |this, drag: &gpui::DragMoveEvent<SidebarResize>, _, cx| {
+                                    let width = f32::from(drag.event.position.x).clamp(180., 360.);
+                                    if width != this.sidebar_width {
+                                        this.sidebar_width = width;
+                                        this.annotations_dirty = true;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
                             .child(
                                 div()
                                     .w(px(2.))
@@ -858,11 +849,13 @@ impl Editor {
                     })
                 },
             )
-            .can_drop(move |dragged, _, _| match dragged.downcast_ref::<DragItem>() {
-                Some(DragItem::Folder { id: fid, .. }) => *fid != id,
-                Some(DragItem::Note { .. }) => true,
-                None => false,
-            })
+            .can_drop(
+                move |dragged, _, _| match dragged.downcast_ref::<DragItem>() {
+                    Some(DragItem::Folder { id: fid, .. }) => *fid != id,
+                    Some(DragItem::Note { .. }) => true,
+                    None => false,
+                },
+            )
             .drag_over::<DragItem>(|style, _, _, _| {
                 style
                     .bg(theme::drop_target_bg())
@@ -1043,10 +1036,12 @@ impl Editor {
                     })
                 },
             )
-            .can_drop(move |dragged, _, _| match dragged.downcast_ref::<DragItem>() {
-                Some(DragItem::Note { id: nid, .. }) => *nid != id,
-                _ => false,
-            })
+            .can_drop(
+                move |dragged, _, _| match dragged.downcast_ref::<DragItem>() {
+                    Some(DragItem::Note { id: nid, .. }) => *nid != id,
+                    _ => false,
+                },
+            )
             .drag_over::<DragItem>(|style, _, _, _| {
                 style
                     .bg(theme::drop_target_bg())
@@ -1077,39 +1072,41 @@ impl Editor {
                     );
                 }),
             )
-            .child(
-                div()
-                    .id(SharedString::from(format!("note-toggle-{}", id.0)))
-                    .w(px(14.))
-                    .h(px(20.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(has_children, |slot| {
-                        slot.rounded(px(theme::RADIUS_SM))
-                            .hover(|s| s.bg(theme::sidebar_active()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if !this.expanded_notes.remove(&id) {
-                                        this.expanded_notes.insert(id);
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icons::icon_sized(
-                                if expanded {
-                                    icons::CHEVRON_DOWN
-                                } else {
-                                    icons::CHEVRON_RIGHT
-                                },
-                                12.0,
-                                theme::ink_muted(),
-                            ))
-                    }),
-            )
+            .when(has_children, |row| {
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("note-toggle-{}", id.0)))
+                        .w(px(14.))
+                        .h(px(20.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(has_children, |slot| {
+                            slot.rounded(px(theme::RADIUS_SM))
+                                .hover(|s| s.bg(theme::sidebar_active()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !this.expanded_notes.remove(&id) {
+                                            this.expanded_notes.insert(id);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icons::icon_sized(
+                                    if expanded {
+                                        icons::CHEVRON_DOWN
+                                    } else {
+                                        icons::CHEVRON_RIGHT
+                                    },
+                                    12.0,
+                                    theme::ink_muted(),
+                                ))
+                        }),
+                )
+            })
             .child(icons::icon_sized(
                 icons::FILE_TEXT,
                 14.0,
@@ -1255,11 +1252,7 @@ impl Editor {
     fn drop_to_root(&mut self, item: DragItem, cx: &mut Context<Self>) {
         match item {
             DragItem::Note { id, .. } => {
-                let _ = super::report(
-                    &mut self.status,
-                    self.state.move_note(id, None, None),
-                    "",
-                );
+                let _ = super::report(&mut self.status, self.state.move_note(id, None, None), "");
             }
             DragItem::Folder { id, .. } => {
                 let _ = super::report(&mut self.status, self.state.move_folder(id, None), "");
@@ -1318,7 +1311,12 @@ mod tests {
         }
     }
 
-    fn make_header(id: u128, title: &str, folder: Option<u128>, parent: Option<u128>) -> NoteHeader {
+    fn make_header(
+        id: u128,
+        title: &str,
+        folder: Option<u128>,
+        parent: Option<u128>,
+    ) -> NoteHeader {
         NoteHeader {
             id: NoteId::from_u128(id),
             title: title.into(),
