@@ -259,7 +259,6 @@ impl Editor {
                                             this.controls.clear();
                                             this.discard_live_changes();
                                             this.lens_mode = None;
-                                            this.split_canvas = None;
                                             report(&mut this.status, this.state.dismiss(), "");
                                             cx.notify();
                                         })),
@@ -504,8 +503,8 @@ impl Editor {
                                                                 )
                                                             }
                                                             Err(error) => {
-                                                                this.status =
-                                                                    error.to_string().into()
+                                                                this.status
+                                                                    .set_error(error.to_string())
                                                             }
                                                         }
                                                     }

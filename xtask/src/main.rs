@@ -38,7 +38,11 @@ fn allowed(
             &["notes-domain"],
             &["rusqlite", "serde_json"],
         ),
-        "notes-ai" => ("crates/notes-ai", &["notes-domain"], &["serde", "serde_json"]),
+        "notes-ai" => (
+            "crates/notes-ai",
+            &["notes-domain"],
+            &["serde", "serde_json"],
+        ),
         "notes-runner" => ("crates/notes-runner", &["notes-domain"], &["serde_json"]),
         "notes-sync" => (
             "crates/notes-sync",

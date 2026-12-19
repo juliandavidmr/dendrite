@@ -11,9 +11,7 @@ use gpui_component::{
 use notes_ai::{
     FastModeSupport, cli_fast_mode_support, cloud_fast_mode_support, ollama_fast_mode_support,
 };
-use notes_domain::{
-    AiRoutingConfig, CloudProviderKind, DesktopCli, ProviderConfig, TaskCategory,
-};
+use notes_domain::{AiRoutingConfig, CloudProviderKind, DesktopCli, ProviderConfig, TaskCategory};
 
 use super::{Editor, InputEntity, field, report, theme};
 
@@ -102,10 +100,7 @@ impl ReasoningEffort {
             Self::High => "high",
         };
         match cli {
-            DesktopCli::Codex => vec![
-                "-c".into(),
-                format!("model_reasoning_effort=\"{level}\""),
-            ],
+            DesktopCli::Codex => vec!["-c".into(), format!("model_reasoning_effort=\"{level}\"")],
             DesktopCli::Agy | DesktopCli::Grok => vec!["--effort".into(), level.into()],
             DesktopCli::Claude | DesktopCli::OpenCode => Vec::new(),
         }
@@ -351,9 +346,9 @@ fn provider_model(config: &ProviderConfig) -> String {
 
 fn provider_reasoning(config: &ProviderConfig) -> ReasoningEffort {
     match config {
-        ProviderConfig::DesktopCli { cli, extra_args, .. } => {
-            ReasoningEffort::from_extra_args(*cli, extra_args)
-        }
+        ProviderConfig::DesktopCli {
+            cli, extra_args, ..
+        } => ReasoningEffort::from_extra_args(*cli, extra_args),
         _ => ReasoningEffort::Default,
     }
 }
@@ -724,7 +719,7 @@ impl Editor {
                 extra_args: self.selected_effort(cx).to_extra_args(cli),
             }),
             _ => {
-                self.status = "Enter a valid endpoint, model, and API key environment variable where required.".into();
+                self.status.set_error("Enter a valid endpoint, model, and API key environment variable where required.");
                 cx.notify();
                 return;
             }
@@ -757,7 +752,8 @@ impl Editor {
         let mut key = [0; 32];
         let text = text.trim();
         if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            self.status = "Enter a shared sync key with 64 hexadecimal digits.".into();
+            self.status
+                .set_error("Enter a shared sync key with 64 hexadecimal digits.");
             cx.notify();
             return;
         }
@@ -796,8 +792,9 @@ impl Editor {
                                 report(&mut this.status, result, "Sync bundle merged")
                             {
                                 this.load_editor(window, cx);
-                                this.status =
-                                    format!("Sync bundle merged ({count} new operations)").into();
+                                this.status.set_info(format!(
+                                    "Sync bundle merged ({count} new operations)"
+                                ));
                             }
                         } else {
                             report(
@@ -808,13 +805,82 @@ impl Editor {
                         }
                     }
                     Ok(Ok(_)) => {}
-                    Ok(Err(error)) => this.status = error.to_string().into(),
-                    Err(_) => this.status = "Sync file picker closed".into(),
+                    Ok(Err(error)) => this.status.set_error(error.to_string()),
+                    Err(_) => this.status.set_info("Sync file picker closed"),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Appearance: follow the system theme (default, like Obsidian/Notion) or force one.
+    fn appearance_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = theme::preference();
+        let option = |id: &'static str, label: &'static str, value: theme::ThemePreference| {
+            let selected = current == value;
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .rounded(px(theme::RADIUS_SM))
+                .cursor_pointer()
+                .text_size(px(theme::TEXT_UI_SMALL))
+                .text_color(if selected {
+                    theme::ink()
+                } else {
+                    theme::ink_muted()
+                })
+                .when(selected, |tab| {
+                    tab.bg(theme::segmented_thumb()).shadow(theme::shadow_chip())
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_theme(value, window, cx);
+                }))
+                .child(label)
+        };
+        div()
+            .w_full()
+            .bg(theme::canvas())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .rounded(px(theme::RADIUS_LG))
+            .shadow(theme::shadow_chip())
+            .p_5()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .text_color(theme::ink())
+                            .child("Appearance"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_UI_SMALL))
+                            .text_color(theme::ink_muted())
+                            .child("Theme for the whole app. System follows your OS setting."),
+                    ),
+            )
+            .child(
+                div()
+                    .p_0p5()
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(theme::segmented_track())
+                    .flex()
+                    .gap_0p5()
+                    .child(option("theme-system", "System", theme::ThemePreference::System))
+                    .child(option("theme-light", "Light", theme::ThemePreference::Light))
+                    .child(option("theme-dark", "Dark", theme::ThemePreference::Dark)),
+            )
     }
 
     pub(super) fn settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -857,6 +923,7 @@ impl Editor {
                             ),
                     ),
             )
+            .child(self.appearance_section(cx))
             // Section 1: AI Routing & Providers
             .child(
                 div()
@@ -1275,7 +1342,11 @@ mod tests {
             ReasoningEffort::High.to_extra_args(DesktopCli::Grok),
             vec!["--effort", "high"]
         );
-        assert!(ReasoningEffort::Low.to_extra_args(DesktopCli::Claude).is_empty());
+        assert!(
+            ReasoningEffort::Low
+                .to_extra_args(DesktopCli::Claude)
+                .is_empty()
+        );
     }
 
     #[test]

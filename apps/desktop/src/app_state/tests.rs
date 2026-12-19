@@ -394,13 +394,11 @@ fn desktop_manages_folders_nested_notes_paths_and_background_delete() {
 
     assert_eq!(app.note_path(parent_id), "Work / Active");
     assert_eq!(app.note_path(child_id), "Work / Active / Roadmap");
-    assert_eq!(app.note_folder_name(child_id).as_deref(), Some("Active"));
 
     // Move parent to root; child follows out of folder.
     app.move_note(parent_id, None, None).unwrap();
     assert_eq!(app.note_path(parent_id), "");
     assert_eq!(app.note_path(child_id), "Roadmap");
-    assert_eq!(app.note_folder_name(child_id), None);
 
     // Move folder to root and delete parent folder; child folder survives at root.
     app.move_folder(sub_folder.id, None).unwrap();
@@ -500,10 +498,7 @@ fn example_2_masa_de_pizza_bindings_annotations_and_smart_step() {
     assert_eq!(smart_step(hydration.value, hydration.format), 0.05);
 
     let rows = annotations(md);
-    assert!(
-        rows.iter()
-            .any(|row| row.line == 6 && row.display == "0.3")
-    );
+    assert!(rows.iter().any(|row| row.line == 6 && row.display == "0.3"));
 }
 
 #[test]
@@ -653,4 +648,94 @@ fn recipe_example_is_separate_and_updates_without_ai() {
         app.view.is_some(),
         "example view remains available when reopened"
     );
+}
+
+#[test]
+fn switching_notes_never_drops_staged_edits() {
+    let mut app = app();
+    let first = app.create_titled("First").unwrap();
+    let second = app.create_titled("Second").unwrap();
+    app.open(first).unwrap();
+    app.stage_edit("# First\nunsaved line".into()).unwrap();
+    assert!(app.is_dirty());
+    app.open(second).unwrap();
+    app.open(first).unwrap();
+    assert_eq!(app.note.as_ref().unwrap().markdown, "# First\nunsaved line");
+    assert!(!app.is_dirty());
+}
+
+#[test]
+fn trashed_notes_restore_in_place_and_purge_permanently() {
+    let mut app = app();
+    let parent = app.create_titled("Parent").unwrap();
+    let child = app.create_in(None, Some(parent)).unwrap();
+    app.edit("# Child\nkeep me".into()).unwrap();
+    app.delete_note_by_id(child).unwrap();
+    assert!(!app.note_exists(child));
+    let trash = app.trashed_notes().unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].title, "Child");
+
+    app.restore_note(child).unwrap();
+    assert!(app.note_exists(child));
+    assert!(app.trashed_notes().unwrap().is_empty());
+    let header = app
+        .note_headers()
+        .iter()
+        .find(|header| header.id == child)
+        .unwrap();
+    assert_eq!(header.parent_note_id, Some(parent));
+    assert_eq!(app.notes("keep").unwrap(), vec![(child, "Child".into())]);
+
+    app.delete_note_by_id(child).unwrap();
+    app.purge_note(child).unwrap();
+    assert!(app.trashed_notes().unwrap().is_empty());
+    assert!(app.restore_note(child).is_err());
+}
+
+#[test]
+fn titled_notes_keep_their_title_as_first_heading() {
+    let mut app = app();
+    let id = app.create_titled("  Trip to Rome ").unwrap();
+    let note = app.note.as_ref().unwrap();
+    assert_eq!(note.id, id);
+    assert_eq!(note.title, "Trip to Rome");
+    assert_eq!(note.markdown, "# Trip to Rome");
+}
+
+#[test]
+fn duplicating_a_note_keeps_its_location_and_retitles_the_copy() {
+    let mut app = app();
+    let parent = app.create_titled("Parent").unwrap();
+    let child = app.create_in(None, Some(parent)).unwrap();
+    app.edit("# Plan\nstep one".into()).unwrap();
+    let copy = app.duplicate_note(child).unwrap();
+    let note = app.note.as_ref().unwrap();
+    assert_eq!(note.id, copy);
+    assert_eq!(note.title, "Plan (copy)");
+    assert_eq!(note.markdown, "# Plan (copy)\nstep one");
+    assert_eq!(note.parent_note_id, Some(parent));
+}
+
+#[test]
+fn backlinks_and_portable_export_use_note_links() {
+    let mut app = app();
+    let target = app.create_titled("Rome").unwrap();
+    let source = app.create_titled("Trip").unwrap();
+    app.edit(format!("# Trip\nVisit [Rome](dendrite:{})\n- pack\nafter list", target.0))
+        .unwrap();
+    assert_eq!(app.backlinks(target), vec![(source, "Trip".to_owned())]);
+    assert!(app.backlinks(source).is_empty());
+    assert_eq!(app.note_by_title("rome"), Some(target));
+    assert_eq!(
+        app.portable_markdown(source).unwrap(),
+        "# Trip\nVisit [[Rome]]\n\n- pack\n\nafter list\n"
+    );
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("trip.md");
+    app.export(source, &path).unwrap();
+    let exported = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(exported.contains("[[Rome]]"));
 }

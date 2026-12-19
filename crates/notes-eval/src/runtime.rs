@@ -341,7 +341,10 @@ fn lookup_in_map<'a>(map: &'a BTreeMap<String, EvalValue>, name: &str) -> Option
         return Some(value);
     }
     let exact = normalize_key(name);
-    if let Some(value) = map.iter().find_map(|(k, v)| (normalize_key(k) == exact).then_some(v)) {
+    if let Some(value) = map
+        .iter()
+        .find_map(|(k, v)| (normalize_key(k) == exact).then_some(v))
+    {
         return Some(value);
     }
     let base = normalize_base_key(name);

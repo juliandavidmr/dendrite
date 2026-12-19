@@ -118,7 +118,16 @@ pub trait NoteStore {
     fn get_note(&self, id: NoteId) -> Result<Option<Note>, StoreError>;
     /// Updates a live note only if the input revision matches; returns the freshly stored note.
     fn upsert_note(&mut self, note: &Note) -> Result<Note, StoreError>;
+    /// Moves a note to the trash. Its folder and parent are kept so it can be restored in place;
+    /// live children are promoted to the deleted note's parent.
     fn soft_delete_note(&mut self, id: NoteId) -> Result<(), StoreError>;
+    /// Trashed notes that can still be restored, most recently deleted first.
+    fn list_trashed_notes(&self) -> Result<Vec<Note>, StoreError>;
+    /// Restores a trashed note to its original folder/parent when they still exist,
+    /// otherwise to the root.
+    fn restore_note(&mut self, id: NoteId) -> Result<Note, StoreError>;
+    /// Permanently erases a trashed note's content. The tombstone row stays for sync.
+    fn purge_note(&mut self, id: NoteId) -> Result<(), StoreError>;
     fn list_notes(&self) -> Result<Vec<Note>, StoreError>;
     fn search_notes(&self, query: &str, limit: usize) -> Result<Vec<NoteSearchHit>, StoreError>;
     fn find_note_candidates(
@@ -337,8 +346,7 @@ fn read_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
 }
 
 const FOLDER_FIELDS: &str = "id, name, parent_id, sort_order, created_at_ms, modified_at_ms";
-const NOTE_FIELDS: &str =
-    "id, title, markdown, blocks_json, folder_id, parent_note_id, revision, created_at_ms, modified_at_ms, deleted";
+const NOTE_FIELDS: &str = "id, title, markdown, blocks_json, folder_id, parent_note_id, revision, created_at_ms, modified_at_ms, deleted";
 const INSERT_NOTE: &str =
     "INSERT INTO notes (id,title,markdown,blocks_json,folder_id,parent_note_id,revision,created_at_ms,modified_at_ms,deleted,fts_id)
      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,(SELECT coalesce(max(fts_id),0)+1 FROM notes))";
@@ -575,9 +583,8 @@ impl NoteStore for SqliteNoteStore {
             }
         }
         if !queue.is_empty() {
-            let mut update_desc = tx.prepare(
-                "UPDATE notes SET folder_id = ?2 WHERE id = ?1 AND deleted = 0",
-            )?;
+            let mut update_desc =
+                tx.prepare("UPDATE notes SET folder_id = ?2 WHERE id = ?1 AND deleted = 0")?;
             while let Some(desc_id) = queue.pop_front() {
                 update_desc.execute(params![desc_id.0.to_string(), folder_param])?;
                 if let Some(kids) = children.get(&desc_id) {
@@ -779,13 +786,90 @@ impl NoteStore for SqliteNoteStore {
                 params![parent.map(|p| p.0.to_string()), id_param],
             )?;
             tx.execute(
-                "UPDATE notes SET deleted = 1, folder_id = NULL, parent_note_id = NULL,
+                "UPDATE notes SET deleted = 1,
                      revision = revision + 1, modified_at_ms = max(modified_at_ms + 1, ?2)
                  WHERE id = ?1 AND deleted = 0",
                 params![id_param, now_ms()],
             )?;
             tx.execute("DELETE FROM note_ai_cache WHERE note_id = ?1", [&id_param])?;
         }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn list_trashed_notes(&self) -> Result<Vec<Note>, StoreError> {
+        let mut statement = self.0.prepare(&format!(
+            "SELECT {NOTE_FIELDS} FROM notes
+             WHERE deleted = 1 AND NOT (title = '' AND markdown = '')
+             ORDER BY modified_at_ms DESC, revision DESC, fts_id DESC"
+        ))?;
+        Ok(statement
+            .query_map([], read_note)?
+            .collect::<Result<_, _>>()?)
+    }
+
+    fn restore_note(&mut self, id: NoteId) -> Result<Note, StoreError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id_param = id.0.to_string();
+        let location: Option<(Option<FolderId>, Option<NoteId>)> = tx
+            .query_row(
+                "SELECT folder_id, parent_note_id FROM notes
+                 WHERE id = ?1 AND deleted = 1 AND NOT (title = '' AND markdown = '')",
+                [&id_param],
+                |row| Ok((opt_folder_id(row, 0)?, opt_note_id(row, 1)?)),
+            )
+            .optional()?;
+        let (folder, parent) = location.ok_or(StoreError::NoteNotFound(id))?;
+        let folder = match folder {
+            Some(folder) if ensure_folder_exists(&tx, folder).is_ok() => Some(folder),
+            _ => None,
+        };
+        let parents = load_live_note_parents(&tx)?;
+        let parent = parent.filter(|parent| parents.contains_key(parent));
+        let folder = match parent {
+            Some(parent) => live_note_folder(&tx, parent)?,
+            None => folder,
+        };
+        tx.execute(
+            "UPDATE notes SET deleted = 0, folder_id = ?2, parent_note_id = ?3,
+                 revision = revision + 1, modified_at_ms = max(modified_at_ms + 1, ?4)
+             WHERE id = ?1",
+            params![
+                id_param,
+                folder.map(|f| f.0.to_string()),
+                parent.map(|p| p.0.to_string()),
+                now_ms()
+            ],
+        )?;
+        tx.commit()?;
+        self.get(id)?.ok_or(StoreError::NoteNotFound(id))
+    }
+
+    fn purge_note(&mut self, id: NoteId) -> Result<(), StoreError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id_param = id.0.to_string();
+        let changed = tx.execute(
+            "UPDATE notes SET title = '', markdown = '', blocks_json = NULL,
+                 folder_id = NULL, parent_note_id = NULL,
+                 revision = revision + 1, modified_at_ms = max(modified_at_ms + 1, ?2)
+             WHERE id = ?1 AND deleted = 1",
+            params![id_param, now_ms()],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NoteNotFound(id));
+        }
+        tx.execute(
+            "DELETE FROM pinned_views WHERE source_note_id = ?1",
+            [&id_param],
+        )?;
+        tx.execute(
+            "DELETE FROM note_edges WHERE dependent_id = ?1 OR dependency_id = ?1",
+            [&id_param],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -907,7 +991,12 @@ impl NoteStore for SqliteNoteStore {
                  source_markdown = excluded.source_markdown,
                  analysis_json = excluded.analysis_json,
                  updated_at_ms = excluded.updated_at_ms",
-            params![note_id.0.to_string(), source_markdown, analysis_json, now_ms()],
+            params![
+                note_id.0.to_string(),
+                source_markdown,
+                analysis_json,
+                now_ms()
+            ],
         )?;
         Ok(())
     }

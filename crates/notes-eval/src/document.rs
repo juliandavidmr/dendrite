@@ -276,8 +276,7 @@ pub fn parse_document(source: &str) -> DocumentModel {
                 if row_cells.len() == headers.len() && !row_cells.is_empty() {
                     let row_label = row_cells[0].0.to_owned();
                     let row_key = normalize_key(&row_label);
-                    for ((cell_text, range), col_label) in
-                        row_cells.into_iter().zip(headers.iter())
+                    for ((cell_text, range), col_label) in row_cells.into_iter().zip(headers.iter())
                     {
                         let parsed = parse_number(cell_text);
                         let (span, number) = if let Some(p) = parsed {
@@ -500,9 +499,7 @@ impl DocumentModel {
     }
 
     pub fn match_checklist(&self, index: usize) -> Option<&ChecklistSpan> {
-        self.checklist_items
-            .iter()
-            .find(|item| item.index == index)
+        self.checklist_items.iter().find(|item| item.index == index)
     }
 }
 
@@ -587,11 +584,11 @@ pub fn apply_document_edits(source: &str, edits: &[DocumentEdit]) -> Option<Stri
     let verified = parse_document(&updated);
     for edit in edits {
         let ok = match edit {
-            DocumentEdit::SetNumber { key, value } => verified
-                .find_input_by_key(key)
-                .is_some_and(|input| {
+            DocumentEdit::SetNumber { key, value } => {
+                verified.find_input_by_key(key).is_some_and(|input| {
                     normalize_zero(input.value).to_bits() == normalize_zero(*value).to_bits()
-                }),
+                })
+            }
             DocumentEdit::SetTableCellNumber {
                 row_key,
                 column,

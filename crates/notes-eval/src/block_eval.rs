@@ -3,8 +3,8 @@ use notes_domain::{
 };
 
 use crate::{
-    ChecklistSpan, DocumentEdit, DocumentInput, DocumentModel, TableCellSpan,
-    apply_document_edits, normalize_base_key, normalize_key, parse_document,
+    ChecklistSpan, DocumentEdit, DocumentInput, DocumentModel, TableCellSpan, apply_document_edits,
+    normalize_base_key, normalize_key, parse_document,
 };
 
 #[derive(Clone, Debug, PartialEq)]

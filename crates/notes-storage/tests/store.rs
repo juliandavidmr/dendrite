@@ -557,7 +557,9 @@ fn folders_enforce_200_depth_limit_cycles_and_safe_reparenting() {
     assert_eq!(moved.parent_id, Some(chain[MAX_FOLDER_DEPTH - 3].id));
 
     // Rename & delete reparents child folder and contained notes to deleted folder's parent.
-    let renamed = store.rename_folder(extra_child.id, "Renamed Child").unwrap();
+    let renamed = store
+        .rename_folder(extra_child.id, "Renamed Child")
+        .unwrap();
     assert_eq!(renamed.name, "Renamed Child");
     let note = store
         .create_note_in("Inside", "body", Some(extra_parent.id), None)
@@ -570,7 +572,10 @@ fn folders_enforce_200_depth_limit_cycles_and_safe_reparenting() {
         .into_iter()
         .find(|f| f.id == extra_child.id)
         .unwrap();
-    assert_eq!(updated_child.parent_id, Some(chain[MAX_FOLDER_DEPTH - 3].id));
+    assert_eq!(
+        updated_child.parent_id,
+        Some(chain[MAX_FOLDER_DEPTH - 3].id)
+    );
     let updated_note = store.get(note.id).unwrap().unwrap();
     assert_eq!(updated_note.folder_id, Some(chain[MAX_FOLDER_DEPTH - 3].id));
 }
@@ -598,7 +603,10 @@ fn note_hierarchy_supports_200_levels_folder_propagation_and_delete_promotion() 
     // Moving root to folder_b propagates folder_id to all descendants.
     let moved_root = store.move_note(root.id, Some(folder_b.id), None).unwrap();
     assert_eq!(moved_root.folder_id, Some(folder_b.id));
-    assert_eq!(store.get(child.id).unwrap().unwrap().folder_id, Some(folder_b.id));
+    assert_eq!(
+        store.get(child.id).unwrap().unwrap().folder_id,
+        Some(folder_b.id)
+    );
     assert_eq!(
         store.get(grandchild.id).unwrap().unwrap().folder_id,
         Some(folder_b.id)
@@ -742,4 +750,68 @@ fn persists_block_document_marks_colors_and_pinned_views_while_stripping_ephemer
     assert!(doc.view_block_id(pinned_view_id).is_some());
     assert!(doc.view_block_id(ephemeral_view_id).is_none());
     assert_eq!(store.search("Servings").unwrap(), vec![note_id]);
+}
+
+#[test]
+fn trash_restores_notes_in_place_and_purge_erases_content() {
+    let mut store = SqliteNoteStore::open(":memory:").unwrap();
+    let folder = store.create_folder("Projects", None).unwrap();
+    let parent = store
+        .create_note_in("Parent", "# Parent", Some(folder.id), None)
+        .unwrap();
+    let child = store
+        .create_note_in(
+            "Child",
+            "# Child\nsecret plan",
+            Some(folder.id),
+            Some(parent.id),
+        )
+        .unwrap();
+    let grandchild = store
+        .create_note_in("Grandchild", "deep", Some(folder.id), Some(child.id))
+        .unwrap();
+
+    store.soft_delete_note(child.id).unwrap();
+    let trashed = store.list_trashed_notes().unwrap();
+    assert_eq!(trashed.len(), 1);
+    assert_eq!(trashed[0].id, child.id);
+    assert!(store.search_notes("secret", 10).unwrap().is_empty());
+    // Live children are promoted, the trashed note keeps its original location.
+    assert_eq!(
+        store.get(grandchild.id).unwrap().unwrap().parent_note_id,
+        Some(parent.id)
+    );
+
+    let restored = store.restore_note(child.id).unwrap();
+    assert!(!restored.sync.deleted);
+    assert_eq!(restored.folder_id, Some(folder.id));
+    assert_eq!(restored.parent_note_id, Some(parent.id));
+    assert_eq!(restored.markdown, "# Child\nsecret plan");
+    assert_eq!(store.search("secret").unwrap(), vec![child.id]);
+    assert!(store.list_trashed_notes().unwrap().is_empty());
+    assert!(matches!(
+        store.restore_note(child.id),
+        Err(StoreError::NoteNotFound(_))
+    ));
+
+    // A missing parent falls back to the root of the original folder.
+    store.soft_delete_note(child.id).unwrap();
+    store.soft_delete_note(parent.id).unwrap();
+    let orphan = store.restore_note(child.id).unwrap();
+    assert_eq!(orphan.parent_note_id, None);
+    assert_eq!(orphan.folder_id, Some(folder.id));
+
+    store.purge_note(parent.id).unwrap();
+    assert!(store.list_trashed_notes().unwrap().is_empty());
+    let tombstone = store.get_note(parent.id).unwrap().unwrap();
+    assert!(tombstone.sync.deleted);
+    assert!(tombstone.markdown.is_empty());
+    assert!(matches!(
+        store.restore_note(parent.id),
+        Err(StoreError::NoteNotFound(_))
+    ));
+    assert!(matches!(
+        store.purge_note(child.id),
+        Err(StoreError::NoteNotFound(_))
+    ));
 }

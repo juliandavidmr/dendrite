@@ -1,13 +1,23 @@
+mod actions;
+mod ai_gate;
 mod block_editor;
-mod code;
+mod breadcrumbs;
+mod commands;
 mod context_menu;
 mod derived;
+#[cfg(test)]
+mod editor_tests;
 pub mod icons;
 mod inline;
 mod live;
+mod navigation;
+mod palette;
 mod settings;
 mod sidebar;
+mod status;
 pub mod theme;
+mod trash;
+mod ui_state;
 mod writing;
 
 use std::{
@@ -18,14 +28,14 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt as _, App, AppContext, Bounds, Context, Entity, EntityInputHandler,
-    KeyDownEvent, MouseButton, Pixels, SharedString, Subscription, Task, Transformation, Window,
+    Animation, AnimationExt as _, App, AppContext, Context, Entity, EntityInputHandler,
+    KeyDownEvent, MouseButton, SharedString, Subscription, Task, Transformation, Window,
     WindowControlArea, div, percentage, point, prelude::*, px, size,
 };
 use gpui_component::{
-    InteractiveElementExt as _, RopeExt as _, Sizable, StyledExt,
+    InteractiveElementExt as _, Sizable, StyledExt,
     button::{Button, ButtonVariants},
-    input::{Enter, Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     tooltip::Tooltip,
 };
 use notes_ai::{AiError, CompileOutcome};
@@ -33,7 +43,6 @@ use notes_domain::{
     AiRoutingConfig, CompiledInlineCalc, FolderId, InlineCalcKind, Note, NoteId, ProactiveAnalysis,
     ProviderConfig, Suggestion, TaskCategory, ViewSpec, ViewSpecId,
 };
-use notes_runner::CodeBlock;
 use notes_storage::NoteCandidate;
 
 use crate::app_state::{
@@ -47,13 +56,10 @@ type InputEntity = Entity<InputState>;
 
 const EDITOR_PAD_X: f32 = 26.0;
 const EDITOR_PAD_Y: f32 = 8.0;
-const ANNOTATION_GAP_X: f32 = 12.0;
 const ANALYSIS_HISTORY_LIMIT: usize = 8;
 
 struct CachedAnnotation {
     row: AnnotationRow,
-    utf16: usize,
-    label: String,
 }
 
 struct AnnotationCache {
@@ -75,28 +81,6 @@ struct EditorDocCache {
     selection: Option<Range<usize>>,
     drifted: bool,
     local_suggestions: Vec<Suggestion>,
-    code_blocks: Vec<CodeBlock>,
-}
-
-struct SplitCanvas {
-    anchor_line: usize,
-    top: InputEntity,
-    bottom: InputEntity,
-    _subs: Vec<Subscription>,
-}
-
-struct PositionedAnnotation {
-    line: usize,
-    left: Pixels,
-    top: Pixels,
-    height: Pixels,
-    kind: InlineCalcKind,
-    label: String,
-    expression: String,
-    display: String,
-    is_error: bool,
-    is_ai: bool,
-    is_loading: bool,
 }
 
 pub(super) enum Job {
@@ -141,7 +125,6 @@ pub struct Editor {
     live: live::LiveState,
     lens_mode: Option<inline::LensMode>,
     last_open_lens: inline::LensMode,
-    split_canvas: Option<SplitCanvas>,
     syncing_split: bool,
     suppress_ai_reset: bool,
     syncing_controls: bool,
@@ -164,14 +147,13 @@ pub struct Editor {
     sidebar: bool,
     sidebar_width: f32,
     views_panel: bool,
-    exact_number: Option<inline::ExactNumberEdit>,
     writing_scroll: gpui::ScrollHandle,
     inspecting: bool,
     show_settings: bool,
     annotations_dirty: bool,
     note_layout_pending: bool,
     inspected_annotation: Option<usize>,
-    status: SharedString,
+    status: status::Status,
     code_output: HashMap<usize, (bool, SharedString)>,
     dirty_save: bool,
     save_job: Option<Task<()>>,
@@ -180,21 +162,47 @@ pub struct Editor {
     suggest_job: Option<Task<()>>,
     suggest_busy: bool,
     last_suggested: Option<(NoteId, String)>,
+    /// Markdown the in-flight proactive job was scheduled for.
+    suggest_source: Option<(NoteId, String)>,
+    /// Markdown the last Derived View drift revision was scheduled for.
+    drift_source: Option<(NoteId, String)>,
+    palette: Option<palette::PaletteState>,
+    palette_input: InputEntity,
+    nav: navigation::NavHistory,
+    trash_open: bool,
+    /// Focus target for the editor itself (block-selection mode, no note open).
+    focus_handle: gpui::FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Installs app-wide key bindings, menus and lifecycle hooks.
+pub fn init(cx: &mut App) {
+    actions::bind(cx);
+    cx.set_menus(actions::menus());
+    cx.on_window_closed(|cx| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
 }
 
 fn field(placeholder: &str, window: &mut Window, cx: &mut Context<Editor>) -> InputEntity {
     cx.new(|cx| InputState::new(window, cx).placeholder(placeholder.to_owned()))
 }
 
-fn report<T>(status: &mut SharedString, result: Result<T>, success: &'static str) -> Option<T> {
+/// Records `result` in the status line: errors stay until dismissed, successes only replace
+/// the status when `success` is non-empty (routine saves are silent, like Notion).
+fn report<T>(status: &mut status::Status, result: Result<T>, success: &'static str) -> Option<T> {
     match result {
         Ok(value) => {
-            *status = success.into();
+            if !success.is_empty() {
+                status.set_info(success);
+            }
             Some(value)
         }
         Err(error) => {
-            *status = error.to_string().into();
+            status.set_error(error.to_string());
             None
         }
     }
@@ -208,13 +216,28 @@ impl Editor {
                 .multi_line(true)
                 .placeholder("Start writing… Type @ to link a note.")
         });
-        let search = field("Search", window, cx);
+        let search = field("Search notes", window, cx);
         let folder_input = field("Folder name", window, cx);
         let ask = field("Ask Dendrite to create a view…", window, cx);
         let refine = field("Refine this view…", window, cx);
         let inspector = cx.new(|cx| InputState::new(window, cx).multi_line(true).rows(12));
         let settings = settings::Settings::new(window, cx);
+        let palette_input = field("Search notes or type a command…", window, cx);
         let subscriptions = vec![
+            cx.subscribe_in(
+                &palette_input,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.confirm_palette(None, window, cx),
+                    InputEvent::Change => {
+                        if let Some(palette) = this.palette.as_mut() {
+                            palette.selected = 0;
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ),
             cx.subscribe_in(
                 &blocks.active_input,
                 window,
@@ -254,7 +277,10 @@ impl Editor {
         let entity = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             entity
-                .update(cx, |editor, cx| editor.flush_editor(cx))
+                .update(cx, |editor, cx| {
+                    editor.persist_ui_state();
+                    editor.flush_editor(cx)
+                })
                 .unwrap_or(true)
         });
         let mut editor = Self {
@@ -271,7 +297,6 @@ impl Editor {
             live: Default::default(),
             lens_mode: None,
             last_open_lens: inline::LensMode::Embedded,
-            split_canvas: None,
             syncing_split: false,
             suppress_ai_reset: false,
             syncing_controls: false,
@@ -294,14 +319,13 @@ impl Editor {
             sidebar: true,
             sidebar_width: theme::SIDEBAR_WIDTH,
             views_panel: false,
-            exact_number: None,
             writing_scroll: gpui::ScrollHandle::new(),
             inspecting: false,
             show_settings: false,
             annotations_dirty: true,
             note_layout_pending: true,
             inspected_annotation: None,
-            status: "".into(),
+            status: status::Status::default(),
             code_output: HashMap::new(),
             dirty_save: false,
             save_job: None,
@@ -310,10 +334,27 @@ impl Editor {
             suggest_job: None,
             suggest_busy: false,
             last_suggested: None,
+            suggest_source: None,
+            drift_source: None,
+            palette: None,
+            palette_input,
+            nav: navigation::NavHistory::default(),
+            trash_open: false,
+            focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
+        editor.restore_ui_state();
+        theme::apply(window, cx);
+        editor
+            ._subscriptions
+            .push(cx.observe_window_appearance(window, |_, window, cx| {
+                theme::apply(window, cx);
+                window.refresh();
+                cx.notify();
+            }));
         editor.reveal_active_ancestors();
         editor.load_editor(window, cx);
+        editor.focus_note_start(window, cx);
         editor
     }
 
@@ -357,7 +398,6 @@ impl Editor {
         self.discard_live_changes();
         self.lens_mode = None;
         self.last_open_lens = inline::LensMode::Embedded;
-        self.split_canvas = None;
         self.doc_cache = None;
         self.views_panel = matches!(self.effective_lens_mode(), Some(inline::LensMode::Drawer));
         self.annotations_dirty = true;
@@ -367,7 +407,6 @@ impl Editor {
         self.discard_live_changes();
         self.lens_mode = None;
         self.last_open_lens = inline::LensMode::Embedded;
-        self.split_canvas = None;
         self.doc_cache = None;
         self.cancel_save_job();
         self.dirty_save = false;
@@ -375,7 +414,6 @@ impl Editor {
         self.cancel_suggest_job();
         self.code_output.clear();
         self.selection = None;
-        self.exact_number = None;
         self.writing_scroll = gpui::ScrollHandle::new();
         self.ai_suggestions.clear();
         self.ai_inline_calcs.clear();
@@ -383,6 +421,7 @@ impl Editor {
         self.analysis_history.clear();
         self.annotation_cache = None;
         self.last_suggested = None;
+        self.drift_source = None;
         self.links = None;
         self.link_range = None;
         self.mention_selected = 0;
@@ -441,6 +480,7 @@ impl Editor {
     pub(super) fn cancel_suggest_job(&mut self) {
         self.suggest_job = None;
         self.suggest_busy = false;
+        self.suggest_source = None;
     }
 
     fn install_analysis(&mut self, markdown: &str, analysis: ProactiveAnalysis) {
@@ -491,11 +531,45 @@ impl Editor {
         }
     }
 
+    /// When the current note only differs cosmetically from the last analyzed
+    /// markdown, moves the installed analysis onto the current text and returns
+    /// `true` so no new AI run is needed.
+    fn rebase_analysis_onto_current(&mut self) -> bool {
+        let Some(note) = self.state.note.as_ref() else {
+            return false;
+        };
+        let Some((id, analyzed)) = self.last_suggested.as_ref() else {
+            return false;
+        };
+        if *id != note.id {
+            return false;
+        }
+        if *analyzed == note.markdown {
+            return true;
+        }
+        let current = ProactiveAnalysis {
+            inline_calcs: self.ai_inline_calcs.clone(),
+            suggestions: self.ai_suggestions.clone(),
+        };
+        let Some(rebased) = ai_gate::rebase_analysis(analyzed, &note.markdown, &current) else {
+            return false;
+        };
+        let (note_id, markdown) = (note.id, note.markdown.clone());
+        self.install_analysis(&markdown, rebased);
+        self.last_suggested = Some((note_id, markdown));
+        true
+    }
+
     pub(super) fn schedule_proactive_suggest(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Cosmetic edits (whitespace, empty blocks, bare markers, focus
+        // normalization) keep the previous analysis, re-anchored in place.
+        if self.rebase_analysis_onto_current() {
+            return;
+        }
         if !proactive_suggest_eligible(
             &self.state.settings,
             self.state.note.as_ref(),
@@ -507,18 +581,27 @@ impl Editor {
         let Some(note) = self.state.note.clone() else {
             return;
         };
+        // A job for equivalent content is already queued or running: let it finish.
+        if self.suggest_job.is_some()
+            && self.suggest_source.as_ref().is_some_and(|(id, md)| {
+                *id == note.id && !ai_gate::is_meaningful_change(md, &note.markdown)
+            })
+        {
+            return;
+        }
         self.cancel_suggest_job();
         let note_id = note.id;
         let note_markdown = note.markdown.clone();
+        self.suggest_source = Some((note_id, note_markdown.clone()));
         let settings = self.state.settings.clone();
         let executor = cx.background_executor().clone();
         self.suggest_job = Some(cx.spawn_in(window, async move |this, cx| {
-            let debounce_ms = if settings.fast_mode { 650 } else { 1100 };
+            let debounce_ms = if settings.fast_mode { 1200 } else { 2000 };
             executor.timer(Duration::from_millis(debounce_ms)).await;
             let still_current = this
                 .update_in(cx, |editor, _, cx| {
                     let matches = editor.state.settings == settings
-                        && job_source_matches(editor.state.note.as_ref(), note_id, &note_markdown);
+                        && job_content_matches(editor.state.note.as_ref(), note_id, &note_markdown);
                     if matches {
                         editor.suggest_busy = true;
                     } else {
@@ -551,8 +634,9 @@ impl Editor {
             let _ = this.update_in(cx, |editor, _, cx| {
                 editor.suggest_busy = false;
                 editor.suggest_job = None;
+                editor.suggest_source = None;
                 let matches = editor.state.settings == settings
-                    && job_source_matches(editor.state.note.as_ref(), note_id, &note_markdown);
+                    && job_content_matches(editor.state.note.as_ref(), note_id, &note_markdown);
                 if matches {
                     match result {
                         Ok(JobResult::Analysis(analysis)) => {
@@ -564,9 +648,11 @@ impl Editor {
                                         .save_ai_cache(note_id, &note_markdown, &analysis);
                             }
                             editor.remember_analysis(note_id, note_markdown, analysis);
+                            // Trivial edits made while the job ran: re-anchor the result.
+                            editor.rebase_analysis_onto_current();
                         }
                         Err(error) => {
-                            editor.status = format!("AI: {error}").into();
+                            editor.status.set_error(format!("AI: {error}"));
                         }
                         Ok(_) => {}
                     }
@@ -603,11 +689,11 @@ impl Editor {
         if note.markdown == text.as_ref() {
             return;
         }
-        self.exact_number = None;
         let preserve_ai = self.suppress_ai_reset;
+        let meaningful = ai_gate::is_meaningful_change(&note.markdown, text.as_ref());
         self.discard_live_changes();
         self.doc_cache = None;
-        if !preserve_ai {
+        if !preserve_ai && meaningful {
             self.cancel_job();
             self.cancel_suggest_job();
             self.ai_suggestions.clear();
@@ -616,9 +702,11 @@ impl Editor {
         self.annotation_cache = None;
         self.annotations_dirty = true;
         let result = self.state.stage_edit(text.to_string());
-        if report(&mut self.status, result, "Unsaved…").is_some() {
-            if !preserve_ai {
+        if report(&mut self.status, result, "").is_some() {
+            if !preserve_ai && meaningful {
                 self.restore_analysis();
+            } else if !preserve_ai {
+                self.rebase_analysis_onto_current();
             } else if let Some(note_id) = self.state.note.as_ref().map(|n| n.id) {
                 self.last_suggested = Some((note_id, text.to_string()));
             }
@@ -629,8 +717,8 @@ impl Editor {
             self.links = self.link_range.clone().and_then(|range| {
                 report(
                     &mut self.status,
-                    self.state.candidates(&text[range.start + 1..range.end]),
-                    "Unsaved…",
+                    self.state.candidates(mention_query(&text, range.clone())),
+                    "",
                 )
             });
             self.mention_selected = 0;
@@ -659,47 +747,13 @@ impl Editor {
             return false;
         }
         if self.dirty_save || self.state.is_dirty() {
-            let ok = report(&mut self.status, self.state.flush_edit(), "Saved locally").is_some();
+            let ok = report(&mut self.status, self.state.flush_edit(), "").is_some();
             if ok {
                 self.dirty_save = false;
             }
             return ok;
         }
         true
-    }
-
-    fn choose_link(
-        &mut self,
-        candidate: NoteCandidate,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let link = format!(
-            "[{}](dendrite:{})",
-            candidate.title.replace(['[', ']'], ""),
-            candidate.id.0
-        );
-        if let Some(range) = self.link_range.take() {
-            let text = self.input.read(cx).value().to_string();
-            if text
-                .get(range.clone())
-                .is_some_and(|token| token.starts_with('@'))
-            {
-                let utf16_start = utf8_to_utf16_offset(&text, range.start);
-                let utf16_end = utf8_to_utf16_offset(&text, range.end);
-                self.input.update(cx, |input, cx| {
-                    input.replace_text_in_range(Some(utf16_start..utf16_end), &link, window, cx);
-                });
-            }
-        } else {
-            self.input
-                .update(cx, |input, cx| input.insert(link, window, cx));
-        }
-        self.links = None;
-        self.mention_selected = 0;
-        self.edit(window, cx);
-        self.input.update(cx, |input, cx| input.focus(window, cx));
-        cx.notify();
     }
 
     pub(super) fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -730,9 +784,19 @@ impl Editor {
     }
 
     pub(super) fn schedule_drift(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.drift() {
-            self.revise(None, true, window, cx);
+        if !self.state.drift() {
+            return;
         }
+        let Some(note) = self.state.note.as_ref() else {
+            return;
+        };
+        if self.drift_source.as_ref().is_some_and(|(id, md)| {
+            *id == note.id && !ai_gate::is_meaningful_change(md, &note.markdown)
+        }) {
+            return;
+        }
+        self.drift_source = Some((note.id, note.markdown.clone()));
+        self.revise(None, true, window, cx);
     }
 
     fn revise(
@@ -827,7 +891,7 @@ impl Editor {
                         let empty =
                             analysis.suggestions.is_empty() && analysis.inline_calcs.is_empty();
                         if empty {
-                            editor.status = "No additional suggestions".into();
+                            editor.status.set_info("No additional suggestions");
                         }
                         if selected_analysis {
                             editor.install_analysis(&note_markdown, analysis);
@@ -841,9 +905,9 @@ impl Editor {
                             editor.remember_analysis(note_id, note_markdown, analysis);
                         }
                     }
-                    Err(error) => {
-                        editor.status = format!("Could not generate the view: {error}").into()
-                    }
+                    Err(error) => editor
+                        .status
+                        .set_error(format!("Could not generate the view: {error}")),
                 }
                 cx.notify();
             });
@@ -883,8 +947,8 @@ impl Editor {
                         );
                     }
                     Ok(Ok(None)) => {}
-                    Ok(Err(error)) => this.status = error.to_string().into(),
-                    Err(_) => this.status = "Export picker closed".into(),
+                    Ok(Err(error)) => this.status.set_error(error.to_string()),
+                    Err(_) => this.status.set_info("Export picker closed"),
                 }
                 cx.notify();
             });
@@ -935,7 +999,6 @@ impl Editor {
         if !valid {
             let drifted = self.state.drift();
             let local_suggestions = self.state.suggestions(self.selection.clone());
-            let code_blocks = self.state.code_blocks();
             self.doc_cache = Some(EditorDocCache {
                 note_id: note.id,
                 markdown_hash,
@@ -943,7 +1006,6 @@ impl Editor {
                 selection: self.selection.clone(),
                 drifted,
                 local_suggestions,
-                code_blocks,
             });
         }
     }
@@ -951,14 +1013,6 @@ impl Editor {
     pub(super) fn cached_drifted(&mut self) -> bool {
         self.ensure_doc_cache();
         self.doc_cache.as_ref().is_some_and(|cache| cache.drifted)
-    }
-
-    pub(super) fn cached_code_blocks(&mut self) -> Vec<CodeBlock> {
-        self.ensure_doc_cache();
-        self.doc_cache
-            .as_ref()
-            .map(|cache| cache.code_blocks.clone())
-            .unwrap_or_default()
     }
 
     pub(super) fn collected_suggestions(&mut self) -> Vec<Suggestion> {
@@ -980,117 +1034,9 @@ impl Editor {
         suggestions
     }
 
-    pub(super) fn sync_split_texts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(split) = self.split_canvas.as_ref() else {
-            return;
-        };
-        let Some(markdown) = self.state.note.as_ref().map(|n| n.markdown.clone()) else {
-            return;
-        };
-        let Some((top_text, bottom_text, _)) = split_markdown_at_line(&markdown, split.anchor_line)
-        else {
-            self.split_canvas = None;
-            return;
-        };
-        let top_entity = split.top.clone();
-        let bottom_entity = split.bottom.clone();
-        self.syncing_split = true;
-        if top_entity.read(cx).value().as_ref() != top_text {
-            top_entity.update(cx, |input, cx| input.set_value(top_text, window, cx));
-        }
-        if bottom_entity.read(cx).value().as_ref() != bottom_text {
-            bottom_entity.update(cx, |input, cx| input.set_value(bottom_text, window, cx));
-        }
-        self.syncing_split = false;
-    }
-
-    fn sync_split_canvas(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<(usize, usize)> {
-        let mode = self.effective_lens_mode()?;
-        if mode != inline::LensMode::Embedded {
-            self.split_canvas = None;
-            return None;
-        }
-        let spec = self.state.view.clone()?;
-        let markdown = self.state.note.as_ref()?.markdown.clone();
-        let anchor_line = {
-            let model = self.live_model()?;
-            inline::resolve_anchor_line(&spec, &markdown, &model.0)
-        };
-        let Some((top_text, bottom_text, sep_len)) = split_markdown_at_line(&markdown, anchor_line)
-        else {
-            self.split_canvas = None;
-            return None;
-        };
-        let bottom_byte_offset = top_text.len() + sep_len;
-        let needs_create = self.split_canvas.is_none();
-        if needs_create {
-            let top = cx.new(|cx| {
-                let mut state = InputState::new(window, cx).auto_grow(1, 500);
-                state.set_value(top_text.clone(), window, cx);
-                state
-            });
-            let bottom = cx.new(|cx| {
-                let mut state = InputState::new(window, cx).auto_grow(1, 500);
-                state.set_value(bottom_text.clone(), window, cx);
-                state
-            });
-            let top_for_sub = top.clone();
-            let bottom_for_sub = bottom.clone();
-            let sub_top = cx.subscribe_in(&top, window, move |this, _, event, window, cx| {
-                if matches!(event, InputEvent::Change) && !this.syncing_split {
-                    let top_val = top_for_sub.read(cx).value();
-                    let combined = format!("{}\n{}", top_val, bottom_for_sub.read(cx).value());
-                    if let Some(split) = this.split_canvas.as_mut() {
-                        split.anchor_line = top_val.matches('\n').count();
-                    }
-                    this.syncing_split = true;
-                    this.input
-                        .update(cx, |input, cx| input.set_value(combined, window, cx));
-                    this.syncing_split = false;
-                    this.edit(window, cx);
-                }
-            });
-            let top_for_sub2 = top.clone();
-            let bottom_for_sub2 = bottom.clone();
-            let sub_bottom = cx.subscribe_in(&bottom, window, move |this, _, event, window, cx| {
-                if matches!(event, InputEvent::Change) && !this.syncing_split {
-                    let combined = format!(
-                        "{}\n{}",
-                        top_for_sub2.read(cx).value(),
-                        bottom_for_sub2.read(cx).value()
-                    );
-                    this.syncing_split = true;
-                    this.input
-                        .update(cx, |input, cx| input.set_value(combined, window, cx));
-                    this.syncing_split = false;
-                    this.edit(window, cx);
-                }
-            });
-            self.split_canvas = Some(SplitCanvas {
-                anchor_line,
-                top,
-                bottom,
-                _subs: vec![sub_top, sub_bottom],
-            });
-        } else {
-            if let Some(split) = self.split_canvas.as_mut() {
-                split.anchor_line = anchor_line;
-            }
-            self.sync_split_texts(window, cx);
-        }
-        Some((anchor_line, bottom_byte_offset))
-    }
-
     fn center(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let note_present = self.state.note.is_some();
         let active_note_id = self.state.note.as_ref().map(|n| n.id);
-        let active_note_path = active_note_id
-            .map(|id| self.state.note_path(id))
-            .unwrap_or_default();
         let active_note_nested = self
             .state
             .note
@@ -1223,20 +1169,9 @@ impl Editor {
                                 })),
                         )
                     })
-                    .when(
-                        !self.show_settings && !active_note_path.is_empty(),
-                        |left| {
-                            left.child(
-                                div()
-                                    .min_w_0()
-                                    .text_size(px(12.5))
-                                    .text_color(theme::ink_muted())
-                                    .whitespace_nowrap()
-                                    .truncate()
-                                    .child(active_note_path),
-                            )
-                        },
-                    ),
+                    .when(!self.show_settings && note_present, |left| {
+                        left.child(self.render_breadcrumbs(cx))
+                    }),
             )
             .child(
                 div()
@@ -1365,8 +1300,44 @@ impl Editor {
                     )
                 },
             );
+        let status_banner = self.status.error_text().map(|err_message| {
+            div()
+                .id("status-error-banner")
+                .mx_4()
+                .mb_1()
+                .px_3()
+                .py_1p5()
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::tint_danger())
+                .border_1()
+                .border_color(theme::danger().opacity(0.3))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme::danger())
+                        .truncate()
+                        .child(err_message),
+                )
+                .child(
+                    Button::new("dismiss-status-error")
+                        .label("Dismiss")
+                        .ghost()
+                        .xsmall()
+                        .compact()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.status.dismiss();
+                            cx.notify();
+                        })),
+                )
+        });
 
-        let mut root = div()
+        let root = div()
             .id("editor-pane")
             .relative()
             .min_w_0()
@@ -1376,6 +1347,7 @@ impl Editor {
             .flex()
             .flex_col()
             .child(top_bar)
+            .when_some(status_banner, |pane, banner| pane.child(banner))
             .when(!self.sidebar, |pane| {
                 pane.child(self.collapsed_edge_handle(cx))
             });
@@ -1427,8 +1399,27 @@ impl Editor {
                                     .primary()
                                     .small()
                                     .rounded(px(theme::RADIUS_MD))
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.new_note(window, cx)
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                Button::new("empty-try-example")
+                                    .label("Try an interactive note")
+                                    .custom(theme::subtle_button(cx))
+                                    .small()
+                                    .rounded(px(theme::RADIUS_MD))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.create_note_in(None, None, window, cx)
+                                        let from = this.state.note.as_ref().map(|n| n.id);
+                                        let result = this.state.create_recipe_example();
+                                        if let Some(id) = report(&mut this.status, result, "") {
+                                            this.nav.visit(from, id);
+                                            this.load_editor(window, cx);
+                                            this.focus_note_start(window, cx);
+                                        }
+                                        cx.notify();
                                     })),
                             )
                             .child(
@@ -1446,968 +1437,39 @@ impl Editor {
             );
         }
 
-        let status_banner = status_is_error(&self.status).then(|| self.status.clone());
-        if let Some(err_message) = status_banner {
-            root = root.child(
-                div()
-                    .id("status-error-banner")
-                    .mx_4()
-                    .mb_1()
-                    .px_3()
-                    .py_1p5()
-                    .rounded(px(theme::RADIUS_MD))
-                    .bg(theme::tint_danger())
-                    .border_1()
-                    .border_color(theme::danger().opacity(0.3))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(theme::danger())
-                            .truncate()
-                            .child(err_message),
-                    )
-                    .child(
-                        Button::new("dismiss-status-error")
-                            .label("Dismiss")
-                            .ghost()
-                            .xsmall()
-                            .compact()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.status = "".into();
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        return root.child(self.render_block_editor(editor_width, window, cx));
-
-        #[allow(unreachable_code)]
-        let note_layout_pending = self.note_layout_pending;
-        if self.annotations_dirty || self.note_layout_pending {
-            self.annotations_dirty = false;
-            self.note_layout_pending = false;
-            let entity = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = entity.update(cx, |_, cx| cx.notify());
-            });
-        }
-
-        let positioned_annotations: Vec<PositionedAnnotation> = if inline_annotations.is_empty() {
-            Vec::new()
-        } else {
-            self.input.update(cx, |input, cx| {
-                let Some(origin_bounds) =
-                    input.bounds_for_range(0..0, Bounds::default(), window, cx)
-                else {
-                    return Vec::new();
-                };
-                let visible_top = origin_bounds.origin.y;
-                inline_annotations
-                    .iter()
-                    .filter_map(|CachedAnnotation { row, utf16, label }| {
-                        let bounds = input.bounds_for_range(
-                            *utf16..*utf16,
-                            Bounds::default(),
-                            window,
-                            cx,
-                        )?;
-                        if bounds.origin.x <= px(0.) {
-                            return None;
-                        }
-                        let top = px(EDITOR_PAD_Y) + (bounds.origin.y - visible_top);
-                        let left = px(EDITOR_PAD_X) + bounds.origin.x + px(ANNOTATION_GAP_X);
-                        Some(PositionedAnnotation {
-                            line: row.line,
-                            left,
-                            top,
-                            height: bounds.size.height,
-                            kind: row.kind,
-                            label: label.clone(),
-                            expression: row.expression.clone(),
-                            display: row.display.clone(),
-                            is_error: row.is_error,
-                            is_ai: row.is_ai,
-                            is_loading: row.is_loading,
-                        })
-                    })
-                    .collect()
-            })
-        };
-
-        let mention_anchor =
-            self.links
-                .as_ref()
-                .zip(self.link_range.as_ref())
-                .and_then(|(_, range)| {
-                    self.input.update(cx, |input, cx| {
-                        let origin_bounds =
-                            input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
-                        let utf16_start = input.text().offset_to_offset_utf16(range.start);
-                        let bounds = input.bounds_for_range(
-                            utf16_start..utf16_start,
-                            Bounds::default(),
-                            window,
-                            cx,
-                        )?;
-                        let visible_top = origin_bounds.origin.y;
-                        let line_top = px(EDITOR_PAD_Y) + (bounds.origin.y - visible_top);
-                        let below_top = line_top + bounds.size.height + px(6.);
-                        let editor_height =
-                            window.viewport_size().height - px(theme::TOP_BAR_HEIGHT + 24.);
-                        let top = if below_top + px(220.) > editor_height && line_top > px(220.) {
-                            line_top - px(226.)
-                        } else {
-                            below_top
-                        };
-                        let max_left = (editor_width - px(296.0)).max(px(EDITOR_PAD_X));
-                        let left =
-                            (px(EDITOR_PAD_X) + bounds.origin.x).clamp(px(EDITOR_PAD_X), max_left);
-                        Some((left, top))
-                    })
-                });
-
-        if let Some(target_line) = self.inspected_annotation
-            && positioned_annotations
-                .iter()
-                .any(|pill| pill.line == target_line && pill.is_loading)
-        {
-            self.inspected_annotation = None;
-        }
-
-        let inspected_popover = self.inspected_annotation.and_then(|target_line| {
-            positioned_annotations
-                .iter()
-                .find(|pill| pill.line == target_line && !pill.is_loading)
-                .map(|pill| {
-                    let max_left = (editor_width - px(368.0)).max(px(EDITOR_PAD_X));
-                    let left = pill.left.clamp(px(EDITOR_PAD_X), max_left);
-                    let top = pill.top + pill.height + px(6.);
-                    (
-                        left,
-                        top,
-                        pill.kind,
-                        target_line,
-                        pill.expression.clone(),
-                        pill.display.clone(),
-                        pill.is_error,
-                        pill.is_ai,
-                    )
-                })
-        });
-
-        let mention_popover = self.links.clone().map(|links| {
-            let (left, top) = mention_anchor.unwrap_or((px(EDITOR_PAD_X), px(EDITOR_PAD_Y + 28.)));
-            let selected = if links.is_empty() {
-                0
-            } else {
-                self.mention_selected.min(links.len() - 1)
-            };
-            let rows: Vec<_> = links
-                .into_iter()
-                .enumerate()
-                .map(|(idx, candidate)| {
-                    let folder = self.state.note_folder_name(candidate.id);
-                    (idx, idx == selected, candidate, folder)
-                })
-                .collect();
-            (left, top, rows)
-        });
-
-        let status_banner = status_is_error(&self.status).then(|| self.status.clone());
-        let split_info = self.sync_split_canvas(window, cx);
-        let selection_tools = if let Some(split) = &self.split_canvas {
-            self.selection_tools(&split.top, window, cx)
-                .or_else(|| self.selection_tools(&split.bottom, window, cx))
-        } else {
-            self.selection_tools(&self.input, window, cx)
-        };
-        if let Some(prompt) = self.exact_number_prompt(cx) {
-            root = root.child(prompt);
-        }
-        if let Some(tools) = selection_tools {
-            root = root.child(tools);
-        }
-        let floating_anchor = if self.effective_lens_mode() == Some(inline::LensMode::Floating) {
-            let spec = self.state.view.clone();
-            let md = self.state.note.as_ref().map(|n| n.markdown.clone());
-            spec.zip(md).and_then(|(spec, md)| {
-                let anchor_line = {
-                    let model = self.live_model()?;
-                    inline::resolve_anchor_line(&spec, &md, &model.0)
-                };
-                self.input.update(cx, |input, cx| {
-                    let origin = input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
-                    let rope = input.text();
-                    let line_start = rope.line_start_offset(anchor_line);
-                    let u16_pos = rope.offset_to_offset_utf16(line_start);
-                    let bounds =
-                        input.bounds_for_range(u16_pos..u16_pos, Bounds::default(), window, cx)?;
-                    let top = px(EDITOR_PAD_Y) + (bounds.origin.y - origin.origin.y);
-                    Some((px(EDITOR_PAD_X), top, bounds.size.height))
-                })
-            })
-        } else {
-            None
-        };
-        let floating_card = floating_anchor
-            .and_then(|pos| self.render_floating_view(editor_width, pos, window, cx));
-        let embedded_card = self.render_embedded_view(window, cx);
-
-        let mut canvas = if let (Some((anchor_line, bottom_byte_offset)), Some(split)) =
-            (split_info, self.split_canvas.as_ref())
-        {
-            let top_entity = split.top.clone();
-            let bottom_entity = split.bottom.clone();
-            let cached_rows = &self.annotation_cache.as_ref().unwrap().rows;
-            let top_rows: Vec<&CachedAnnotation> = cached_rows
-                .iter()
-                .filter(|c| c.row.line <= anchor_line)
-                .collect();
-            let top_positioned =
-                position_annotations_in_input(&top_entity, &top_rows, 0, window, cx);
-            let bottom_rows: Vec<&CachedAnnotation> = cached_rows
-                .iter()
-                .filter(|c| c.row.line > anchor_line)
-                .collect();
-            let bottom_positioned = position_annotations_in_input(
-                &bottom_entity,
-                &bottom_rows,
-                bottom_byte_offset,
-                window,
-                cx,
-            );
-            let top_micro = self.render_numeric_overlay_for_input(
-                &top_entity,
-                0,
-                editor_width,
-                &top_positioned,
-                window,
-                cx,
-            );
-            let bottom_micro = self.render_numeric_overlay_for_input(
-                &bottom_entity,
-                anchor_line + 1,
-                editor_width,
-                &bottom_positioned,
-                window,
-                cx,
-            );
-            let top_diffs = self.render_what_if_diff_pills(
-                &top_entity,
-                0,
-                top_micro.is_some(),
-                &top_positioned,
-                window,
-                cx,
-            );
-            let bottom_diffs = self.render_what_if_diff_pills(
-                &bottom_entity,
-                anchor_line + 1,
-                bottom_micro.is_some(),
-                &bottom_positioned,
-                window,
-                cx,
-            );
-            let top_marks = self.writing_marks(&top_entity, 0, window, cx);
-            let bottom_marks = self.writing_marks(&bottom_entity, anchor_line + 1, window, cx);
-            let top_for_enter = top_entity.clone();
-            let bottom_for_enter = bottom_entity.clone();
-            let top_for_key = top_entity.clone();
-            let bottom_for_key = bottom_entity.clone();
-            let top_for_key2 = top_entity.clone();
-            let bottom_for_key2 = bottom_entity.clone();
-            let mut scroll = div()
-                .id("writing-canvas")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.writing_scroll)
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .id("markdown-top")
-                        .relative()
-                        .w_full()
-                        .flex_shrink_0()
-                        .capture_action(cx.listener(move |this, event: &Enter, window, cx| {
-                            this.continue_list(&top_for_enter, 0, event, window, cx);
-                        }))
-                        .capture_key_down(cx.listener(
-                            move |_, event: &KeyDownEvent, window, cx| {
-                                if event.keystroke.key == "down" {
-                                    let at_last = {
-                                        let input = top_for_key.read(cx);
-                                        let rope = input.text();
-                                        let cur_row = rope.offset_to_point(input.cursor()).row;
-                                        let end_row = rope.offset_to_point(rope.len()).row;
-                                        cur_row >= end_row
-                                    };
-                                    if at_last {
-                                        bottom_for_key.update(cx, |b, cx| {
-                                            b.set_cursor_position(
-                                                gpui_component::input::Position::new(0, 0),
-                                                window,
-                                                cx,
-                                            );
-                                            b.focus(window, cx);
-                                        });
-                                        cx.stop_propagation();
-                                        window.prevent_default();
-                                    }
-                                }
-                            },
-                        ))
-                        .child(
-                            Input::new(&top_entity)
-                                .appearance(false)
-                                .px(px(EDITOR_PAD_X))
-                                .py(px(EDITOR_PAD_Y)),
-                        )
-                        .on_key_up(cx.listener(|_, _, _, cx| cx.notify()))
-                        .on_mouse_up(MouseButton::Left, cx.listener(|_, _, _, cx| cx.notify()))
-                        .child(top_marks)
-                        .when(!top_positioned.is_empty(), |wrap| {
-                            wrap.child(render_split_annotation_pills(top_positioned, cx))
-                        })
-                        .when_some(top_diffs, |wrap, pills| wrap.child(pills))
-                        .when_some(top_micro, |wrap, overlay| wrap.child(overlay)),
-                );
-            if let Some(card) = embedded_card {
-                scroll = scroll.child(card);
-            }
-            scroll.child(
-                div()
-                    .id("markdown-bottom")
-                    .relative()
-                    .w_full()
-                    .flex_shrink_0()
-                    .capture_action(cx.listener(move |this, event: &Enter, window, cx| {
-                        this.continue_list(&bottom_for_enter, anchor_line + 1, event, window, cx);
-                    }))
-                    .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "up" {
-                            let at_first = {
-                                let input = bottom_for_key2.read(cx);
-                                input.text().offset_to_point(input.cursor()).row == 0
-                            };
-                            if at_first {
-                                top_for_key2.update(cx, |t, cx| {
-                                    let end_pt = t.text().offset_to_point(t.text().len());
-                                    t.set_cursor_position(
-                                        gpui_component::input::Position::new(
-                                            end_pt.row as u32,
-                                            end_pt.column as u32,
-                                        ),
-                                        window,
-                                        cx,
-                                    );
-                                    t.focus(window, cx);
-                                });
-                                cx.stop_propagation();
-                                window.prevent_default();
-                            }
-                        }
-                    }))
-                    .child(
-                        Input::new(&bottom_entity)
-                            .appearance(false)
-                            .px(px(EDITOR_PAD_X))
-                            .py(px(EDITOR_PAD_Y)),
-                    )
-                    .on_key_up(cx.listener(|_, _, _, cx| cx.notify()))
-                    .on_mouse_up(MouseButton::Left, cx.listener(|_, _, _, cx| cx.notify()))
-                    .child(bottom_marks)
-                    .when(!bottom_positioned.is_empty(), |wrap| {
-                        wrap.child(render_split_annotation_pills(bottom_positioned, cx))
-                    })
-                    .when_some(bottom_diffs, |wrap, pills| wrap.child(pills))
-                    .when_some(bottom_micro, |wrap, overlay| wrap.child(overlay)),
-            )
-        } else {
-            let input_entity = self.input.clone();
-            let micro = self.render_numeric_overlay_for_input(
-                &input_entity,
-                0,
-                editor_width,
-                &positioned_annotations,
-                window,
-                cx,
-            );
-            let diff_pills = self.render_what_if_diff_pills(
-                &input_entity,
-                0,
-                micro.is_some(),
-                &positioned_annotations,
-                window,
-                cx,
-            );
-            let suggestion_strip = self.render_suggestion_strip(cx);
-            let marks = self.writing_marks(&input_entity, 0, window, cx);
-            // Keep a short document's card or suggestion strip directly after its
-            // last non-empty line, even when the note ends with a trailing newline.
-            let content_height = (embedded_card.is_some() || suggestion_strip.is_some())
-                .then(|| {
-                    self.input.update(cx, |input, cx| {
-                        let rope = input.text();
-                        let trimmed = rope.to_string();
-                        let trimmed_len = trimmed.trim_end_matches(['\r', '\n']).len();
-                        let rows = rope.offset_to_point(trimmed_len).row + 1;
-                        let last_u16 = rope.offset_to_offset_utf16(trimmed_len);
-                        let first = input.bounds_for_range(0..0, Bounds::default(), window, cx)?;
-                        let last = input.bounds_for_range(
-                            last_u16..last_u16,
-                            Bounds::default(),
-                            window,
-                            cx,
-                        )?;
-                        compute_content_height(trimmed_len, rows, first, last, note_layout_pending)
-                    })
-                })
-                .flatten();
-            let empty_note = self
-                .state
-                .note
-                .as_ref()
-                .is_some_and(|note| note.markdown.is_empty());
-            let mut single = div()
-                .id("writing-canvas")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                // Full-width borderless editor canvas
-                .child(
-                    div()
-                        .id("markdown")
-                        .relative()
-                        .flex_1()
-                        .when_some(content_height, |editor, h| editor.max_h(h))
-                        .when(empty_note, |editor| editor.max_h(px(44.)))
-                        .min_h_0()
-                        .w_full()
-                        .overflow_hidden()
-                        .capture_action(cx.listener(move |this, event: &Enter, window, cx| {
-                            this.continue_list(&input_entity, 0, event, window, cx);
-                        }))
-                        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                            let Some(links) = this.links.as_ref() else {
-                                return;
-                            };
-                            match event.keystroke.key.as_str() {
-                                "down" => {
-                                    if !links.is_empty() {
-                                        this.mention_selected =
-                                            (this.mention_selected + 1) % links.len();
-                                    }
-                                    cx.stop_propagation();
-                                    window.prevent_default();
-                                    cx.notify();
-                                }
-                                "up" => {
-                                    if !links.is_empty() {
-                                        this.mention_selected = if this.mention_selected == 0 {
-                                            links.len() - 1
-                                        } else {
-                                            this.mention_selected - 1
-                                        };
-                                    }
-                                    cx.stop_propagation();
-                                    window.prevent_default();
-                                    cx.notify();
-                                }
-                                "enter" | "tab" => {
-                                    if let Some(candidate) = links
-                                        .get(this.mention_selected)
-                                        .or_else(|| links.first())
-                                        .cloned()
-                                    {
-                                        cx.stop_propagation();
-                                        window.prevent_default();
-                                        this.choose_link(candidate, window, cx);
-                                    }
-                                }
-                                "escape" => {
-                                    this.links = None;
-                                    this.link_range = None;
-                                    this.mention_selected = 0;
-                                    cx.stop_propagation();
-                                    window.prevent_default();
-                                    cx.notify();
-                                }
-                                _ => {}
-                            }
-                        }))
-                        .on_key_up(
-                            cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                let mut changed = false;
-                                if this.inspected_annotation.take().is_some() {
-                                    changed = true;
-                                }
-                                if this.links.take().is_some() {
-                                    this.link_range = None;
-                                    this.mention_selected = 0;
-                                    changed = true;
-                                }
-                                if changed {
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| this.capture_selection(window, cx)),
-                        )
-                        .on_scroll_wheel(cx.listener(|this, _, _, cx| {
-                            this.annotations_dirty = true;
-                            cx.notify();
-                        }))
-                        .child(
-                            Input::new(&self.input)
-                                .appearance(false)
-                                .h_full()
-                                .px(px(EDITOR_PAD_X))
-                                .py(px(EDITOR_PAD_Y)),
-                        )
-                        .child(marks)
-                        .when(!positioned_annotations.is_empty(), |editor_wrap| {
-                            let inspected_line = self.inspected_annotation;
-                            editor_wrap.child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .overflow_hidden()
-                                    .children(positioned_annotations.into_iter().enumerate().map(
-                                        |(idx, pill)| {
-                                            let is_loading = pill.is_loading;
-                                            let is_inspected =
-                                                !is_loading && inspected_line == Some(pill.line);
-                                            let line = pill.line;
-                                            let (bg, fg, border) = if is_loading {
-                                                (
-                                                    theme::surface_subtle(),
-                                                    theme::ink_muted(),
-                                                    theme::border_subtle(),
-                                                )
-                                            } else if pill.is_error
-                                                || pill.kind == InlineCalcKind::Notice
-                                            {
-                                                (
-                                                    theme::tint_danger(),
-                                                    theme::danger(),
-                                                    theme::danger().opacity(0.28),
-                                                )
-                                            } else {
-                                                (
-                                                    theme::tint_warm(),
-                                                    theme::claude_warm(),
-                                                    theme::tint_warm_border(),
-                                                )
-                                            };
-                                            div()
-                                                .absolute()
-                                                .left(pill.left)
-                                                .top(pill.top)
-                                                .h(pill.height)
-                                                .flex()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .id(("ann-pill", idx))
-                                                        .h(px(19.))
-                                                        .flex()
-                                                        .items_center()
-                                                        .bg(bg)
-                                                        .border_1()
-                                                        .border_color(if is_inspected {
-                                                            theme::claude_warm()
-                                                        } else {
-                                                            border
-                                                        })
-                                                        .when(is_loading, |s| s.font_normal())
-                                                        .when(!is_loading, |s| {
-                                                            s.cursor_pointer().font_medium().hover(
-                                                                |s| {
-                                                                    s.border_color(
-                                                                        theme::claude_warm(),
-                                                                    )
-                                                                },
-                                                            )
-                                                        })
-                                                        .rounded(px(theme::RADIUS_SM))
-                                                        .px(px(6.))
-                                                        .text_size(px(11.))
-                                                        .line_height(px(11.))
-                                                        .text_color(fg)
-                                                        .whitespace_nowrap()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                if is_loading {
-                                                                    return;
-                                                                }
-                                                                if this.inspected_annotation
-                                                                    == Some(line)
-                                                                {
-                                                                    this.inspected_annotation =
-                                                                        None;
-                                                                } else {
-                                                                    this.inspected_annotation =
-                                                                        Some(line);
-                                                                }
-                                                                cx.notify();
-                                                            }),
-                                                        )
-                                                        .child(pill.label),
-                                                )
-                                        },
-                                    ))
-                                    .when_some(
-                                        inspected_popover,
-                                        |overlay,
-                                         (
-                                            left,
-                                            top,
-                                            kind,
-                                            source_row,
-                                            expression,
-                                            display,
-                                            is_error,
-                                            is_ai,
-                                        )| {
-                                            overlay.child(
-                                                div()
-                                                    .id("formula-inspector")
-                                                    .absolute()
-                                                    .left(left)
-                                                    .top(top)
-                                                    .max_w(px(360.))
-                                                    .bg(theme::surface_elevated())
-                                                    .border_1()
-                                                    .border_color(theme::border_card())
-                                                    .rounded(px(theme::RADIUS_LG))
-                                                    .shadow(theme::shadow_popover())
-                                                    .p_3()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1p5()
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation()
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .gap_3()
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(theme::ink_muted())
-                                                                    .child(
-                                                                        annotation_inspector_title(
-                                                                            kind, is_ai,
-                                                                        ),
-                                                                    ),
-                                                            )
-                                                            .child(Button::new("formula-source")
-                                                                .label("Go to source")
-                                                                .ghost().xsmall()
-                                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                                    this.jump_to_note_row(source_row, window, cx);
-                                                                })))
-                                                            .child(
-                                                                Button::new(
-                                                                    "close-formula-inspector",
-                                                                )
-                                                                .label("Close")
-                                                                .ghost()
-                                                                .xsmall()
-                                                                .compact()
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.inspected_annotation =
-                                                                            None;
-                                                                        cx.notify();
-                                                                    },
-                                                                )),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_medium()
-                                                            .text_color(theme::ink())
-                                                            .child(expression),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_semibold()
-                                                            .text_color(
-                                                                if is_error
-                                                                    || kind
-                                                                        == InlineCalcKind::Notice
-                                                                {
-                                                                    theme::danger()
-                                                                } else {
-                                                                    theme::claude_warm()
-                                                                },
-                                                            )
-                                                            .child(display),
-                                                    ),
-                                            )
-                                        },
-                                    ),
-                            )
-                        })
-                        // Floating inline @ mention picker popover
-                        .when_some(diff_pills, |wrap, pills| wrap.child(pills))
-                        .when_some(micro, |wrap, overlay| wrap.child(overlay))
-                        .when_some(floating_card, |wrap, card| wrap.child(card))
-                        .when_some(mention_popover, |editor_wrap, (left, top, rows)| {
-                            editor_wrap.child(
-                                div()
-                                    .id("mention-popover")
-                                    .absolute()
-                                    .left(left)
-                                    .top(top)
-                                    .w(px(284.))
-                                    .max_h(px(240.))
-                                    .bg(theme::surface_elevated())
-                                    .border_1()
-                                    .border_color(theme::border_card())
-                                    .rounded(px(theme::RADIUS_LG))
-                                    .shadow(theme::shadow_popover())
-                                    .p_1p5()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_1()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .font_medium()
-                                                    .text_color(theme::ink_muted())
-                                                    .child("Link note"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.5))
-                                                    .text_color(theme::ink_subtle())
-                                                    .child("Enter to select"),
-                                            ),
-                                    )
-                                    .when(rows.is_empty(), |pop| {
-                                        pop.child(
-                                            div()
-                                                .px_2()
-                                                .py_2()
-                                                .text_size(px(12.5))
-                                                .text_color(theme::ink_muted())
-                                                .child("No matching notes"),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id("mention-list")
-                                            .overflow_y_scroll()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .children(rows.into_iter().map(
-                                                |(idx, is_selected, candidate, folder)| {
-                                                    let title = candidate.title.clone();
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "link-{}-{}",
-                                                            idx, candidate.id.0
-                                                        )))
-                                                        .h(px(30.))
-                                                        .px_2()
-                                                        .rounded(px(theme::RADIUS_SM))
-                                                        .cursor_pointer()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_2()
-                                                        .when(is_selected, |row| {
-                                                            row.bg(theme::sidebar_active())
-                                                        })
-                                                        .when(!is_selected, |row| {
-                                                            row.hover(|s| {
-                                                                s.bg(theme::sidebar_hover())
-                                                            })
-                                                        })
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.choose_link(
-                                                                        candidate.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .min_w_0()
-                                                                .flex_1()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap_1p5()
-                                                                .child(icons::icon_sized(
-                                                                    icons::FILE_TEXT,
-                                                                    13.0,
-                                                                    theme::ink_muted(),
-                                                                ))
-                                                                .child(
-                                                                    div()
-                                                                        .min_w_0()
-                                                                        .text_size(px(13.))
-                                                                        .text_color(theme::ink())
-                                                                        .whitespace_nowrap()
-                                                                        .truncate()
-                                                                        .child(title),
-                                                                ),
-                                                        )
-                                                        .when_some(folder, |row, fname| {
-                                                            row.child(
-                                                                div()
-                                                                    .flex_shrink_0()
-                                                                    .max_w(px(90.))
-                                                                    .text_size(px(11.))
-                                                                    .text_color(theme::ink_subtle())
-                                                                    .whitespace_nowrap()
-                                                                    .truncate()
-                                                                    .child(fname),
-                                                            )
-                                                        })
-                                                },
-                                            )),
-                                    ),
-                            )
-                        }),
-                );
-
-            if empty_note {
-                single = single.child(
-                    div().absolute().top(px(40.)).left(px(EDITOR_PAD_X)).child(
-                        Button::new("try-recipe-example")
-                            .label("Try an interactive note")
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.flush_editor(cx) {
-                                    let result = this.state.create_recipe_example();
-                                    report(&mut this.status, result, "");
-                                    this.load_editor(window, cx);
-                                    this.cancel_suggest_job();
-                                }
-                                cx.notify();
-                            })),
-                    ),
-                );
-            }
-            if let Some(card) = embedded_card {
-                single = single.child(card);
-            } else if let Some(strip) = suggestion_strip {
-                single = single.child(strip);
-            }
-            single
-        };
-        if let Some(code) = self.code_panel(cx) {
-            canvas = canvas.child(
-                div()
-                    .id("code-strip")
-                    .flex_shrink_0()
-                    .max_h(px(220.))
-                    .overflow_y_scroll()
-                    .w_full()
-                    .px_5()
-                    .py_2()
-                    .child(code),
-            );
-        }
-
-        if let Some(err_message) = status_banner {
-            root = root.child(
-                div()
-                    .id("status-error-banner")
-                    .mx_4()
-                    .mb_1()
-                    .px_3()
-                    .py_1p5()
-                    .rounded(px(theme::RADIUS_MD))
-                    .bg(theme::tint_danger())
-                    .border_1()
-                    .border_color(theme::danger().opacity(0.3))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(theme::danger())
-                            .truncate()
-                            .child(err_message),
-                    )
-                    .child(
-                        Button::new("dismiss-status-error")
-                            .label("Dismiss")
-                            .ghost()
-                            .xsmall()
-                            .compact()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.status = "".into();
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        root = root.child(canvas);
-        root
+        root.child(self.render_block_editor(editor_width, window, cx))
     }
 }
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let context_menu = self.render_context_menu(cx);
-        div()
+        let palette = self.render_palette(cx);
+        let trash = self.render_trash(cx);
+        let root = div()
+            .id("dendrite-root")
+            .key_context("Dendrite")
+            .track_focus(&self.focus_handle)
             .relative()
             .size_full()
             .flex()
-            .text_color(theme::ink())
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && this.context_menu.take().is_some() {
+            .bg(theme::canvas())
+            .font_family(theme::FONT_SANS)
+            .text_color(theme::ink());
+        Self::bind_actions(root, cx)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                if this.palette.is_some() {
+                    cx.stop_propagation();
+                    this.close_palette(window, cx);
+                } else if this.trash_open {
+                    cx.stop_propagation();
+                    this.trash_open = false;
+                    this.refocus_editor(window, cx);
+                    cx.notify();
+                } else if this.context_menu.take().is_some() {
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -2434,6 +1496,8 @@ impl Render for Editor {
                 |root| root.child(self.derived(window, cx)),
             )
             .when_some(context_menu, |root, menu| root.child(menu))
+            .when_some(trash, |root, trash| root.child(trash))
+            .when_some(palette, |root, palette| root.child(palette))
     }
 }
 
@@ -2516,15 +1580,6 @@ fn format_annotation_label(
     }
 }
 
-fn annotation_inspector_title(kind: InlineCalcKind, is_ai: bool) -> &'static str {
-    match (is_ai, kind) {
-        (true, InlineCalcKind::Projection) => "AI projection",
-        (true, InlineCalcKind::Notice) => "AI notice",
-        (true, InlineCalcKind::Equality) => "AI inferred formula",
-        (false, _) => "Inferred formula",
-    }
-}
-
 fn has_real_suggestion_provider(config: &AiRoutingConfig) -> bool {
     match config.route(TaskCategory::Suggestion) {
         Some(ProviderConfig::Ollama { enabled, .. }) => *enabled,
@@ -2535,6 +1590,13 @@ fn has_real_suggestion_provider(config: &AiRoutingConfig) -> bool {
 
 fn job_source_matches(note: Option<&Note>, note_id: NoteId, markdown: &str) -> bool {
     note.is_some_and(|note| note.id == note_id && note.markdown == markdown)
+}
+
+/// Like [`job_source_matches`], but tolerant of cosmetic edits made meanwhile.
+fn job_content_matches(note: Option<&Note>, note_id: NoteId, markdown: &str) -> bool {
+    note.is_some_and(|note| {
+        note.id == note_id && !ai_gate::is_meaningful_change(markdown, &note.markdown)
+    })
 }
 
 fn proactive_suggest_eligible(
@@ -2552,7 +1614,9 @@ fn proactive_suggest_eligible(
     if trimmed.chars().count() < 12 {
         return false;
     }
-    !last_suggested.is_some_and(|(id, md)| *id == note.id && md == &note.markdown)
+    !last_suggested.is_some_and(|(id, md)| {
+        *id == note.id && !ai_gate::is_meaningful_change(md, &note.markdown)
+    })
 }
 
 #[cfg(test)]
@@ -2631,202 +1695,11 @@ fn hash_str(text: &str) -> u64 {
     hasher.finish()
 }
 
-fn status_is_error(status: &SharedString) -> bool {
-    let s = status.trim();
-    if s.is_empty() {
-        return false;
-    }
-    let lower = s.to_ascii_lowercase();
-    lower.starts_with("ai:")
-        || lower.starts_with("could not")
-        || lower.starts_with("cannot ")
-        || lower.contains("error")
-        || lower.contains("failed")
-        || lower.contains("timed out")
-        || lower.contains("invalid")
-        || lower.contains("changed; no preview")
-        || lower.contains("did not accept")
-        || lower.contains("cannot be written")
-}
-
-fn compute_content_height(
-    trimmed_len: usize,
-    rows: usize,
-    first: Bounds<Pixels>,
-    last: Bounds<Pixels>,
-    note_layout_pending: bool,
-) -> Option<Pixels> {
-    if note_layout_pending || trimmed_len == 0 || last.origin.x <= px(0.) {
-        return None;
-    }
-    let line_h = last.size.height.max(first.size.height);
-    let height = last.origin.y - first.origin.y + line_h;
-    let min_expected = line_h * rows as f32 - px(1.);
-    (line_h > px(0.) && height >= min_expected).then_some(height + px(2. * EDITOR_PAD_Y + 12.))
-}
-
-fn split_markdown_at_line(markdown: &str, anchor_line: usize) -> Option<(String, String, usize)> {
-    let mut offset = 0usize;
-    for (idx, raw) in markdown.split_inclusive('\n').enumerate() {
-        offset += raw.len();
-        if idx == anchor_line {
-            let sep_len = if raw.ends_with("\r\n") {
-                2
-            } else if raw.ends_with('\n') {
-                1
-            } else {
-                return None;
-            };
-            let top = markdown[..offset - sep_len].to_owned();
-            let bottom = markdown[offset..].to_owned();
-            if bottom.trim().is_empty() {
-                return None;
-            }
-            return Some((top, bottom, sep_len));
-        }
-    }
-    None
-}
-
-fn position_annotations_in_input(
-    target_input: &InputEntity,
-    rows: &[&CachedAnnotation],
-    byte_offset: usize,
-    window: &mut Window,
-    cx: &mut Context<Editor>,
-) -> Vec<PositionedAnnotation> {
-    if rows.is_empty() {
-        return Vec::new();
-    }
-    target_input.update(cx, |input, cx| {
-        let Some(origin) = input.bounds_for_range(0..0, Bounds::default(), window, cx) else {
-            return Vec::new();
-        };
-        let visible_top = origin.origin.y;
-        let targets: Vec<(&CachedAnnotation, usize)> = {
-            let rope = input.text();
-            rows.iter()
-                .filter_map(|cached| {
-                    let local_byte = cached.row.anchor_byte.checked_sub(byte_offset)?;
-                    Some((*cached, rope.offset_to_offset_utf16(local_byte)))
-                })
-                .collect()
-        };
-        targets
-            .into_iter()
-            .filter_map(|(CachedAnnotation { row, label, .. }, utf16)| {
-                let bounds = input.bounds_for_range(utf16..utf16, Bounds::default(), window, cx)?;
-                if bounds.origin.x <= px(0.) {
-                    return None;
-                }
-                let top = px(EDITOR_PAD_Y) + (bounds.origin.y - visible_top);
-                let left = px(EDITOR_PAD_X) + bounds.origin.x + px(ANNOTATION_GAP_X);
-                Some(PositionedAnnotation {
-                    line: row.line,
-                    left,
-                    top,
-                    height: bounds.size.height,
-                    kind: row.kind,
-                    label: label.clone(),
-                    expression: row.expression.clone(),
-                    display: row.display.clone(),
-                    is_error: row.is_error,
-                    is_ai: row.is_ai,
-                    is_loading: row.is_loading,
-                })
-            })
-            .collect()
-    })
-}
-
-fn render_split_annotation_pills(
-    pills: Vec<PositionedAnnotation>,
-    cx: &mut Context<Editor>,
-) -> impl IntoElement {
-    div()
-        .absolute()
-        .inset_0()
-        .overflow_hidden()
-        .children(pills.into_iter().enumerate().map(|(idx, pill)| {
-            let (bg, fg, border) = if pill.is_loading {
-                (
-                    theme::surface_subtle(),
-                    theme::ink_muted(),
-                    theme::border_subtle(),
-                )
-            } else if pill.is_error || pill.kind == InlineCalcKind::Notice {
-                (
-                    theme::tint_danger(),
-                    theme::danger(),
-                    theme::danger().opacity(0.28),
-                )
-            } else {
-                (
-                    theme::tint_warm(),
-                    theme::claude_warm(),
-                    theme::tint_warm_border(),
-                )
-            };
-            let row = pill.line;
-            div()
-                .id(("split-ann-pill", idx))
-                .when(!pill.is_loading, |pill| {
-                    pill.cursor_pointer()
-                        .tooltip(move |window, cx| Tooltip::new("Go to source").build(window, cx))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.jump_to_note_row(row, window, cx)
-                        }))
-                })
-                .absolute()
-                .left(pill.left)
-                .top(pill.top)
-                .h(pill.height)
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .h(px(19.))
-                        .flex()
-                        .items_center()
-                        .bg(bg)
-                        .border_1()
-                        .border_color(border)
-                        .rounded(px(theme::RADIUS_SM))
-                        .px(px(6.))
-                        .text_size(px(11.))
-                        .line_height(px(11.))
-                        .font_medium()
-                        .text_color(fg)
-                        .whitespace_nowrap()
-                        .child(pill.label),
-                )
-        }))
-}
-
-fn utf8_to_utf16_offset(text: &str, byte_offset: usize) -> usize {
-    text.get(..byte_offset)
-        .map_or(0, |prefix| prefix.encode_utf16().count())
-}
-
+/// Keeps annotation rows whose anchor still lies inside `text` (on a char boundary).
 fn cache_annotation_offsets(text: &str, rows: Vec<AnnotationRow>) -> Vec<CachedAnnotation> {
-    // Merged rows are ordered by line, so each source byte is visited at most once.
-    let mut previous_byte = 0;
-    let mut utf16 = 0;
     rows.into_iter()
-        .filter_map(|row| {
-            utf16 += text
-                .get(previous_byte..row.anchor_byte)?
-                .encode_utf16()
-                .count();
-            previous_byte = row.anchor_byte;
-            let label = format_annotation_label(
-                row.kind,
-                &row.display,
-                row.ends_with_equals,
-                row.is_loading,
-            );
-            Some(CachedAnnotation { row, utf16, label })
-        })
+        .filter(|row| text.get(..row.anchor_byte).is_some())
+        .map(|row| CachedAnnotation { row })
         .collect()
 }
 
@@ -2847,14 +1720,30 @@ fn utf16_range(text: &str, range: Range<usize>) -> Option<Range<usize>> {
     Some(offset(range.start)?..offset(range.end)?)
 }
 
+/// The note-link token ending at `cursor`: `@query` (Notion) or `[[query` (Obsidian).
 fn mention_at(text: &str, cursor: usize) -> Option<Range<usize>> {
     let prefix = text.get(..cursor)?;
+    if let Some(open) = prefix.rfind("[[") {
+        let query = &prefix[open + 2..];
+        if !query.contains(['\n', '[', ']']) && query.chars().count() <= 100 {
+            return Some(open..cursor);
+        }
+    }
     let start = prefix
         .rfind(|ch: char| ch.is_whitespace() || ch == '(' || ch == '[')
         .map_or(0, |offset| {
             offset + prefix[offset..].chars().next().unwrap().len_utf8()
         });
     prefix[start..].starts_with('@').then_some(start..cursor)
+}
+
+/// The search text of a mention token, without its `@` or `[[` trigger.
+fn mention_query(text: &str, range: Range<usize>) -> &str {
+    let token = text.get(range).unwrap_or_default();
+    token
+        .strip_prefix("[[")
+        .or_else(|| token.strip_prefix('@'))
+        .unwrap_or(token)
 }
 
 #[cfg(test)]
@@ -2869,6 +1758,18 @@ mod tests {
         assert_eq!(mention_at("see (@Plan", 10), Some(5..10));
         assert_eq!(mention_at("[@", 2), Some(1..2));
         assert_eq!(mention_at("user@host", 9), None);
+    }
+
+    #[test]
+    fn wikilink_brackets_open_the_note_picker_like_obsidian() {
+        let text = "see [[Trip pl";
+        let range = mention_at(text, text.len()).unwrap();
+        assert_eq!(range, 4..text.len());
+        assert_eq!(mention_query(text, range), "Trip pl");
+        assert_eq!(mention_query("x @Fin", 2..6), "Fin");
+        // A closed or multi-line wikilink is not an open picker.
+        assert_eq!(mention_at("[[Done]] after", 14), None);
+        assert_eq!(mention_at("[[a\nb", 5), None);
     }
 
     #[test]
@@ -2894,26 +1795,6 @@ mod tests {
             panic!()
         };
         assert_eq!(view.referenced_notes, vec![second]);
-    }
-
-    #[test]
-    fn selection_converts_native_utf16_offsets_to_utf8() {
-        assert_eq!(utf16_range("💡text", 2..6), Some(4..8));
-        assert_eq!(utf16_range("💡text", 1..2), None);
-        assert_eq!(utf8_to_utf16_offset("💡text", 4), 2);
-        assert_eq!(utf8_to_utf16_offset("💡text", 8), 6);
-    }
-
-    #[test]
-    fn annotation_offsets_match_each_anchor_after_unicode_and_crlf() {
-        let note = "💡 Budget\r\n2 + 2 =\r\n🌎 Trip\r\n9 / 3 =";
-        let rows = cache_annotation_offsets(note, annotations(note));
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].row.display, "4");
-        assert_eq!(rows[1].row.display, "3");
-        for row in rows {
-            assert_eq!(row.utf16, utf8_to_utf16_offset(note, row.row.anchor_byte));
-        }
     }
 
     #[test]
@@ -3219,23 +2100,6 @@ mod tests {
             format_annotation_label(InlineCalcKind::Projection, "500 g", false, true),
             "Updating…"
         );
-
-        assert_eq!(
-            annotation_inspector_title(InlineCalcKind::Projection, true),
-            "AI projection"
-        );
-        assert_eq!(
-            annotation_inspector_title(InlineCalcKind::Notice, true),
-            "AI notice"
-        );
-        assert_eq!(
-            annotation_inspector_title(InlineCalcKind::Equality, true),
-            "AI inferred formula"
-        );
-        assert_eq!(
-            annotation_inspector_title(InlineCalcKind::Equality, false),
-            "Inferred formula"
-        );
     }
 
     #[test]
@@ -3343,64 +2207,5 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn split_markdown_at_line_splits_mid_doc_and_skips_trailing_newline() {
-        let md = "Intro\n- Arriendo: $820.000\n\n¿Cuánto duro?\n";
-        let (top, bottom, sep_len) = split_markdown_at_line(md, 1).unwrap();
-        assert_eq!(top, "Intro\n- Arriendo: $820.000");
-        assert_eq!(bottom, "\n¿Cuánto duro?\n");
-        assert_eq!(sep_len, 1);
-
-        assert!(split_markdown_at_line("Line 0\nLine 1\n", 1).is_none());
-        assert!(split_markdown_at_line("Line 0\nLine 1", 1).is_none());
-    }
-
-    #[test]
-    fn status_is_error_flags_failures_and_ignores_routine_messages() {
-        assert!(status_is_error(&"AI: timed out".into()));
-        assert!(status_is_error(&"Could not generate the view: boom".into()));
-        assert!(status_is_error(
-            &"This value cannot be written to the note".into()
-        ));
-        assert!(!status_is_error(&"".into()));
-        assert!(!status_is_error(&"Saved locally".into()));
-        assert!(!status_is_error(&"Unsaved…".into()));
-    }
-
-    #[test]
-    fn content_height_never_clamps_unlaid_out_or_stale_multiline_notes() {
-        let line_h = px(22.);
-        let first = Bounds::new(point(px(0.), px(0.)), size(px(0.), line_h));
-        let laid_out_8_rows = Bounds::new(point(px(140.), px(22. * 7.)), size(px(0.), line_h));
-        let stale_1_row = Bounds::new(point(px(120.), px(0.)), size(px(0.), line_h));
-        let fallback_origin = Bounds::new(point(px(0.), px(0.)), size(px(0.), line_h));
-
-        // Never clamp while initial note layout is still pending.
-        assert_eq!(
-            compute_content_height(100, 8, first, laid_out_8_rows, true),
-            None
-        );
-        // Never clamp empty notes.
-        assert_eq!(
-            compute_content_height(0, 1, first, laid_out_8_rows, false),
-            None
-        );
-        // Reject fallback (0, 0) bounds and stale 1-row bounds for an 8-row note.
-        assert_eq!(
-            compute_content_height(100, 8, first, fallback_origin, false),
-            None
-        );
-        assert_eq!(
-            compute_content_height(100, 8, first, stale_1_row, false),
-            None
-        );
-        // Accept full 8-row bounds (including notes with a trailing newline trimmed by caller).
-        let expected = line_h * 8. + px(2. * EDITOR_PAD_Y + 12.);
-        assert_eq!(
-            compute_content_height(100, 8, first, laid_out_8_rows, false),
-            Some(expected)
-        );
     }
 }

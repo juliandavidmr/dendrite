@@ -82,7 +82,8 @@ fn recalculates_accurately_when_modifying_any_prose_quantity() {
 
 #[test]
 fn infers_english_prose_calculation_with_comma_thousands() {
-    let source = "Bought 3 items at $45,000 each with 15% discount and $8,000 shipping.\n\nTotal: [ ]";
+    let source =
+        "Bought 3 items at $45,000 each with 15% discount and $8,000 shipping.\n\nTotal: [ ]";
     let result = annotate(source);
     assert_eq!(result.len(), 1);
     let ann = &result[0];
@@ -117,7 +118,11 @@ fn infers_prose_calculation_with_trailing_currency_words() {
     assert_eq!(ann.line, 0);
     assert_eq!(&source[ann.source_bytes.clone()], source);
     assert_eq!(ann.value, Some(12_000.0));
-    assert!(ann.display.contains("12.000"), "display was: {}", ann.display);
+    assert!(
+        ann.display.contains("12.000"),
+        "display was: {}",
+        ann.display
+    );
     assert_eq!(ann.display, "$12.000 COP");
     assert!(ann.expression.contains('4'));
     assert!(

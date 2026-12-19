@@ -94,7 +94,13 @@ pub fn evaluate_view(spec: &ViewSpec, ctx: &EvalContext) -> Result<EvaluatedView
 
 fn control(
     primitive: &ViewPrimitive,
-) -> Option<(&str, &str, ControlValue, ControlInput, Option<SourceBinding>)> {
+) -> Option<(
+    &str,
+    &str,
+    ControlValue,
+    ControlInput,
+    Option<SourceBinding>,
+)> {
     use ViewPrimitive::*;
     Some(match primitive {
         Slider {

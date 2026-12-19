@@ -35,3 +35,10 @@ minimumSystemVersion = "13.0"
 [package.metadata.packager.nsis]
 installMode = "currentUser"
 appdataPaths = ["$APPDATA/$PRODUCTNAME"]
+
+[lints.rust]
+# gpui's `actions!` macro references `target_os = "qnx"`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("qnx"))'] }
+
+[dev-dependencies]
+gpui = { version = "=0.2.2", features = ["test-support"] }

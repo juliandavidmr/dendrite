@@ -5,8 +5,8 @@ pub use number::{
 };
 mod document;
 pub use document::{
-    ChecklistSpan, DocumentEdit, DocumentInput, DocumentModel, TableCellSpan,
-    apply_document_edits, normalize_base_key, normalize_key, parse_document, split_label_unit,
+    ChecklistSpan, DocumentEdit, DocumentInput, DocumentModel, TableCellSpan, apply_document_edits,
+    normalize_base_key, normalize_key, parse_document, split_label_unit,
 };
 mod inline;
 pub use inline::annotate;

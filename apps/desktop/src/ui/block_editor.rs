@@ -1,23 +1,27 @@
 use std::{
+    cell::{Cell, RefCell},
     ops::Range,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    AnyElement, Bounds, Context, EntityInputHandler, Focusable, FontStyle, FontWeight,
-    HighlightStyle, KeyDownEvent, MouseButton, Pixels, SharedString, StyledText, UnderlineStyle,
-    Window, div, prelude::*, px,
+    AnyElement, Bounds, Context, Corner, EntityInputHandler, Focusable, FontStyle, FontWeight,
+    HighlightStyle, KeyDownEvent, MouseButton, Pixels, Point, SharedString, StyledText,
+    UnderlineStyle, Window, anchored, deferred, div, point, prelude::*, px,
 };
 use gpui_component::{
     RopeExt as _, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
-    input::{Backspace, Enter, Input, InputState, Paste, Redo, Undo},
+    input::{
+        Backspace, Delete, Enter, Escape, IndentInline, Input, InputState, MoveDown, MoveLeft,
+        MoveRight, MoveUp, OutdentInline, Paste, Redo, SelectAll, SelectToEnd, SelectToStart, Undo,
+    },
     tooltip::Tooltip,
 };
 use notes_domain::{
     Block, BlockConversion, BlockDocument, BlockId, BlockKind, DocumentHistory, MarkAction,
-    TextColor, TextRun, ViewSpecId, split_runs_at,
+    TextColor, TextRun, ViewSpecId, normalize_runs, runs_plain_text, split_runs_at,
 };
 use notes_runner::ExecutionTrigger;
 
@@ -155,6 +159,115 @@ pub(super) struct TableCellTarget {
     pub col: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BlockMenuState {
+    pub block_id: BlockId,
+    pub anchor: Point<Pixels>,
+    pub submenu: Option<BlockSubmenu>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BlockSubmenu {
+    TurnInto,
+    Color,
+}
+
+const TURN_INTO_OPTIONS: [(&str, BlockConversion); 8] = [
+    ("Text", BlockConversion::Paragraph),
+    ("Heading 1", BlockConversion::Heading(1)),
+    ("Heading 2", BlockConversion::Heading(2)),
+    ("Bulleted list", BlockConversion::BulletedList),
+    ("Numbered list", BlockConversion::NumberedList),
+    ("To-do", BlockConversion::Checklist),
+    ("Quote", BlockConversion::Quote),
+    ("Code", BlockConversion::Code),
+];
+
+fn block_conversion_of(kind: &BlockKind) -> Option<BlockConversion> {
+    Some(match kind {
+        BlockKind::Paragraph { .. } => BlockConversion::Paragraph,
+        BlockKind::Heading { level, .. } => BlockConversion::Heading(*level),
+        BlockKind::BulletedList { .. } => BlockConversion::BulletedList,
+        BlockKind::NumberedList { .. } => BlockConversion::NumberedList,
+        BlockKind::Checklist { .. } => BlockConversion::Checklist,
+        BlockKind::Quote { .. } => BlockConversion::Quote,
+        BlockKind::Code { .. } => BlockConversion::Code,
+        _ => return None,
+    })
+}
+
+/// One row of the block action menu: optional icon, label, trailing hint.
+fn menu_row(
+    id: impl Into<gpui::ElementId>,
+    icon: Option<&'static str>,
+    label: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
+    danger: bool,
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let ink = if danger {
+        theme::danger()
+    } else {
+        theme::ink()
+    };
+    div()
+        .id(id)
+        .h(px(28.))
+        .px_2()
+        .gap_2()
+        .flex()
+        .items_center()
+        .rounded(px(theme::RADIUS_MD))
+        .cursor_pointer()
+        .text_sm()
+        .text_color(ink)
+        .when(active, |d| d.bg(theme::sidebar_hover()))
+        .hover(|s| {
+            if danger {
+                s.bg(theme::tint_danger())
+            } else {
+                s.bg(theme::sidebar_hover())
+            }
+        })
+        .active(|s| s.bg(theme::sidebar_active()))
+        .child(
+            div()
+                .w(px(16.))
+                .flex()
+                .justify_center()
+                .when_some(icon, |d, icon| {
+                    d.child(icons::icon_sized(
+                        icon,
+                        14.,
+                        if danger {
+                            theme::danger()
+                        } else {
+                            theme::ink_muted()
+                        },
+                    ))
+                }),
+        )
+        .child(div().flex_1().child(label.into()))
+        .when_some(trailing, |d, t| d.child(t))
+}
+
+fn menu_hint(text: impl Into<SharedString>) -> AnyElement {
+    div()
+        .text_xs()
+        .text_color(theme::ink_subtle())
+        .child(text.into())
+        .into_any_element()
+}
+
+fn menu_separator() -> AnyElement {
+    div()
+        .h(px(1.))
+        .mx_1()
+        .my_1()
+        .bg(theme::border_subtle())
+        .into_any_element()
+}
+
 pub(super) struct BlockEditorState {
     pub doc: BlockDocument,
     pub history: DocumentHistory,
@@ -165,10 +278,30 @@ pub(super) struct BlockEditorState {
     pub selected_blocks: Vec<BlockId>,
     pub selection_anchor: Option<BlockId>,
     pub slash_menu: Option<SlashMenuState>,
-    pub block_menu: Option<BlockId>,
+    pub block_menu: Option<BlockMenuState>,
     pub syncing_input: bool,
     typing: Option<(BlockId, Instant)>,
+    /// A mouse button is held inside the editor (e.g. drag-selecting text).
+    pub pointer_down: bool,
+    /// Text selection the format bar is waiting on, and since when it is stable.
+    format_bar_pending: RefCell<Option<(BlockId, Range<usize>, Instant)>>,
+    format_bar_wake: Cell<bool>,
+    /// Text layouts of unfocused blocks from the last frame: (byte offset of the line,
+    /// layout, is placeholder). Used to place the caret where the user clicks.
+    pub text_layouts:
+        RefCell<std::collections::HashMap<BlockId, Vec<(usize, gpui::TextLayout, bool)>>>,
+    /// Moving end of a Shift+Arrow block selection (the anchor stays fixed).
+    pub selection_head: Option<BlockId>,
+    /// Focus target while blocks are selected (Esc), so keys don't type into a block.
+    pub selection_focus: gpui::FocusHandle,
+    /// Offset where the next typed text is plain (right after an inline autoformat).
+    pub plain_boundary: Option<(BlockId, usize)>,
+    /// Column kept while moving the caret through blocks with ↑/↓: (block, caret, x).
+    pub vertical_goal: Option<(BlockId, usize, Pixels)>,
 }
+
+/// How long a text selection must stay unchanged before the format bar appears.
+const FORMAT_BAR_DELAY: Duration = Duration::from_millis(400);
 
 impl BlockEditorState {
     pub fn new(window: &mut Window, cx: &mut Context<Editor>) -> Self {
@@ -192,6 +325,14 @@ impl BlockEditorState {
             block_menu: None,
             syncing_input: false,
             typing: None,
+            pointer_down: false,
+            format_bar_pending: RefCell::new(None),
+            format_bar_wake: Cell::new(false),
+            text_layouts: RefCell::new(std::collections::HashMap::new()),
+            selection_head: None,
+            selection_focus: cx.focus_handle(),
+            plain_boundary: None,
+            vertical_goal: None,
         }
     }
 
@@ -306,12 +447,12 @@ fn paste_markdown_blocks(
     let index = doc.index_of(block_id)?;
     let source = &doc.blocks[index];
     let runs = source.runs()?;
-    let mut pasted = BlockDocument::from_markdown(markdown).blocks;
+    let mut pasted = BlockDocument::from_markdown(markdown.trim_end_matches('\n')).blocks;
     if pasted
         .iter()
         .all(|block| matches!(block.kind, BlockKind::Paragraph { .. }))
     {
-        return None;
+        return paste_paragraphs(doc, index, selection, &pasted, history);
     }
 
     let (prefix, _) = split_runs_at(runs, selection.start);
@@ -348,6 +489,64 @@ fn paste_markdown_blocks(
     pasted.extend(suffix_block);
     history.push_before_edit(doc.clone());
     doc.blocks.splice(index..=index, pasted);
+    Some(focus)
+}
+
+/// Plain-paragraph paste: one line stays inline (keeping `**marks**`), several lines become
+/// one block each, the first joined to the text before the caret and the last to the text
+/// after it (Notion). Returns `None` for unformatted single-line text so the input handles it.
+fn paste_paragraphs(
+    doc: &mut BlockDocument,
+    index: usize,
+    selection: Range<usize>,
+    pasted: &[Block],
+    history: &mut DocumentHistory,
+) -> Option<(BlockId, usize)> {
+    let source = &doc.blocks[index];
+    let runs = source.runs()?;
+    let lines: Vec<Vec<TextRun>> = pasted
+        .iter()
+        .map(|block| block.runs().map(<[TextRun]>::to_vec).unwrap_or_default())
+        .collect();
+    if lines.len() <= 1
+        && lines
+            .first()
+            .is_none_or(|line| line.iter().all(|run| run.marks.is_plain()))
+    {
+        return None;
+    }
+    let (prefix, _) = split_runs_at(runs, selection.start);
+    let (_, suffix) = split_runs_at(runs, selection.end);
+    let mut blocks = Vec::with_capacity(lines.len());
+    let last = lines.len() - 1;
+    let mut focus = (source.id, 0);
+    for (i, line) in lines.into_iter().enumerate() {
+        let mut block = if i == 0 {
+            source.clone()
+        } else {
+            // Later lines continue the list/quote kind, like Enter would.
+            let mut next = source.clone();
+            next.id = BlockId::new();
+            if matches!(next.kind, BlockKind::Heading { .. }) {
+                next = Block::paragraph("");
+            }
+            if let BlockKind::Checklist { checked, .. } = &mut next.kind {
+                *checked = false;
+            }
+            next
+        };
+        let mut content = if i == 0 { prefix.clone() } else { Vec::new() };
+        content.extend(line);
+        let caret = runs_plain_text(&content).len();
+        if i == last {
+            content.extend(suffix.clone());
+            focus = (block.id, caret);
+        }
+        *block.runs_mut()? = normalize_runs(content);
+        blocks.push(block);
+    }
+    history.push_before_edit(doc.clone());
+    doc.blocks.splice(index..=index, blocks);
     Some(focus)
 }
 
@@ -434,6 +633,28 @@ fn styled_text_for_runs(
     StyledText::new(full).with_highlights(highlights)
 }
 
+/// The link target of the run containing byte `offset`, if that run is a link.
+pub(super) fn link_at_offset(runs: &[TextRun], offset: usize) -> Option<String> {
+    let mut start = 0usize;
+    for run in runs {
+        let end = start + run.text.len();
+        if offset >= start && offset < end {
+            return run.marks.link.clone();
+        }
+        start = end;
+    }
+    None
+}
+
+/// Language of a lone opening fence line (```` ``` ```` or ```` ```rust ````).
+pub(super) fn fence_language(text: &str) -> Option<String> {
+    let language = text.trim_end().strip_prefix("```")?.trim();
+    language
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'+' | b'#'))
+        .then(|| language.to_owned())
+}
+
 /// Checks if the user just typed a Markdown block shortcut prefix (like `# `, `- `, `1. `, `[] `, `> `, ```` ``` ````).
 pub(super) fn detect_markdown_shortcut(text: &str) -> Option<(BlockConversion, String)> {
     if let Some(rest) = text.strip_prefix("### ") {
@@ -476,7 +697,7 @@ pub(super) fn detect_markdown_shortcut(text: &str) -> Option<(BlockConversion, S
 impl Editor {
     pub(super) fn commit_block_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(error) = self.stage_block_document() {
-            self.status = error.to_string().into();
+            self.status.set_error(error.to_string());
             return;
         }
         self.schedule_save(window, cx);
@@ -514,7 +735,7 @@ impl Editor {
             self.blocks.block_menu = None;
             self.sync_focused_block_input(window, cx);
             self.commit_block_document(window, cx);
-            self.status = "Undone".into();
+            self.status.set_info("Undone");
         }
     }
 
@@ -528,7 +749,7 @@ impl Editor {
             self.blocks.block_menu = None;
             self.sync_focused_block_input(window, cx);
             self.commit_block_document(window, cx);
-            self.status = "Redone".into();
+            self.status.set_info("Redone");
         }
     }
 
@@ -582,9 +803,7 @@ impl Editor {
         }
         if !editable {
             self.blocks.focused_block = Some(id);
-            self.blocks.selected_blocks = vec![id];
-            self.blocks.selection_anchor = Some(id);
-            cx.notify();
+            self.enter_block_selection(vec![id], window, cx);
             return;
         }
         self.annotations_dirty = true;
@@ -653,8 +872,14 @@ impl Editor {
             .blocks
             .doc
             .get(block_id)
-            .is_some_and(|b| matches!(b.kind, BlockKind::Paragraph { .. }))
+            .is_some_and(|b| b.is_text_block() && block_conversion_of(&b.kind).is_some())
             && let Some((conversion, mut rest)) = detect_markdown_shortcut(&new_text)
+            && self
+                .blocks
+                .doc
+                .get(block_id)
+                .and_then(|b| block_conversion_of(&b.kind))
+                != Some(conversion)
         {
             self.push_block_undo();
             if let Some(block) = self.blocks.doc.get_mut(block_id) {
@@ -684,11 +909,33 @@ impl Editor {
             Instant::now(),
         );
         // Update block text preserving marks
-        let changed = self
+        let boundary = self
             .blocks
-            .doc
-            .get_mut(block_id)
-            .is_some_and(|block| block.set_plain_text(&new_text));
+            .plain_boundary
+            .take()
+            .filter(|(id, _)| *id == block_id)
+            .map(|(_, offset)| offset);
+        let mut changed = match (boundary, self.blocks.doc.get_mut(block_id)) {
+            (Some(offset), Some(block)) if block.runs().is_some() => {
+                let runs = block.runs_mut().expect("text block");
+                let updated =
+                    notes_domain::update_plain_text_with_boundary(runs, &new_text, Some(offset));
+                let changed = updated != *runs;
+                *runs = updated;
+                changed
+            }
+            (_, Some(block)) => block.set_plain_text(&new_text),
+            _ => false,
+        };
+
+        if self.autoformat_inline_in_block(block_id, &new_text, window, cx) {
+            changed = true;
+        }
+
+        // A closed `[[Title]]` for an existing note becomes a link (Obsidian).
+        if new_text.contains("]]") && self.link_wikilinks_in_block(block_id, window, cx) {
+            changed = true;
+        }
 
         // Update slash command menu state
         if let Some(query) = new_text.strip_prefix('/')
@@ -732,6 +979,87 @@ impl Editor {
         }
     }
 
+    /// Applies `**bold**`-style autoformat when the user just typed a closing marker. The
+    /// literal text stays one Cmd+Z away, as in Notion.
+    fn autoformat_inline_in_block(
+        &mut self,
+        block_id: BlockId,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let cursor = self.blocks.active_input.read(cx).cursor();
+        let closes_marker = text[..cursor.min(text.len())]
+            .ends_with(['*', '_', '`', '~', '=']);
+        if !closes_marker {
+            return false;
+        }
+        let Some(runs) = self.blocks.doc.get(block_id).and_then(Block::runs) else {
+            return false;
+        };
+        let Some((formatted, caret)) = notes_domain::autoformat_inline(runs, cursor) else {
+            return false;
+        };
+        self.push_block_undo();
+        if let Some(block_runs) = self.blocks.doc.get_mut(block_id).and_then(Block::runs_mut) {
+            *block_runs = formatted;
+        }
+        let plain = self
+            .blocks
+            .doc
+            .get(block_id)
+            .map(Block::plain_text)
+            .unwrap_or_default();
+        self.blocks.syncing_input = true;
+        self.blocks.active_input.update(cx, |input, cx| {
+            input.set_value(plain.clone(), window, cx);
+            let position = input.text().offset_to_position(caret);
+            input.set_cursor_position(position, window, cx);
+        });
+        self.blocks.syncing_input = false;
+        self.blocks.plain_boundary = Some((block_id, caret));
+        true
+    }
+
+    fn wikilink_target(&self, title: &str) -> Option<String> {
+        self.state
+            .note_by_title(title)
+            .map(|id| format!("dendrite:{}", id.0))
+    }
+
+    /// Converts closed `[[Title]]` in the focused block into links, keeping the caret after
+    /// the converted text. Returns true when the block changed.
+    fn link_wikilinks_in_block(
+        &mut self,
+        block_id: BlockId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(runs) = self.blocks.doc.get(block_id).and_then(Block::runs) else {
+            return false;
+        };
+        let Some(linked) =
+            notes_domain::link_wikilinks(runs, &|title| self.wikilink_target(title))
+        else {
+            return false;
+        };
+        let before_len = notes_domain::runs_plain_text(runs).len();
+        let after = notes_domain::runs_plain_text(&linked);
+        if let Some(block_runs) = self.blocks.doc.get_mut(block_id).and_then(Block::runs_mut) {
+            *block_runs = linked;
+        }
+        let cursor = self.blocks.active_input.read(cx).cursor();
+        let cursor = cursor.saturating_sub(before_len - after.len()).min(after.len());
+        self.blocks.syncing_input = true;
+        self.blocks.active_input.update(cx, |input, cx| {
+            input.set_value(after.clone(), window, cx);
+            let position = input.text().offset_to_position(cursor);
+            input.set_cursor_position(position, window, cx);
+        });
+        self.blocks.syncing_input = false;
+        true
+    }
+
     fn clear_block_completion(&mut self) {
         self.links = None;
         self.link_range = None;
@@ -741,7 +1069,7 @@ impl Editor {
 
     fn update_block_mentions(&mut self, text: &str, cursor: usize) {
         if let Some(range) = super::mention_at(text, cursor) {
-            let query = text.get(range.start + 1..range.end).unwrap_or_default();
+            let query = super::mention_query(text, range.clone());
             if let Ok(candidates) = self.state.candidates(query) {
                 self.links = Some(candidates);
                 self.link_range = Some(range);
@@ -766,11 +1094,25 @@ impl Editor {
         self.links = None;
         self.mention_selected = 0;
         let input = self.blocks.active_input.read(cx);
-        if super::mention_at(input.value().as_ref(), input.cursor()) != Some(range.clone()) {
+        let value = input.value();
+        if super::mention_at(value.as_ref(), input.cursor()) != Some(range.clone()) {
             cx.notify();
             return false;
         }
-        let replacement = format!("[{}](dendrite:{})", candidate.title, candidate.id.0);
+        // `[[query` may be followed by auto-closed brackets; replace them too.
+        let mut range = range;
+        if value[range.start..].starts_with("[[") && value[range.end..].starts_with("]]") {
+            range.end += 2;
+        }
+        // Insert the page title as a link run (like Notion's page mention) followed by a plain
+        // space so typing continues outside the link.
+        let title = candidate.title.trim().to_owned();
+        let title = if title.is_empty() {
+            "Untitled".to_owned()
+        } else {
+            title
+        };
+        let replacement = format!("{title} ");
         self.push_block_undo();
         self.blocks.active_input.update(cx, |input, cx| {
             let rope = input.text();
@@ -779,6 +1121,15 @@ impl Editor {
             input.replace_text_in_range(Some(u16_range), &replacement, window, cx);
         });
         self.on_active_block_input_change(window, cx);
+        if let Some(block_id) = self.blocks.focused_block {
+            let link = range.start..range.start + title.len();
+            self.blocks.doc.apply_mark(
+                block_id,
+                link,
+                MarkAction::SetLink(Some(format!("dendrite:{}", candidate.id.0))),
+            );
+            self.commit_block_document(window, cx);
+        }
         true
     }
 
@@ -809,7 +1160,12 @@ impl Editor {
                         rows: vec![vec!["".into(), "".into()]],
                     };
                 }
-                self.blocks.focused_block = Some(block_id);
+                // Keep a text block after the table so typing continues somewhere visible.
+                let next_id = self
+                    .blocks
+                    .doc
+                    .insert_block_after(Some(block_id), Block::paragraph(""));
+                self.focus_block(next_id, Some(0), window, cx);
             }
             SlashAction::InsertDivider => {
                 if let Some(block) = self.blocks.doc.get_mut(block_id) {
@@ -850,6 +1206,26 @@ impl Editor {
         let Some(selection) = selection else {
             return;
         };
+        // Pasting a URL over selected text links it (Notion, Obsidian).
+        let url = markdown.trim();
+        if !selection.is_empty()
+            && !url.contains(char::is_whitespace)
+            && ["http://", "https://", "mailto:", "dendrite:"]
+                .iter()
+                .any(|scheme| url.starts_with(scheme))
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.push_block_undo();
+            if self.blocks.doc.apply_mark(
+                block_id,
+                selection,
+                MarkAction::SetLink(Some(url.to_owned())),
+            ) {
+                self.commit_block_document(window, cx);
+            }
+            return;
+        }
         if let Some((focus, cursor)) = paste_markdown_blocks(
             &mut self.blocks.doc,
             block_id,
@@ -861,9 +1237,241 @@ impl Editor {
             cx.stop_propagation();
             self.blocks.typing = None;
             self.clear_block_completion();
+            let titles: Vec<(String, String)> = self
+                .state
+                .note_headers()
+                .iter()
+                .map(|h| (h.title.to_lowercase(), format!("dendrite:{}", h.id.0)))
+                .collect();
+            self.blocks.doc.link_wikilinks(&|title| {
+                let title = title.to_lowercase();
+                titles.iter().find(|(t, _)| *t == title).map(|(_, target)| target.clone())
+            });
             self.focus_block(focus, Some(cursor), window, cx);
             self.commit_block_document(window, cx);
         }
+    }
+
+    /// Byte offset under `position` in an unfocused text block, from the last painted layout.
+    fn text_offset_at(&self, block_id: BlockId, position: Point<Pixels>) -> Option<usize> {
+        let layouts = self.blocks.text_layouts.borrow();
+        let lines = layouts.get(&block_id)?;
+        let (start, layout, placeholder) = lines
+            .iter()
+            .find(|(_, layout, _)| position.y < layout.bounds().bottom())
+            .or_else(|| lines.last())?;
+        if *placeholder {
+            return Some(*start);
+        }
+        let local = match layout.index_for_position(position) {
+            Ok(index) | Err(index) => index,
+        };
+        Some(start + local)
+    }
+
+    /// Mouse click on an unfocused text block: follows links (page links open the note, web
+    /// links open in the browser) and otherwise places the caret where the user clicked.
+    pub(super) fn click_block_text(
+        &mut self,
+        block_id: BlockId,
+        event: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let offset = event
+            .mouse_position()
+            .and_then(|position| self.text_offset_at(block_id, position));
+        let link = offset.and_then(|offset| {
+            let runs = self.blocks.doc.get(block_id)?.runs()?;
+            link_at_offset(runs, offset)
+        });
+        if let Some(link) = link {
+            if let Some(id) = link
+                .strip_prefix("dendrite:")
+                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+            {
+                self.navigate_to(notes_domain::NoteId(id), true, window, cx);
+            } else {
+                cx.open_url(&link);
+            }
+            return;
+        }
+        if event.modifiers().shift && self.blocks.focused_block.is_some() {
+            self.select_block_click(block_id, true, false);
+            window.focus(&self.blocks.selection_focus);
+            cx.notify();
+            return;
+        }
+        self.focus_block(block_id, offset, window, cx);
+    }
+
+    /// Enters Notion-style block selection: the given blocks are highlighted and keyboard focus
+    /// leaves the text input so arrows, Enter, Backspace and copy act on whole blocks.
+    pub(super) fn enter_block_selection(
+        &mut self,
+        ids: Vec<BlockId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_block_completion();
+        self.blocks.block_menu = None;
+        self.blocks.selection_anchor = ids.first().copied();
+        self.blocks.selection_head = ids.last().copied();
+        self.blocks.selected_blocks = ids;
+        window.focus(&self.blocks.selection_focus);
+        cx.notify();
+    }
+
+    fn selected_blocks_markdown(&self) -> String {
+        let ids = self.blocks.ordered_selection();
+        BlockDocument {
+            blocks: self
+                .blocks
+                .doc
+                .blocks
+                .iter()
+                .filter(|block| ids.contains(&block.id))
+                .cloned()
+                .collect(),
+            ..BlockDocument::empty()
+        }
+        .without_ephemeral_views()
+        .to_markdown()
+    }
+
+    /// Keys while blocks are selected and the text input is not focused. Returns true when
+    /// the key was handled.
+    fn handle_selection_key(
+        &mut self,
+        key: &str,
+        mods: &gpui::Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let cmd = mods.secondary();
+        match key {
+            "escape" => {
+                self.blocks.selected_blocks.clear();
+                self.blocks.selection_anchor = None;
+                self.blocks.selection_head = None;
+                cx.notify();
+            }
+            "up" | "down" if mods.shift && !cmd => {
+                self.extend_block_selection(if key == "up" { -1 } else { 1 });
+                cx.notify();
+            }
+            "up" | "down" if !cmd && !mods.alt => {
+                let dir = if key == "up" { -1 } else { 1 };
+                let ordered = self.blocks.ordered_selection();
+                let edge = if dir < 0 {
+                    ordered.first()
+                } else {
+                    ordered.last()
+                };
+                let next = edge
+                    .and_then(|id| self.blocks.doc.index_of(*id))
+                    .and_then(|idx| {
+                        let target = idx as isize + dir;
+                        (target >= 0)
+                            .then(|| self.blocks.doc.blocks.get(target as usize))
+                            .flatten()
+                    })
+                    .map(|block| block.id)
+                    .or_else(|| edge.copied());
+                if let Some(id) = next {
+                    self.enter_block_selection(vec![id], window, cx);
+                }
+            }
+            "enter" if !cmd && !mods.shift => {
+                if let Some(&id) = self.blocks.ordered_selection().last() {
+                    self.blocks.selected_blocks.clear();
+                    self.focus_block(id, None, window, cx);
+                }
+            }
+            "backspace" | "delete" => {
+                let ordered = self.blocks.ordered_selection();
+                let neighbour = ordered
+                    .first()
+                    .and_then(|id| self.blocks.doc.index_of(*id))
+                    .and_then(|idx| idx.checked_sub(1))
+                    .and_then(|idx| self.blocks.doc.blocks.get(idx))
+                    .map(|block| block.id);
+                self.delete_selected_blocks(window, cx);
+                if let Some(id) = neighbour.filter(|id| self.blocks.doc.get(*id).is_some()) {
+                    self.focus_block(id, None, window, cx);
+                } else {
+                    self.sync_focused_block_input(window, cx);
+                    if let Some(id) = self.blocks.focused_block {
+                        self.focus_block(id, Some(0), window, cx);
+                    }
+                }
+            }
+            "tab" => {
+                let ids = self.blocks.ordered_selection();
+                let before = self.blocks.doc.clone();
+                if self
+                    .blocks
+                    .doc
+                    .indent_blocks(&ids, if mods.shift { -1 } else { 1 })
+                {
+                    self.blocks.history.push_before_edit(before);
+                    self.commit_block_document(window, cx);
+                }
+            }
+            "a" if cmd => {
+                let all = self
+                    .blocks
+                    .doc
+                    .blocks
+                    .iter()
+                    .map(|block| block.id)
+                    .collect();
+                self.enter_block_selection(all, window, cx);
+            }
+            "c" | "x" if cmd => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                    self.selected_blocks_markdown(),
+                ));
+                if key == "x" {
+                    self.delete_selected_blocks(window, cx);
+                    self.sync_focused_block_input(window, cx);
+                    if let Some(id) = self.blocks.focused_block {
+                        self.focus_block(id, None, window, cx);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The non-empty text selection (UTF-8 byte range) in the focused text block, if any.
+    pub(super) fn active_text_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(BlockId, Range<usize>)> {
+        let id = self.blocks.focused_block?;
+        if !self.blocks.doc.get(id)?.is_text_block()
+            || !self
+                .blocks
+                .active_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return None;
+        }
+        self.blocks
+            .active_input
+            .update(cx, |input, cx| {
+                let selected = input.selected_text_range(false, window, cx)?.range;
+                let rope = input.text();
+                let range = rope.offset_utf16_to_offset(selected.start)
+                    ..rope.offset_utf16_to_offset(selected.end);
+                (!range.is_empty()).then_some(range)
+            })
+            .map(|range| (id, range))
     }
 
     pub(super) fn handle_block_enter(
@@ -873,6 +1481,20 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         if event.secondary {
+            // Cmd+Enter toggles the focused to-do (Notion).
+            if let Some(block_id) = self.blocks.focused_block
+                && self
+                    .blocks
+                    .doc
+                    .get(block_id)
+                    .is_some_and(|b| matches!(b.kind, BlockKind::Checklist { .. }))
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+                self.push_block_undo();
+                self.blocks.doc.toggle_checklist(block_id, None);
+                self.commit_block_document(window, cx);
+            }
             return;
         }
         // 1. Slash menu selection
@@ -901,6 +1523,29 @@ impl Editor {
         let Some(block_id) = self.blocks.focused_block else {
             return;
         };
+        // ```lang + Enter opens a code block (Notion/Obsidian).
+        if let Some(language) = self.blocks.doc.get(block_id).and_then(|block| {
+            matches!(block.kind, BlockKind::Paragraph { .. })
+                .then(|| block.plain_text())
+                .and_then(|text| fence_language(&text))
+        }) {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.push_block_undo();
+            if let Some(block) = self.blocks.doc.get_mut(block_id) {
+                *block = Block {
+                    id: block.id,
+                    kind: BlockKind::Code {
+                        language,
+                        code: String::new(),
+                    },
+                    color: block.color,
+                };
+            }
+            self.focus_block(block_id, Some(0), window, cx);
+            self.commit_block_document(window, cx);
+            return;
+        }
         if self
             .blocks
             .doc
@@ -909,8 +1554,31 @@ impl Editor {
         {
             return;
         }
-        let cursor = self.blocks.active_input.read(cx).cursor();
+        let (cursor, selection) = self.blocks.active_input.update(cx, |input, cx| {
+            let selected = input.selected_text_range(false, window, cx);
+            let rope = input.text();
+            let selection = selected
+                .map(|sel| {
+                    rope.offset_utf16_to_offset(sel.range.start)
+                        ..rope.offset_utf16_to_offset(sel.range.end)
+                })
+                .filter(|range| !range.is_empty());
+            (input.cursor(), selection)
+        });
         self.push_block_undo();
+        // Enter replaces the selected text, then splits at the selection start.
+        let cursor = if let Some(selection) = selection
+            && let Some(block) = self.blocks.doc.get_mut(block_id)
+        {
+            let mut text = block.plain_text();
+            if selection.end <= text.len() {
+                text.replace_range(selection.clone(), "");
+                block.set_plain_text(&text);
+            }
+            selection.start
+        } else {
+            cursor
+        };
         if let Some(next_id) = self.blocks.doc.split_block(block_id, cursor) {
             window.prevent_default();
             cx.stop_propagation();
@@ -936,7 +1604,25 @@ impl Editor {
         }
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
-        let cmd = mods.platform || mods.control;
+        // Cmd on macOS, Ctrl elsewhere; Ctrl on macOS keeps its Cocoa meaning (Ctrl+D etc.).
+        let cmd = mods.secondary();
+        let input_focused = self
+            .blocks
+            .active_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+
+        if !input_focused
+            && !self.blocks.selected_blocks.is_empty()
+            && self.blocks.block_menu.is_none()
+            && !(cmd && matches!(key, "z" | "d"))
+            && !((cmd || mods.alt) && mods.shift && matches!(key, "up" | "down"))
+            && self.handle_selection_key(key, mods, window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
 
         // Global block undo / redo
         if cmd && key == "z" && !mods.alt {
@@ -963,6 +1649,19 @@ impl Editor {
             }
         }
 
+        // Cmd+Shift+S strikethrough, Cmd+Shift+H highlight (Notion / Obsidian).
+        if cmd && mods.shift && !mods.alt && matches!(key, "s" | "h") {
+            let action = if key == "s" {
+                MarkAction::ToggleStrikethrough
+            } else {
+                MarkAction::ToggleHighlight
+            };
+            if self.apply_mark_to_active_selection(action, window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         // Duplicate selected or focused block (Cmd+D)
         if cmd && key == "d" && !mods.alt {
             let targets = self.action_target_blocks();
@@ -981,17 +1680,13 @@ impl Editor {
         }
 
         // Move block(s) up / down (Alt+Shift+Up/Down or Cmd+Shift+Up/Down)
-        if (mods.alt || cmd) && mods.shift && matches!(key, "up" | "down") {
-            let targets = self.action_target_blocks();
-            if !targets.is_empty() {
-                cx.stop_propagation();
-                let delta = if key == "up" { -1 } else { 1 };
-                self.push_block_undo();
-                if self.blocks.doc.move_blocks_by(&targets, delta) {
-                    self.commit_block_document(window, cx);
-                }
-                return;
-            }
+        if (mods.alt || cmd)
+            && mods.shift
+            && matches!(key, "up" | "down")
+            && self.move_focused_blocks(if key == "up" { -1 } else { 1 }, window, cx)
+        {
+            cx.stop_propagation();
+            return;
         }
 
         // Slash menu keyboard navigation
@@ -1061,9 +1756,43 @@ impl Editor {
                 cx.notify();
                 return;
             }
+            if matches!(key, "up" | "down") && !cmd && !mods.alt && !mods.shift {
+                let dir = if key == "up" { -1 } else { 1 };
+                let anchor = self
+                    .blocks
+                    .selected_blocks
+                    .last()
+                    .copied()
+                    .or(self.blocks.focused_block);
+                if let Some(id) = anchor
+                    && let Some(next_id) = self.adjacent_text_block(id, dir)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    let offset = if dir < 0 { None } else { Some(0) };
+                    self.focus_block(next_id, offset, window, cx);
+                    return;
+                }
+            }
+            if key == "enter"
+                && !cmd
+                && !mods.alt
+                && !mods.shift
+                && let Some(&id) = self.blocks.selected_blocks.first()
+                && self
+                    .blocks
+                    .doc
+                    .get(id)
+                    .is_some_and(|b| b.is_text_block() || matches!(b.kind, BlockKind::Code { .. }))
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+                self.focus_block(id, None, window, cx);
+                return;
+            }
         }
 
-        // Focused text block navigation & editing
+        // Focused text block navigation & editing (fallback when not consumed by Input actions)
         let Some(block_id) = self.blocks.focused_block else {
             return;
         };
@@ -1078,48 +1807,273 @@ impl Editor {
         }
 
         // Tab / Shift+Tab indents or outdents list/checklist blocks
-        if key == "tab" && !cmd {
-            let is_list = self.blocks.doc.get(block_id).is_some_and(|b| {
-                matches!(
-                    b.kind,
-                    BlockKind::BulletedList { .. }
-                        | BlockKind::NumberedList { .. }
-                        | BlockKind::Checklist { .. }
-                )
-            });
-            if is_list {
-                cx.stop_propagation();
-                let delta = if mods.shift { -1 } else { 1 };
-                self.push_block_undo();
-                if self.blocks.doc.indent_blocks(&[block_id], delta) {
-                    self.commit_block_document(window, cx);
-                }
-                return;
-            }
+        if key == "tab"
+            && !cmd
+            && self.try_indent_focused_list(if mods.shift { -1 } else { 1 }, window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
         }
 
         // Up / Down arrows cross block boundaries smoothly
-        if matches!(key, "up" | "down") && !cmd && !mods.alt && !mods.shift {
-            let (at_first, at_last) = {
-                let input = self.blocks.active_input.read(cx);
-                let rope = input.text();
-                let row = rope.offset_to_point(input.cursor()).row;
-                let last_row = rope.offset_to_point(rope.len()).row;
-                (row == 0, row >= last_row)
-            };
-            if key == "up" && at_first {
-                if let Some(prev_id) = self.adjacent_text_block(block_id, -1) {
-                    cx.stop_propagation();
-                    self.focus_block(prev_id, None, window, cx);
-                    return;
-                }
-            } else if key == "down" && at_last {
-                if let Some(next_id) = self.adjacent_text_block(block_id, 1) {
-                    cx.stop_propagation();
-                    self.focus_block(next_id, Some(0), window, cx);
-                    return;
-                }
+        if matches!(key, "up" | "down")
+            && !cmd
+            && !mods.alt
+            && !mods.shift
+            && self.try_navigate_vertical(block_id, if key == "up" { -1 } else { 1 }, window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    fn cursor_vertical_edges(&self, window: &mut Window, cx: &mut Context<Self>) -> (bool, bool) {
+        self.blocks.active_input.update(cx, |input, cx| {
+            let cursor = input.cursor();
+            let rope = input.text();
+            let row = rope.offset_to_point(cursor).row;
+            let last_row = rope.offset_to_point(rope.len()).row;
+            let cursor_utf16 = rope.offset_to_offset_utf16(cursor);
+            let len_utf16 = rope.offset_to_offset_utf16(rope.len());
+
+            if let (Some(cur_b), Some(first_b), Some(last_b)) = (
+                input.bounds_for_range(cursor_utf16..cursor_utf16, Bounds::default(), window, cx),
+                input.bounds_for_range(0..0, Bounds::default(), window, cx),
+                input.bounds_for_range(len_utf16..len_utf16, Bounds::default(), window, cx),
+            ) {
+                let tol = (cur_b.size.height * 0.5).max(px(4.));
+                let at_first = (cur_b.origin.y - first_b.origin.y).abs() <= tol;
+                let at_last = (last_b.origin.y - cur_b.origin.y).abs() <= tol;
+                return (at_first, at_last);
             }
+            (row == 0, row >= last_row)
+        })
+    }
+
+    fn try_navigate_vertical(
+        &mut self,
+        block_id: BlockId,
+        dir: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (at_first, at_last) = self.cursor_vertical_edges(window, cx);
+        let target = if dir < 0 && at_first {
+            self.adjacent_text_block(block_id, -1)
+        } else if dir > 0 && at_last {
+            self.adjacent_text_block(block_id, 1)
+        } else {
+            None
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        // Keep the caret's column across blocks (Notion, Obsidian), remembering the goal
+        // column while the user keeps pressing ↑/↓ through shorter lines.
+        let goal_x = self.vertical_goal_x(block_id, window, cx);
+        let offset = goal_x
+            .and_then(|x| self.offset_on_edge_line(target, x, dir < 0))
+            .or((dir > 0).then_some(0));
+        self.focus_block(target, offset, window, cx);
+        if let Some(x) = goal_x {
+            let cursor = self.blocks.active_input.read(cx).cursor();
+            self.blocks.vertical_goal = Some((target, cursor, x));
+        }
+        true
+    }
+
+    /// Horizontal caret position, relative to the text origin, to aim for in another block.
+    fn vertical_goal_x(
+        &self,
+        block_id: BlockId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Pixels> {
+        let cursor = self.blocks.active_input.read(cx).cursor();
+        if let Some((id, offset, x)) = self.blocks.vertical_goal
+            && id == block_id
+            && offset == cursor
+        {
+            return Some(x);
+        }
+        self.blocks.active_input.update(cx, |input, cx| {
+            let at = input.text().offset_to_offset_utf16(cursor);
+            input
+                .bounds_for_range(at..at, Bounds::default(), window, cx)
+                .map(|bounds| bounds.origin.x)
+        })
+    }
+
+    /// Byte offset at `x` on the first (or last) painted line of an unfocused text block.
+    fn offset_on_edge_line(&self, block_id: BlockId, x: Pixels, last: bool) -> Option<usize> {
+        let layouts = self.blocks.text_layouts.borrow();
+        let lines = layouts.get(&block_id)?;
+        let (start, layout, placeholder) = if last { lines.last()? } else { lines.first()? };
+        if *placeholder {
+            return Some(*start);
+        }
+        let bounds = layout.bounds();
+        let y = if last {
+            bounds.bottom() - px(2.)
+        } else {
+            bounds.top() + px(2.)
+        };
+        // `x` is relative to the text origin (as the input reports its caret).
+        let local = match layout.index_for_position(point(bounds.left() + x, y)) {
+            Ok(index) | Err(index) => index,
+        };
+        Some(start + local)
+    }
+
+    fn try_indent_focused_list(
+        &mut self,
+        delta: i8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(block_id) = self.blocks.focused_block else {
+            return false;
+        };
+        let is_list = self.blocks.doc.get(block_id).is_some_and(|b| {
+            matches!(
+                b.kind,
+                BlockKind::BulletedList { .. }
+                    | BlockKind::NumberedList { .. }
+                    | BlockKind::Checklist { .. }
+            )
+        });
+        if !is_list {
+            return false;
+        }
+        self.push_block_undo();
+        if self.blocks.doc.indent_blocks(&[block_id], delta) {
+            self.commit_block_document(window, cx);
+        }
+        true
+    }
+
+    fn handle_block_move_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.blocks.slash_menu.as_mut() {
+            let count = menu.filtered().len();
+            if count > 0 {
+                menu.selected = if menu.selected == 0 {
+                    count - 1
+                } else {
+                    menu.selected - 1
+                };
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(links) = self.links.as_ref()
+            && !links.is_empty()
+        {
+            self.mention_selected = if self.mention_selected == 0 {
+                links.len() - 1
+            } else {
+                self.mention_selected - 1
+            };
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if let Some(block_id) = self.blocks.focused_block
+            && self.try_navigate_vertical(block_id, -1, window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_block_move_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.blocks.slash_menu.as_mut() {
+            let count = menu.filtered().len();
+            if count > 0 {
+                menu.selected = (menu.selected + 1) % count;
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(links) = self.links.as_ref()
+            && !links.is_empty()
+        {
+            self.mention_selected = (self.mention_selected + 1) % links.len();
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if let Some(block_id) = self.blocks.focused_block
+            && self.try_navigate_vertical(block_id, 1, window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_block_move_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(block_id) = self.blocks.focused_block else {
+            return;
+        };
+        let at_start_no_sel = self.blocks.active_input.update(cx, |input, cx| {
+            input.cursor() == 0
+                && input
+                    .selected_text_range(false, window, cx)
+                    .is_none_or(|sel| sel.range.is_empty())
+        });
+        if at_start_no_sel && let Some(prev_id) = self.adjacent_text_block(block_id, -1) {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.focus_block(prev_id, None, window, cx);
+        }
+    }
+
+    fn handle_block_move_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(block_id) = self.blocks.focused_block else {
+            return;
+        };
+        let at_end_no_sel = self.blocks.active_input.update(cx, |input, cx| {
+            input.cursor() >= input.text().len()
+                && input
+                    .selected_text_range(false, window, cx)
+                    .is_none_or(|sel| sel.range.is_empty())
+        });
+        if at_end_no_sel && let Some(next_id) = self.adjacent_text_block(block_id, 1) {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.focus_block(next_id, Some(0), window, cx);
+        }
+    }
+
+    fn handle_block_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blocks.slash_menu.take().is_some()
+            || self.blocks.block_menu.take().is_some()
+            || self.links.take().is_some()
+        {
+            self.link_range = None;
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if !self.blocks.selected_blocks.is_empty() {
+            self.blocks.selected_blocks.clear();
+            self.blocks.selection_anchor = None;
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if let Some(focused) = self.blocks.focused_block {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.enter_block_selection(vec![focused], window, cx);
         }
     }
 
@@ -1161,6 +2115,61 @@ impl Editor {
         }
     }
 
+    fn focused_block_is_code(&self) -> bool {
+        self.blocks
+            .focused_block
+            .and_then(|id| self.blocks.doc.get(id))
+            .is_some_and(|block| matches!(block.kind, BlockKind::Code { .. }))
+    }
+
+    /// Moves the selected blocks (or the focused one) by `delta`, keeping the caret.
+    fn move_focused_blocks(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let targets = self.action_target_blocks();
+        if targets.is_empty() {
+            return false;
+        }
+        let before = self.blocks.doc.clone();
+        if self.blocks.doc.move_blocks_by(&targets, delta) {
+            self.blocks.typing = None;
+            self.blocks.history.push_before_edit(before);
+            self.commit_block_document(window, cx);
+        }
+        true
+    }
+
+    /// Delete at the end of a text block joins the next block into it (Notion/Obsidian).
+    fn handle_block_forward_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.blocks.focused_block else {
+            return;
+        };
+        if !self.blocks.doc.get(id).is_some_and(Block::is_text_block) {
+            return;
+        }
+        let at_end = self.blocks.active_input.update(cx, |input, cx| {
+            input.cursor() >= input.text().len()
+                && input
+                    .selected_text_range(false, window, cx)
+                    .is_none_or(|sel| sel.range.is_empty())
+        });
+        if !at_end {
+            return;
+        }
+        let before = self.blocks.doc.clone();
+        if let Some((target, offset)) = self.blocks.doc.merge_with_next(id) {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.blocks.typing = None;
+            self.blocks.history.push_before_edit(before);
+            self.focus_block(target, Some(offset), window, cx);
+            self.commit_block_document(window, cx);
+        }
+    }
+
     fn adjacent_text_block(&self, id: BlockId, dir: isize) -> Option<BlockId> {
         let idx = self.blocks.doc.index_of(id)?;
         let mut cursor = idx as isize + dir;
@@ -1196,9 +2205,8 @@ impl Editor {
         };
         let current_head = self
             .blocks
-            .selected_blocks
-            .last()
-            .copied()
+            .selection_head
+            .filter(|head| self.blocks.selected_blocks.contains(head))
             .unwrap_or(anchor);
         let head_idx = self.blocks.doc.index_of(current_head).unwrap_or(anchor_idx);
         let next_idx = (head_idx as isize + dir)
@@ -1210,6 +2218,7 @@ impl Editor {
             (next_idx, anchor_idx)
         };
         self.blocks.selection_anchor = Some(anchor);
+        self.blocks.selection_head = Some(self.blocks.doc.blocks[next_idx].id);
         self.blocks.selected_blocks = self.blocks.doc.blocks[lo..=hi]
             .iter()
             .map(|b| b.id)
@@ -1227,6 +2236,7 @@ impl Editor {
                     .iter()
                     .map(|blk| blk.id)
                     .collect();
+                self.blocks.selection_head = Some(id);
                 return;
             }
         }
@@ -1237,10 +2247,12 @@ impl Editor {
                 self.blocks.selected_blocks.push(id);
             }
             self.blocks.selection_anchor = Some(id);
+            self.blocks.selection_head = Some(id);
             return;
         }
         self.blocks.selected_blocks = vec![id];
         self.blocks.selection_anchor = Some(id);
+        self.blocks.selection_head = Some(id);
     }
 
     pub(super) fn apply_mark_to_active_selection(
@@ -1360,10 +2372,13 @@ impl Editor {
             .unwrap_or_default();
         let code_blocks = self.state.code_blocks();
         let rendered_code_blocks = notes_runner::extract_code_blocks(&projection.markdown);
-        let has_selection_bar = !self.blocks.selected_blocks.is_empty();
-        let text_selection_toolbar = self.render_inline_format_toolbar(window, cx);
-        let block_selection_toolbar =
-            has_selection_bar.then(|| self.render_block_selection_bar(cx));
+        let block_menu_popover = self
+            .blocks
+            .block_menu
+            .map(|menu| self.render_block_action_menu(menu, cx));
+        let block_selection_toolbar = (self.blocks.block_menu.is_none()
+            && !self.blocks.selected_blocks.is_empty())
+        .then(|| self.render_block_selection_bar(cx));
 
         let blocks_snapshot: Vec<Block> = self.blocks.doc.blocks.clone();
         let mut numbered_counters: Vec<usize> = vec![0; 8];
@@ -1421,12 +2436,16 @@ impl Editor {
 
         let add_bottom_btn = div()
             .id("block-add-bottom")
-            .pl(px(52.))
-            .py_2()
+            .ml(px(48.))
+            .mt_1()
+            .px_2()
+            .py_1p5()
+            .rounded(px(theme::RADIUS_SM))
             .text_xs()
             .text_color(theme::ink_subtle())
             .cursor_pointer()
-            .hover(|s| s.text_color(theme::ink_muted()))
+            .hover(|s| s.text_color(theme::ink()).bg(theme::sidebar_hover()))
+            .active(|s| s.bg(theme::sidebar_active()))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.push_block_undo();
                 let new_id = this
@@ -1438,6 +2457,7 @@ impl Editor {
             }))
             .child("+ Click to add a block, or type '/' for commands");
 
+        let backlinks = self.render_backlinks(cx);
         let slash_popover = self.render_slash_menu(cx);
         let mention_popover = self.render_block_mention_popover(cx);
         let collapsed_or_floating = match self.effective_lens_mode() {
@@ -1454,6 +2474,7 @@ impl Editor {
 
         div()
             .id("block-editor-root")
+            .track_focus(&self.blocks.selection_focus)
             .relative()
             .flex_1()
             .min_h_0()
@@ -1462,8 +2483,6 @@ impl Editor {
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_block_key_down(event, window, cx);
             }))
-            .when_some(block_selection_toolbar, |col, bar| col.child(bar))
-            .when_some(text_selection_toolbar, |col, bar| col.child(bar))
             .when_some(suggestion_strip, |col, strip| col.child(strip))
             .child(
                 div()
@@ -1478,14 +2497,17 @@ impl Editor {
                         div()
                             .w_full()
                             .min_w_0()
-                            .max_w(px(780.))
+                            .max_w(px(theme::READABLE_WIDTH))
                             .mx_auto()
                             .flex()
                             .flex_col()
                             .children(block_elements)
-                            .child(add_bottom_btn),
+                            .child(add_bottom_btn)
+                            .children(backlinks),
                     ),
             )
+            .when_some(block_selection_toolbar, |root, bar| root.child(bar))
+            .when_some(block_menu_popover, |root, menu| root.child(menu))
             .when_some(slash_popover, |root, menu| root.child(menu))
             .when_some(mention_popover, |root, pop| root.child(pop))
             .when_some(collapsed_or_floating, |root, view| root.child(view))
@@ -1510,24 +2532,42 @@ impl Editor {
         {
             return None;
         }
-        let has_selection = self.blocks.active_input.update(cx, |input, cx| {
+        let selection = self.blocks.active_input.update(cx, |input, cx| {
             let sel = input.selected_text_range(false, window, cx)?.range;
-            (!sel.is_empty()).then_some(sel)
-        })?;
-        if has_selection.is_empty() {
+            if sel.is_empty() {
+                return None;
+            }
+            let bounds = input
+                .bounds_for_range(sel.start..sel.end, Bounds::default(), window, cx)
+                .or_else(|| {
+                    input.bounds_for_range(sel.start..sel.start, Bounds::default(), window, cx)
+                })?;
+            Some((sel, bounds))
+        });
+        let Some((sel_range, sel_bounds)) = selection else {
+            self.blocks.format_bar_pending.replace(None);
+            return None;
+        };
+        if !self.format_bar_settled(block_id, sel_range, cx) {
             return None;
         }
 
         let mut bar = div()
-            .px(px(EDITOR_PAD_X))
-            .py_1p5()
+            .id("inline-format-toolbar")
+            .px_2()
+            .py_1()
+            .rounded(px(theme::RADIUS_LG))
             .bg(theme::surface_elevated())
-            .border_b_1()
-            .border_color(theme::border_subtle())
+            .border_1()
+            .border_color(theme::border_card())
+            .shadow(theme::shadow_popover())
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap_1()
+            .gap_0p5()
+            // Clicking the bar itself must not count as a new drag-selection.
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                this.blocks.pointer_down = false;
+            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         for (id, label, action) in [
@@ -1536,17 +2576,30 @@ impl Editor {
             ("fmt-underline", "U", MarkAction::ToggleUnderline),
             ("fmt-strike", "S", MarkAction::ToggleStrikethrough),
             ("fmt-code", "<>", MarkAction::ToggleCode),
+            ("fmt-highlight", "Highlight", MarkAction::ToggleHighlight),
         ] {
             bar = bar.child(
                 Button::new(id)
                     .label(label)
                     .ghost()
                     .xsmall()
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.apply_mark_to_active_selection(action.clone(), window, cx);
                     })),
             );
         }
+
+        bar = bar.child(
+            Button::new("fmt-link")
+                .label("Link")
+                .ghost()
+                .xsmall()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.insert_link_or_search(window, cx);
+                })),
+        );
 
         bar = bar.child(div().w(px(1.)).h(px(14.)).bg(theme::border_subtle()).mx_1());
 
@@ -1555,13 +2608,19 @@ impl Editor {
             bar = bar.child(
                 div()
                     .id(("fmt-color", color as usize))
-                    .size(px(18.))
+                    .size(px(20.))
                     .rounded(px(theme::RADIUS_PILL))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .hover(|s| s.bg(theme::sidebar_hover()))
+                    .hover(|s| {
+                        s.bg(theme::sidebar_hover())
+                            .border_color(theme::border_strong())
+                    })
+                    .active(|s| s.bg(theme::sidebar_active()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let target = (color != TextColor::Default).then_some(color);
@@ -1588,6 +2647,7 @@ impl Editor {
                     .label(label)
                     .ghost()
                     .xsmall()
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.push_block_undo();
                         if this.blocks.doc.convert_blocks(&[block_id], conv) {
@@ -1597,7 +2657,59 @@ impl Editor {
             );
         }
 
-        Some(bar.into_any_element())
+        Some(
+            deferred(
+                anchored()
+                    .anchor(Corner::BottomLeft)
+                    .offset(point(sel_bounds.origin.x, sel_bounds.origin.y - px(8.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(bar),
+            )
+            .with_priority(10)
+            .into_any_element(),
+        )
+    }
+
+    /// The format bar only appears once the selection has stopped changing for
+    /// [`FORMAT_BAR_DELAY`] and the mouse is released, so it never jumps in
+    /// while the user is still dragging or extending the selection.
+    fn format_bar_settled(
+        &self,
+        block_id: BlockId,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.blocks.pointer_down {
+            self.blocks.format_bar_pending.replace(None);
+            return false;
+        }
+        let since = {
+            let mut pending = self.blocks.format_bar_pending.borrow_mut();
+            match &*pending {
+                Some((id, r, since)) if *id == block_id && *r == range => *since,
+                _ => {
+                    let now = Instant::now();
+                    *pending = Some((block_id, range, now));
+                    now
+                }
+            }
+        };
+        let elapsed = since.elapsed();
+        if elapsed >= FORMAT_BAR_DELAY {
+            return true;
+        }
+        if !self.blocks.format_bar_wake.replace(true) {
+            let wait = FORMAT_BAR_DELAY - elapsed;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.blocks.format_bar_wake.set(false);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        false
     }
 
     fn render_block_selection_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1609,15 +2721,19 @@ impl Editor {
         };
 
         let mut bar = div()
-            .px(px(EDITOR_PAD_X))
+            .id("floating-selection-bar")
+            .px_2p5()
             .py_1p5()
-            .bg(theme::tint_warm())
-            .border_b_1()
-            .border_color(theme::tint_warm_border())
+            .rounded(px(theme::RADIUS_LG))
+            .bg(theme::surface_elevated())
+            .border_1()
+            .border_color(theme::border_card())
+            .shadow(theme::shadow_popover())
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_1p5()
+            .gap_1()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .text_xs()
@@ -1641,6 +2757,7 @@ impl Editor {
                     .label(text)
                     .ghost()
                     .xsmall()
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let targets = this.blocks.ordered_selection();
                         this.push_block_undo();
@@ -1652,18 +2769,13 @@ impl Editor {
         }
 
         bar = bar
-            .child(
-                div()
-                    .w(px(1.))
-                    .h(px(14.))
-                    .bg(theme::tint_warm_border())
-                    .mx_1(),
-            )
+            .child(div().w(px(1.)).h(px(14.)).bg(theme::border_subtle()).mx_1())
             .child(
                 Button::new("sel-up")
                     .label("Move up")
                     .ghost()
                     .xsmall()
+                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
                         let targets = this.blocks.ordered_selection();
                         this.push_block_undo();
@@ -1677,6 +2789,7 @@ impl Editor {
                     .label("Move down")
                     .ghost()
                     .xsmall()
+                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
                         let targets = this.blocks.ordered_selection();
                         this.push_block_undo();
@@ -1690,6 +2803,7 @@ impl Editor {
                     .label("Duplicate")
                     .ghost()
                     .xsmall()
+                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
                         let targets = this.blocks.ordered_selection();
                         this.push_block_undo();
@@ -1705,6 +2819,7 @@ impl Editor {
                     .label("Delete")
                     .ghost()
                     .xsmall()
+                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
                         let targets = this.blocks.ordered_selection();
                         this.push_block_undo();
@@ -1720,6 +2835,7 @@ impl Editor {
                     .label("Done")
                     .ghost()
                     .xsmall()
+                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.blocks.selected_blocks.clear();
                         this.blocks.selection_anchor = None;
@@ -1727,7 +2843,16 @@ impl Editor {
                     })),
             );
 
-        bar.into_any_element()
+        div()
+            .absolute()
+            .bottom(px(16.))
+            .left_0()
+            .right_0()
+            .px_4()
+            .flex()
+            .justify_center()
+            .child(bar)
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1745,7 +2870,10 @@ impl Editor {
         let block_id = block.id;
         let is_focused = self.blocks.focused_block == Some(block_id);
         let is_selected = self.blocks.is_selected(block_id);
-        let show_menu = self.blocks.block_menu == Some(block_id);
+        let show_menu = self
+            .blocks
+            .block_menu
+            .is_some_and(|menu| menu.block_id == block_id);
         let is_editing = is_focused
             && self
                 .blocks
@@ -1795,6 +2923,8 @@ impl Editor {
                     .opacity(if show_controls { 0.9 } else { 0. })
                     .group_hover("block-row", |s| s.opacity(0.9))
                     .hover(|s| s.opacity(1.0).bg(theme::sidebar_hover()))
+                    .active(|s| s.bg(theme::sidebar_active()))
+                    .tooltip(|window, cx| Tooltip::new("Add block below").build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.push_block_undo();
                         let new_id = this
@@ -1823,23 +2953,41 @@ impl Editor {
                     .opacity(if show_controls { 0.9 } else { 0. })
                     .group_hover("block-row", |s| s.opacity(0.9))
                     .hover(|s| s.opacity(1.0).bg(theme::sidebar_hover()))
+                    .active(|s| s.bg(theme::sidebar_active()))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Drag to move · Click for options").build(window, cx)
+                    })
                     .on_drag(drag_payload, move |drag, _, _, cx| {
                         let label = drag.label.clone();
                         cx.new(move |_| DragPreview { label })
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.blocks.selection_focus);
                             let shift = event.modifiers.shift;
-                            let cmd = event.modifiers.platform || event.modifiers.control;
-                            this.select_block_click(block_id, shift, cmd);
-                            if !shift && !cmd {
-                                this.blocks.block_menu = if this.blocks.block_menu == Some(block_id)
-                                {
-                                    None
-                                } else {
-                                    Some(block_id)
-                                };
+                            let cmd = event.modifiers.secondary();
+                            if shift || cmd {
+                                this.blocks.block_menu = None;
+                                this.select_block_click(block_id, shift, cmd);
+                            } else if this
+                                .blocks
+                                .block_menu
+                                .is_some_and(|menu| menu.block_id == block_id)
+                            {
+                                this.blocks.block_menu = None;
+                                this.blocks.selected_blocks.clear();
+                                this.blocks.selection_anchor = None;
+                            } else {
+                                if !this.blocks.is_selected(block_id) {
+                                    this.select_block_click(block_id, false, false);
+                                }
+                                this.blocks.block_menu = Some(BlockMenuState {
+                                    block_id,
+                                    submenu: None,
+                                    anchor: point(event.position.x, event.position.y + px(14.)),
+                                });
                             }
                             cx.notify();
                         }),
@@ -1873,8 +3021,6 @@ impl Editor {
                     .map(|(_, row)| self.render_calculation_pill(row, cx)),
             )
         });
-
-        let block_context_bar = show_menu.then(|| self.render_block_action_menu(block_id, cx));
 
         div()
             .id(block_id.0)
@@ -1918,7 +3064,6 @@ impl Editor {
                             .when_some(remaining_pills, |column, pills| column.child(pills)),
                     ),
             )
-            .when_some(block_context_bar, |row, menu| row.child(menu))
             .into_any_element()
     }
 
@@ -1959,6 +3104,9 @@ impl Editor {
             })
             .when(!is_loading, |pill| {
                 pill.cursor_pointer()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .hover(|s| s.border_color(theme::tint_warm_border()))
                     .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -1984,6 +3132,7 @@ impl Editor {
     #[allow(clippy::too_many_arguments)]
     fn render_annotated_runs(
         &self,
+        block_id: BlockId,
         runs: &[TextRun],
         color: Option<TextColor>,
         placeholder: &str,
@@ -1992,9 +3141,14 @@ impl Editor {
         annotations: &[BlockAnnotation],
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let mut layouts = self.blocks.text_layouts.borrow_mut();
         if annotations.is_empty() {
-            return styled_text_for_runs(runs, color, placeholder, bold, italic).into_any_element();
+            let text = styled_text_for_runs(runs, color, placeholder, bold, italic);
+            let empty = runs.iter().all(|run| run.text.is_empty());
+            layouts.insert(block_id, vec![(0, text.layout().clone(), empty)]);
+            return text.into_any_element();
         }
+        let mut line_layouts = Vec::new();
 
         let mut lines = vec![Vec::new()];
         for run in runs {
@@ -2010,20 +3164,29 @@ impl Editor {
                 }
             }
         }
+        let mut line_start = 0usize;
+        let texts: Vec<StyledText> = lines
+            .iter()
+            .map(|line| {
+                let text = styled_text_for_runs(line, color, " ", bold, italic);
+                let empty = line.is_empty();
+                line_layouts.push((line_start, text.layout().clone(), empty));
+                line_start += line.iter().map(|run| run.text.len()).sum::<usize>() + 1;
+                text
+            })
+            .collect();
+        layouts.insert(block_id, line_layouts);
+        drop(layouts);
         div()
             .w_full()
             .flex()
             .flex_col()
-            .children(lines.iter().enumerate().map(|(index, line)| {
+            .children(texts.into_iter().enumerate().map(|(index, text)| {
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .child(styled_text_for_runs(line, color, " ", bold, italic)),
-                    )
+                    .child(div().min_w_0().child(text))
                     .children(
                         annotations
                             .iter()
@@ -2051,11 +3214,14 @@ impl Editor {
         let text_color = block.color.map_or_else(theme::ink, theme::block_text_color);
 
         match &block.kind {
-            BlockKind::Paragraph { runs } => {
-                if is_focused {
+            BlockKind::Paragraph { runs } => div()
+                .w_full()
+                .min_h(px(theme::LINE_HEIGHT_BODY))
+                .py_1()
+                .child(if is_focused {
                     self.render_active_text_input(
-                        px(15.0),
-                        px(23.0),
+                        px(theme::TEXT_BODY),
+                        px(theme::LINE_HEIGHT_BODY),
                         false,
                         false,
                         text_color,
@@ -2067,16 +3233,18 @@ impl Editor {
                     div()
                         .id(("blk-p", index))
                         .w_full()
-                        .min_h(px(23.))
-                        .py_1()
-                        .text_size(px(15.0))
-                        .line_height(px(23.0))
+                        .min_h(px(theme::LINE_HEIGHT_BODY))
+                        .text_size(px(theme::TEXT_BODY))
+                        .line_height(px(theme::LINE_HEIGHT_BODY))
                         .text_color(text_color)
                         .cursor_text()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.focus_block(block_id, None, window, cx);
-                        }))
+                        .on_click(
+                            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                                this.click_block_text(block_id, event, window, cx);
+                            }),
+                        )
                         .child(self.render_annotated_runs(
+                            block_id,
                             runs,
                             block.color,
                             " ",
@@ -2086,60 +3254,72 @@ impl Editor {
                             cx,
                         ))
                         .into_any_element()
-                }
-            }
+                })
+                .into_any_element(),
             BlockKind::Heading { level, runs } => {
                 let (size, lh) = match level {
-                    1 => (px(26.0), px(34.0)),
-                    2 => (px(20.0), px(28.0)),
-                    _ => (px(16.5), px(24.0)),
+                    1 => (px(theme::TEXT_H1), px(theme::TEXT_H1 * 1.25)),
+                    2 => (px(theme::TEXT_H2), px(theme::TEXT_H2 * 1.3)),
+                    _ => (px(theme::TEXT_H3), px(theme::TEXT_H3 * 1.35)),
                 };
-                if is_focused {
-                    self.render_active_text_input(
-                        size,
-                        lh,
-                        true,
-                        false,
-                        text_color,
-                        annotations,
-                        window,
-                        cx,
-                    )
-                } else {
-                    div()
-                        .id(("blk-h", index))
-                        .w_full()
-                        .pt(if *level == 1 { px(8.0) } else { px(4.0) })
-                        .pb_1()
-                        .text_size(size)
-                        .line_height(lh)
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(text_color)
-                        .cursor_text()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.focus_block(block_id, None, window, cx);
-                        }))
-                        .child(self.render_annotated_runs(
-                            runs,
-                            block.color,
-                            match level {
-                                1 => "Heading 1",
-                                2 => "Heading 2",
-                                _ => "Heading 3",
-                            },
+                div()
+                    .w_full()
+                    // Notion-like rhythm: more air above larger headings.
+                    .pt(match level {
+                        1 => px(22.0),
+                        2 => px(16.0),
+                        _ => px(10.0),
+                    })
+                    .pb(px(2.0))
+                    .child(if is_focused {
+                        self.render_active_text_input(
+                            size,
+                            lh,
                             true,
                             false,
+                            text_color,
                             annotations,
+                            window,
                             cx,
-                        ))
-                        .into_any_element()
-                }
+                        )
+                    } else {
+                        div()
+                            .id(("blk-h", index))
+                            .w_full()
+                            .min_h(lh)
+                            .text_size(size)
+                            .line_height(lh)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(text_color)
+                            .cursor_text()
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, window, cx| {
+                                    this.click_block_text(block_id, event, window, cx);
+                                },
+                            ))
+                            .child(self.render_annotated_runs(
+                                block_id,
+                                runs,
+                                block.color,
+                                match level {
+                                    1 => "Heading 1",
+                                    2 => "Heading 2",
+                                    _ => "Heading 3",
+                                },
+                                true,
+                                false,
+                                annotations,
+                                cx,
+                            ))
+                            .into_any_element()
+                    })
+                    .into_any_element()
             }
             BlockKind::BulletedList { runs, .. } => {
                 let body = if is_focused {
                     self.render_active_text_input(
-                        px(15.0),
-                        px(23.0),
+                        px(theme::TEXT_BODY),
+                        px(theme::LINE_HEIGHT_BODY),
                         false,
                         false,
                         text_color,
@@ -2152,14 +3332,18 @@ impl Editor {
                         .id(("blk-ul", index))
                         .w_full()
                         .min_w_0()
+                        .min_h(px(theme::LINE_HEIGHT_BODY))
                         .whitespace_normal()
-                        .text_size(px(15.0))
-                        .line_height(px(23.0))
+                        .text_size(px(theme::TEXT_BODY))
+                        .line_height(px(theme::LINE_HEIGHT_BODY))
                         .cursor_text()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.focus_block(block_id, None, window, cx);
-                        }))
+                        .on_click(
+                            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                                this.click_block_text(block_id, event, window, cx);
+                            }),
+                        )
                         .child(self.render_annotated_runs(
+                            block_id,
                             runs,
                             block.color,
                             "List item",
@@ -2181,8 +3365,8 @@ impl Editor {
                         div()
                             .w(px(14.))
                             .flex_shrink_0()
-                            .line_height(px(23.))
-                            .text_size(px(15.0))
+                            .line_height(px(theme::LINE_HEIGHT_BODY))
+                            .text_size(px(theme::TEXT_BODY))
                             .text_color(theme::ink_muted())
                             .child("•"),
                     )
@@ -2192,8 +3376,8 @@ impl Editor {
             BlockKind::NumberedList { runs, .. } => {
                 let body = if is_focused {
                     self.render_active_text_input(
-                        px(15.0),
-                        px(23.0),
+                        px(theme::TEXT_BODY),
+                        px(theme::LINE_HEIGHT_BODY),
                         false,
                         false,
                         text_color,
@@ -2206,14 +3390,18 @@ impl Editor {
                         .id(("blk-ol", index))
                         .w_full()
                         .min_w_0()
+                        .min_h(px(theme::LINE_HEIGHT_BODY))
                         .whitespace_normal()
-                        .text_size(px(15.0))
-                        .line_height(px(23.0))
+                        .text_size(px(theme::TEXT_BODY))
+                        .line_height(px(theme::LINE_HEIGHT_BODY))
                         .cursor_text()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.focus_block(block_id, None, window, cx);
-                        }))
+                        .on_click(
+                            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                                this.click_block_text(block_id, event, window, cx);
+                            }),
+                        )
                         .child(self.render_annotated_runs(
+                            block_id,
                             runs,
                             block.color,
                             "List item",
@@ -2235,7 +3423,7 @@ impl Editor {
                         div()
                             .min_w(px(18.))
                             .flex_shrink_0()
-                            .line_height(px(23.))
+                            .line_height(px(theme::LINE_HEIGHT_BODY))
                             .text_size(px(14.0))
                             .text_color(theme::ink_muted())
                             .child(format!("{list_number}.")),
@@ -2247,8 +3435,8 @@ impl Editor {
                 let is_checked = *checked;
                 let body = if is_focused {
                     self.render_active_text_input(
-                        px(15.0),
-                        px(23.0),
+                        px(theme::TEXT_BODY),
+                        px(theme::LINE_HEIGHT_BODY),
                         false,
                         false,
                         text_color,
@@ -2261,15 +3449,19 @@ impl Editor {
                         .id(("blk-todo", index))
                         .w_full()
                         .min_w_0()
+                        .min_h(px(theme::LINE_HEIGHT_BODY))
                         .whitespace_normal()
-                        .text_size(px(15.0))
-                        .line_height(px(23.0))
+                        .text_size(px(theme::TEXT_BODY))
+                        .line_height(px(theme::LINE_HEIGHT_BODY))
                         .when(is_checked, |d| d.opacity(0.55))
                         .cursor_text()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.focus_block(block_id, None, window, cx);
-                        }))
+                        .on_click(
+                            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                                this.click_block_text(block_id, event, window, cx);
+                            }),
+                        )
                         .child(self.render_annotated_runs(
+                            block_id,
                             runs,
                             block.color,
                             "To-do",
@@ -2290,6 +3482,9 @@ impl Editor {
                     .child(
                         div()
                             .pt_1()
+                            .rounded(px(theme::RADIUS_SM))
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.85))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 Checkbox::new(("blk-check", index))
@@ -2312,40 +3507,47 @@ impl Editor {
                     .into_any_element()
             }
             BlockKind::Quote { runs } => {
-                let body = if is_focused {
-                    self.render_active_text_input(
-                        px(15.0),
-                        px(23.0),
-                        false,
-                        true,
-                        theme::ink_secondary(),
-                        annotations,
-                        window,
-                        cx,
-                    )
-                } else {
-                    div()
-                        .id(("blk-quote", index))
-                        .w_full()
-                        .py_0p5()
-                        .text_size(px(15.0))
-                        .line_height(px(23.0))
-                        .text_color(theme::ink_secondary())
-                        .cursor_text()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.focus_block(block_id, None, window, cx);
-                        }))
-                        .child(self.render_annotated_runs(
-                            runs,
-                            block.color,
-                            "Quote",
+                let body = div()
+                    .w_full()
+                    .min_h(px(theme::LINE_HEIGHT_BODY))
+                    .py_0p5()
+                    .child(if is_focused {
+                        self.render_active_text_input(
+                            px(theme::TEXT_BODY),
+                            px(theme::LINE_HEIGHT_BODY),
                             false,
                             true,
+                            theme::ink_secondary(),
                             annotations,
+                            window,
                             cx,
-                        ))
-                        .into_any_element()
-                };
+                        )
+                    } else {
+                        div()
+                            .id(("blk-quote", index))
+                            .w_full()
+                            .min_h(px(theme::LINE_HEIGHT_BODY))
+                            .text_size(px(theme::TEXT_BODY))
+                            .line_height(px(theme::LINE_HEIGHT_BODY))
+                            .text_color(theme::ink_secondary())
+                            .cursor_text()
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, window, cx| {
+                                    this.click_block_text(block_id, event, window, cx);
+                                },
+                            ))
+                            .child(self.render_annotated_runs(
+                                block_id,
+                                runs,
+                                block.color,
+                                "Quote",
+                                false,
+                                true,
+                                annotations,
+                                cx,
+                            ))
+                            .into_any_element()
+                    });
                 div()
                     .pl_3()
                     .py_0p5()
@@ -2380,6 +3582,7 @@ impl Editor {
                         .label("Run")
                         .ghost()
                         .xsmall()
+                        .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.state.note.as_ref().map(|note| note.id) != note_id {
                                 return;
@@ -2446,6 +3649,7 @@ impl Editor {
                                                 .label(label)
                                                 .ghost()
                                                 .xsmall()
+                                                .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     if !this.blocks.doc.get(block_id).is_some_and(|block| {
                                                         matches!(&block.kind, BlockKind::Code { language: current, .. } if current != language)
@@ -2469,8 +3673,8 @@ impl Editor {
                         div()
                             .font_family(SharedString::from(theme::FONT_MONO))
                             .child(self.render_active_text_input(
-                                px(13.0),
-                                px(20.0),
+                                px(theme::TEXT_CODE),
+                                px(theme::TEXT_CODE * 1.5),
                                 false,
                                 false,
                                 theme::ink(),
@@ -2483,9 +3687,10 @@ impl Editor {
                         div()
                             .id(("blk-code", index))
                             .w_full()
+                            .min_h(px(20.))
                             .font_family(SharedString::from(theme::FONT_MONO))
-                            .text_size(px(13.0))
-                            .line_height(px(20.0))
+                            .text_size(px(theme::TEXT_CODE))
+                            .line_height(px(theme::TEXT_CODE * 1.5))
                             .text_color(theme::ink())
                             .cursor_text()
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2520,10 +3725,12 @@ impl Editor {
                 .id(("blk-div", index))
                 .w_full()
                 .py_3()
+                .px_1()
+                .rounded(px(theme::RADIUS_SM))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_block_click(block_id, false, false);
-                    cx.notify();
+                .hover(|s| s.bg(theme::sidebar_hover()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.enter_block_selection(vec![block_id], window, cx);
                 }))
                 .child(div().w_full().h(px(1.)).bg(theme::border_strong()))
                 .into_any_element(),
@@ -2566,9 +3773,26 @@ impl Editor {
                     .collect()
             })
         };
+        let floating_format_bar = self.render_inline_format_toolbar(window, cx);
         div()
             .w_full()
             .relative()
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                this.blocks.pointer_down = true;
+            }))
+            .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
+                if std::mem::take(&mut this.blocks.pointer_down) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if std::mem::take(&mut this.blocks.pointer_down) {
+                        cx.notify();
+                    }
+                }),
+            )
             .text_size(font_size)
             .text_color(text_color)
             .when(bold, |d| d.font_weight(FontWeight::BOLD))
@@ -2581,6 +3805,73 @@ impl Editor {
             }))
             .capture_action(cx.listener(|this, _: &Backspace, window, cx| {
                 this.handle_block_backspace(window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                this.handle_block_move_up(window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                this.handle_block_move_down(window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &MoveLeft, window, cx| {
+                this.handle_block_move_left(window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &MoveRight, window, cx| {
+                this.handle_block_move_right(window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                // Lists nest; other text blocks swallow Tab so no literal spaces end up in the
+                // Markdown (Obsidian would read them as an indented code block). Code keeps Tab.
+                if this.try_indent_focused_list(1, window, cx) || !this.focused_block_is_code() {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                if this.try_indent_focused_list(-1, window, cx) || !this.focused_block_is_code() {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectToStart, window, cx| {
+                // Cmd+Shift+Up moves the block (Notion); gpui-component binds it to a selection.
+                if this.move_focused_blocks(-1, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectToEnd, window, cx| {
+                if this.move_focused_blocks(1, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectAll, window, cx| {
+                // Second Cmd+A (text already fully selected) selects every block.
+                let all_selected = this.blocks.active_input.update(cx, |input, cx| {
+                    let len = input.text().offset_to_offset_utf16(input.text().len());
+                    len == 0
+                        || input
+                            .selected_text_range(false, window, cx)
+                            .is_some_and(|sel| sel.range.start == 0 && sel.range.end >= len)
+                });
+                if all_selected {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    let all = this
+                        .blocks
+                        .doc
+                        .blocks
+                        .iter()
+                        .map(|block| block.id)
+                        .collect();
+                    this.enter_block_selection(all, window, cx);
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Delete, window, cx| {
+                this.handle_block_forward_delete(window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.handle_block_escape(window, cx);
             }))
             .capture_action(cx.listener(|this, _: &Undo, window, cx| {
                 cx.stop_propagation();
@@ -2597,6 +3888,7 @@ impl Editor {
                     .line_height(line_height)
                     .p_0(),
             )
+            .when_some(floating_format_bar, |container, bar| container.child(bar))
             .children(positions.into_iter().map(|(bounds, row)| {
                 div()
                     .absolute()
@@ -2649,6 +3941,9 @@ impl Editor {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::ink_secondary())
                     .cursor_text()
+                    .when(!is_editing, |cell| {
+                        cell.hover(|s| s.bg(theme::sidebar_hover()))
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let target = TableCellTarget {
                             block_id,
@@ -2707,6 +4002,9 @@ impl Editor {
                         .text_sm()
                         .text_color(theme::ink())
                         .cursor_text()
+                        .when(!is_editing, |cell| {
+                            cell.hover(|s| s.bg(theme::sidebar_hover()))
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let target = TableCellTarget {
                                 block_id,
@@ -2769,6 +4067,7 @@ impl Editor {
                             .label("+ Row")
                             .ghost()
                             .xsmall()
+                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.push_block_undo();
                                 if let Some(block) = this.blocks.doc.get_mut(block_id)
@@ -2784,6 +4083,7 @@ impl Editor {
                             .label("+ Column")
                             .ghost()
                             .xsmall()
+                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.push_block_undo();
                                 if let Some(block) = this.blocks.doc.get_mut(block_id)
@@ -2851,7 +4151,10 @@ impl Editor {
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
-                .hover(|s| s.border_color(theme::claude_warm()))
+                .hover(|s| {
+                    s.border_color(theme::claude_warm())
+                        .bg(theme::sidebar_hover())
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.view = Some(pinned.clone());
                     this.activate_view_ui();
@@ -2888,104 +4191,360 @@ impl Editor {
         div().into_any_element()
     }
 
-    fn render_block_action_menu(&self, block_id: BlockId, cx: &mut Context<Self>) -> AnyElement {
-        let mut bar = div()
-            .ml(px(48.))
-            .mt_1()
-            .mb_1()
-            .px_2()
-            .py_1()
-            .rounded(px(theme::RADIUS_MD))
+    fn render_block_action_menu(&self, menu: BlockMenuState, cx: &mut Context<Self>) -> AnyElement {
+        let block_id = menu.block_id;
+        let targets =
+            if self.blocks.is_selected(block_id) && !self.blocks.selected_blocks.is_empty() {
+                self.blocks.ordered_selection()
+            } else {
+                vec![block_id]
+            };
+        let count = targets.len();
+
+        let first = self.blocks.doc.get(targets[0]);
+        let current_kind = first.and_then(|b| block_conversion_of(&b.kind));
+        let uniform_kind = targets.iter().all(|id| {
+            self.blocks
+                .doc
+                .get(*id)
+                .and_then(|b| block_conversion_of(&b.kind))
+                == current_kind
+        });
+        let current_kind = current_kind.filter(|_| uniform_kind);
+        let current_color = first
+            .and_then(|b| b.color)
+            .filter(|_| {
+                targets
+                    .iter()
+                    .all(|id| self.blocks.doc.get(*id).map(|b| b.color) == first.map(|b| b.color))
+            })
+            .unwrap_or(TextColor::Default);
+        let kind_label = current_kind
+            .and_then(|kind| TURN_INTO_OPTIONS.iter().find(|(_, c)| *c == kind))
+            .map(|(label, _)| *label);
+        let header = if count > 1 {
+            format!("{count} blocks")
+        } else {
+            kind_label.unwrap_or("Block").to_owned()
+        };
+
+        let open_submenu = |submenu: Option<BlockSubmenu>| {
+            cx.listener(move |this: &mut Self, hovered: &bool, _, cx| {
+                if *hovered
+                    && let Some(menu) = this.blocks.block_menu.as_mut()
+                    && menu.submenu != submenu
+                {
+                    menu.submenu = submenu;
+                    cx.notify();
+                }
+            })
+        };
+        let toggle_submenu = |submenu: BlockSubmenu| {
+            cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                if let Some(menu) = this.blocks.block_menu.as_mut() {
+                    menu.submenu = (menu.submenu != Some(submenu)).then_some(submenu);
+                    cx.notify();
+                }
+            })
+        };
+        let chevron = |hint: Option<AnyElement>| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .children(hint)
+                .child(icons::icon_sized(
+                    icons::CHEVRON_RIGHT,
+                    12.,
+                    theme::ink_subtle(),
+                ))
+                .into_any_element()
+        };
+
+        let targets_up = targets.clone();
+        let targets_down = targets.clone();
+        let targets_dup = targets.clone();
+        let targets_del = targets.clone();
+
+        let move_button = |id: &'static str, icon: &'static str, tip: &'static str| {
+            div()
+                .id(id)
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(theme::RADIUS_MD))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::sidebar_active()))
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .child(icons::icon_sized(icon, 13., theme::ink_muted()))
+        };
+
+        let main = div()
+            .w(px(224.))
+            .p_1()
+            .flex()
+            .flex_col()
+            .rounded(px(theme::RADIUS_LG))
             .bg(theme::surface_elevated())
             .border_1()
             .border_color(theme::border_card())
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-        for (id, label, conv) in [
-            ("bm-p", "Text", BlockConversion::Paragraph),
-            ("bm-h1", "H1", BlockConversion::Heading(1)),
-            ("bm-h2", "H2", BlockConversion::Heading(2)),
-            ("bm-ul", "Bullet", BlockConversion::BulletedList),
-            ("bm-ol", "Numbered", BlockConversion::NumberedList),
-            ("bm-todo", "To-do", BlockConversion::Checklist),
-            ("bm-quote", "Quote", BlockConversion::Quote),
-            ("bm-code", "Code", BlockConversion::Code),
-        ] {
-            bar = bar.child(
-                Button::new(id)
-                    .label(label)
-                    .ghost()
-                    .xsmall()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.push_block_undo();
-                        if this.blocks.doc.convert_blocks(&[block_id], conv) {
-                            this.blocks.block_menu = None;
-                            this.commit_block_document(window, cx);
-                        }
-                    })),
-            );
-        }
-
-        bar = bar.child(div().w(px(1.)).h(px(14.)).bg(theme::border_subtle()).mx_1());
-
-        for color in TextColor::ALL {
-            let swatch = theme::block_text_color(color);
-            bar = bar.child(
-                div()
-                    .id(("bm-color", color as usize))
-                    .size(px(18.))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(theme::sidebar_hover()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.push_block_undo();
-                        let target = (color != TextColor::Default).then_some(color);
-                        if this.blocks.doc.set_blocks_color(&[block_id], target) {
-                            this.blocks.block_menu = None;
-                            this.commit_block_document(window, cx);
-                        }
-                    }))
-                    .child(div().size(px(10.)).rounded_full().bg(swatch)),
-            );
-        }
-
-        bar = bar
-            .child(div().w(px(1.)).h(px(14.)).bg(theme::border_subtle()).mx_1())
+            .shadow(theme::shadow_popover())
             .child(
-                Button::new("bm-dup")
-                    .label("Duplicate")
-                    .ghost()
-                    .xsmall()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.push_block_undo();
-                        this.blocks.doc.duplicate_blocks(&[block_id]);
-                        this.blocks.block_menu = None;
-                        this.commit_block_document(window, cx);
-                    })),
+                div()
+                    .px_2()
+                    .pt_1()
+                    .pb_1()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(if count > 1 {
+                        theme::claude_warm()
+                    } else {
+                        theme::ink_muted()
+                    })
+                    .child(header),
             )
             .child(
-                Button::new("bm-del")
-                    .label("Delete")
-                    .ghost()
-                    .xsmall()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.push_block_undo();
-                        this.blocks.doc.remove_blocks(&[block_id]);
-                        this.blocks.block_menu = None;
-                        this.blocks.selected_blocks.clear();
-                        this.sync_focused_block_input(window, cx);
-                        this.commit_block_document(window, cx);
-                    })),
+                menu_row(
+                    "bm-turn-into",
+                    Some(icons::PENCIL),
+                    "Turn into",
+                    Some(chevron(None)),
+                    false,
+                    menu.submenu == Some(BlockSubmenu::TurnInto),
+                )
+                .on_hover(open_submenu(Some(BlockSubmenu::TurnInto)))
+                .on_click(toggle_submenu(BlockSubmenu::TurnInto)),
+            )
+            .child(
+                menu_row(
+                    "bm-color",
+                    None,
+                    "Color",
+                    Some(chevron(Some(
+                        div()
+                            .size(px(10.))
+                            .rounded_full()
+                            .bg(theme::block_text_color(current_color))
+                            .into_any_element(),
+                    ))),
+                    false,
+                    menu.submenu == Some(BlockSubmenu::Color),
+                )
+                .on_hover(open_submenu(Some(BlockSubmenu::Color)))
+                .on_click(toggle_submenu(BlockSubmenu::Color)),
+            )
+            .child(menu_separator())
+            .child(
+                menu_row(
+                    "bm-dup",
+                    Some(icons::COPY),
+                    "Duplicate",
+                    Some(menu_hint("⌘D")),
+                    false,
+                    false,
+                )
+                .on_hover(open_submenu(None))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.push_block_undo();
+                    let next = this.blocks.doc.duplicate_blocks(&targets_dup);
+                    this.blocks.block_menu = None;
+                    if !next.is_empty() {
+                        this.blocks.selected_blocks = next;
+                    }
+                    this.commit_block_document(window, cx);
+                })),
+            )
+            .child(
+                menu_row(
+                    "bm-move",
+                    Some(icons::GRIP_VERTICAL),
+                    "Move",
+                    Some(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                move_button("bm-up", icons::ARROW_UP, "Move up  ⌥⇧↑")
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.push_block_undo();
+                                        if this.blocks.doc.move_blocks_by(&targets_up, -1) {
+                                            // Keep the menu open so moves can be repeated.
+                                            this.commit_block_document(window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                move_button("bm-down", icons::ARROW_DOWN, "Move down  ⌥⇧↓")
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.push_block_undo();
+                                        if this.blocks.doc.move_blocks_by(&targets_down, 1) {
+                                            this.commit_block_document(window, cx);
+                                        }
+                                    })),
+                            )
+                            .into_any_element(),
+                    ),
+                    false,
+                    false,
+                )
+                .cursor_default()
+                .on_hover(open_submenu(None)),
+            )
+            .child(menu_separator())
+            .child(
+                menu_row(
+                    "bm-del",
+                    Some(icons::TRASH),
+                    "Delete",
+                    Some(menu_hint("⌫")),
+                    true,
+                    false,
+                )
+                .on_hover(open_submenu(None))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.push_block_undo();
+                    this.blocks.doc.remove_blocks(&targets_del);
+                    this.blocks.block_menu = None;
+                    this.blocks.selected_blocks.clear();
+                    this.blocks.selection_anchor = None;
+                    this.sync_focused_block_input(window, cx);
+                    this.commit_block_document(window, cx);
+                })),
             );
 
-        bar.into_any_element()
+        let submenu = menu.submenu.map(|submenu| {
+            let mut panel = div()
+                .w(px(184.))
+                .p_1()
+                .flex()
+                .flex_col()
+                .rounded(px(theme::RADIUS_LG))
+                .bg(theme::surface_elevated())
+                .border_1()
+                .border_color(theme::border_card())
+                .shadow(theme::shadow_popover());
+            let check = || icons::icon_sized(icons::CHECK, 12., theme::accent()).into_any_element();
+            match submenu {
+                BlockSubmenu::TurnInto => {
+                    for (index, (label, conv)) in TURN_INTO_OPTIONS.into_iter().enumerate() {
+                        let targets = targets.clone();
+                        let selected = current_kind == Some(conv);
+                        panel = panel.child(
+                            menu_row(
+                                ("bm-conv", index),
+                                None,
+                                label,
+                                selected.then(check),
+                                false,
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.push_block_undo();
+                                    this.blocks.block_menu = None;
+                                    if this.blocks.doc.convert_blocks(&targets, conv) {
+                                        this.commit_block_document(window, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        );
+                    }
+                }
+                BlockSubmenu::Color => {
+                    for color in TextColor::ALL {
+                        let targets = targets.clone();
+                        let selected = current_color == color;
+                        panel = panel.child(
+                            menu_row(
+                                ("bm-color-opt", color as usize),
+                                None,
+                                color.label(),
+                                selected.then(check),
+                                false,
+                                false,
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(12.))
+                                    .size(px(10.))
+                                    .rounded_full()
+                                    .bg(theme::block_text_color(color)),
+                            )
+                            .relative()
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.push_block_undo();
+                                    this.blocks.block_menu = None;
+                                    let target = (color != TextColor::Default).then_some(color);
+                                    if this.blocks.doc.set_blocks_color(&targets, target) {
+                                        this.commit_block_document(window, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        );
+                    }
+                }
+            }
+            panel
+        });
+
+        let bar = div()
+            .id("floating-block-action-menu")
+            .flex()
+            .items_start()
+            .gap_1()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(main)
+            .children(submenu);
+
+        deferred(
+            div()
+                .id("block-action-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.blocks.block_menu = None;
+                        if this.blocks.selected_blocks.len() <= 1 {
+                            this.blocks.selected_blocks.clear();
+                            this.blocks.selection_anchor = None;
+                        }
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.blocks.block_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    anchored()
+                        .position(menu.anchor)
+                        .snap_to_window_with_margin(px(12.))
+                        .child(bar),
+                ),
+        )
+        .with_priority(10)
+        .into_any_element()
     }
 
     fn render_slash_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -3182,20 +4741,58 @@ mod tests {
         let code = doc.blocks[1].clone();
         let before = doc.clone();
         let mut history = DocumentHistory::default();
-        assert_eq!(paste_markdown_blocks(&mut doc, id, 2..6, "plain text", &mut history), None);
-        assert_eq!(paste_markdown_blocks(&mut doc, code.id, 0..0, "# Literal", &mut history), None);
+        assert_eq!(
+            paste_markdown_blocks(&mut doc, id, 2..6, "plain text", &mut history),
+            None
+        );
+        assert_eq!(
+            paste_markdown_blocks(&mut doc, code.id, 0..0, "# Literal", &mut history),
+            None
+        );
         assert_eq!(doc, before);
         assert!(!history.can_undo());
 
         paste_markdown_blocks(&mut doc, id, 2..6, "- [x] Done", &mut history).unwrap();
         assert_eq!(doc.blocks[0].id, id);
         assert_eq!(doc.blocks[3], code);
-        assert!(matches!(doc.blocks[1].kind, BlockKind::Checklist { checked: true, .. }));
+        assert!(matches!(
+            doc.blocks[1].kind,
+            BlockKind::Checklist { checked: true, .. }
+        ));
         assert_eq!(doc.blocks[0].plain_text(), "á");
         assert_eq!(doc.blocks[2].plain_text(), "é");
         assert!(doc.blocks[0].runs().unwrap()[0].marks.bold);
         assert!(doc.blocks[2].runs().unwrap()[0].marks.italic);
         assert_eq!(history.undo(doc), Some(before));
+    }
+
+    #[test]
+    fn plain_multiline_paste_becomes_one_block_per_line() {
+        let mut doc = BlockDocument::from_markdown("- before after");
+        let id = doc.blocks[0].id;
+        let mut history = DocumentHistory::default();
+        let (focus, cursor) =
+            paste_markdown_blocks(&mut doc, id, 7..7, "one\ntwo\nthree ", &mut history).unwrap();
+        let texts: Vec<_> = doc.blocks.iter().map(Block::plain_text).collect();
+        assert_eq!(texts, ["before one", "two", "three after"]);
+        assert!(
+            doc.blocks
+                .iter()
+                .all(|b| matches!(b.kind, BlockKind::BulletedList { .. }))
+        );
+        assert_eq!(focus, doc.blocks[2].id);
+        assert_eq!(cursor, "three ".len());
+        assert!(history.can_undo());
+
+        // A single formatted line pastes inline with its marks.
+        let mut doc = BlockDocument::from_markdown("ab");
+        let id = doc.blocks[0].id;
+        let (_, cursor) =
+            paste_markdown_blocks(&mut doc, id, 1..1, "**x**", &mut history).unwrap();
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].plain_text(), "axb");
+        assert!(doc.blocks[0].runs().unwrap()[1].marks.bold);
+        assert_eq!(cursor, 2);
     }
 
     #[test]

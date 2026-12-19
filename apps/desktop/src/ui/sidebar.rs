@@ -448,7 +448,48 @@ impl Editor {
                                                 .small()
                                                 .cleanable(true),
                                         ),
-                                    ),
+                                    )
+                                    .when(self.search.read(cx).value().is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(theme::TEXT_UI_TINY))
+                                                .text_color(theme::ink_subtle())
+                                                .child(super::actions::shortcut_hint(
+                                                    "secondary-shift-f",
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("open-trash-action")
+                                    .h(px(32.))
+                                    .px_2p5()
+                                    .rounded(px(theme::RADIUS_MD))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(px(13.5))
+                                    .text_color(theme::ink_secondary())
+                                    .hover(|s| {
+                                        s.bg(theme::sidebar_hover()).text_color(theme::ink())
+                                    })
+                                    .active(|s| s.bg(theme::sidebar_active()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_command(
+                                            super::palette::Command::OpenTrash,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icons::icon_sized(
+                                        icons::TRASH,
+                                        15.0,
+                                        theme::ink_muted(),
+                                    ))
+                                    .child("Trash"),
                             ),
                     )
                     // Inline folder create/rename box
@@ -636,17 +677,20 @@ impl Editor {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .when(!self.status.is_empty(), |bar| {
-                                bar.child(
-                                    div()
-                                        .px_1p5()
-                                        .text_size(px(11.))
-                                        .text_color(theme::ink_muted())
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .child(self.status.clone()),
-                                )
-                            })
+                            .when_some(
+                                self.status.visible_info(std::time::Instant::now()),
+                                |bar, info| {
+                                    bar.child(
+                                        div()
+                                            .px_1p5()
+                                            .text_size(px(11.))
+                                            .text_color(theme::ink_muted())
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(info),
+                                    )
+                                },
+                            )
                             // Active routing summary: model · tool · reasoning (+ fast mode bolt).
                             // The tooltip exposes the full text when the summary is truncated.
                             .child(
@@ -747,9 +791,19 @@ impl Editor {
                                 Tooltip::new("Drag to resize sidebar").build(window, cx)
                             })
                             .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| EmptyView))
+                            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                                // Double-click resets the width.
+                                if event.click_count() == 2 {
+                                    this.sidebar_width = theme::SIDEBAR_WIDTH;
+                                    this.annotations_dirty = true;
+                                    this.persist_ui_state();
+                                    cx.notify();
+                                }
+                            }))
                             .on_drag_move(cx.listener(
                                 |this, drag: &gpui::DragMoveEvent<SidebarResize>, _, cx| {
-                                    let width = f32::from(drag.event.position.x).clamp(180., 360.);
+                                    let width = f32::from(drag.event.position.x)
+                                        .clamp(theme::SIDEBAR_MIN_WIDTH, theme::SIDEBAR_MAX_WIDTH);
                                     if width != this.sidebar_width {
                                         this.sidebar_width = width;
                                         this.annotations_dirty = true;
@@ -1037,13 +1091,7 @@ impl Editor {
                 }
             }))
             .on_click(cx.listener(move |this, _, window, cx| {
-                if this.flush_editor(cx)
-                    && super::report(&mut this.status, this.state.open(id), "").is_some()
-                {
-                    this.show_settings = false;
-                    this.load_editor(window, cx);
-                }
-                cx.notify();
+                this.navigate_to(id, true, window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -1200,7 +1248,7 @@ impl Editor {
         };
         let name = self.folder_input.read(cx).value().trim().to_owned();
         if name.is_empty() {
-            self.status = "Folder name cannot be empty".into();
+            self.status.set_error("Folder name cannot be empty");
             cx.notify();
             return;
         }

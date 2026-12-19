@@ -2,8 +2,8 @@ use std::ops::Deref;
 
 use notes_domain::SourceBinding;
 pub(crate) use notes_eval::{
-    ChecklistSpan, DocumentEdit, DocumentInput as NumericBinding, DocumentModel, NumberFormat,
-    TableCellSpan, apply_document_edits, parse_document, smart_step,
+    ChecklistSpan, DocumentEdit, DocumentInput as NumericBinding, DocumentModel, TableCellSpan,
+    apply_document_edits, parse_document,
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -74,6 +74,7 @@ pub(crate) fn apply_edits(source: &str, edits: &[DocumentEdit]) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notes_eval::smart_step;
 
     #[test]
     fn bindings_update_only_unique_numeric_literals_and_preserve_surroundings() {

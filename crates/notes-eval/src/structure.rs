@@ -5,7 +5,9 @@ use notes_domain::{
     TableColumn, ViewPrimitive, ViewSpec, ViewSpecId,
 };
 
-use crate::{EvalValue, document::parse_document, extract::row, inline::prose_lines, number::smart_step};
+use crate::{
+    EvalValue, document::parse_document, extract::row, inline::prose_lines, number::smart_step,
+};
 
 type Counts = BTreeMap<String, usize>;
 
@@ -323,11 +325,16 @@ pub fn detect_suggestion_opportunities(
         let shared_currency = selected_inputs
             .first()
             .and_then(|i| i.format.currency)
-            .filter(|c| selected_inputs.iter().all(|i| i.format.currency == Some(*c)))
+            .filter(|c| {
+                selected_inputs
+                    .iter()
+                    .all(|i| i.format.currency == Some(*c))
+            })
             .map(String::from);
         for (idx, input) in selected_inputs.iter().enumerate() {
             let control_id = format!("input_{idx}");
-            let (min, max, step) = slider_bounds(input.value, smart_step(input.value, input.format));
+            let (min, max, step) =
+                slider_bounds(input.value, smart_step(input.value, input.format));
             children.push(ViewPrimitive::Slider {
                 id: control_id.clone(),
                 label: input.label.clone(),
@@ -358,7 +365,8 @@ pub fn detect_suggestion_opportunities(
         out.push(Suggestion {
             id: sim_id.clone(),
             label: "Live simulator".into(),
-            description: "Adjust numeric inputs interactively with live bindings to the note.".into(),
+            description: "Adjust numeric inputs interactively with live bindings to the note."
+                .into(),
             source_selection: selection.clone(),
             view: ViewSpec {
                 id: fnv_view_id(&sim_id),

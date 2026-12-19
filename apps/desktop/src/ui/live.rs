@@ -1,19 +1,16 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    ops::Range,
-};
+use std::collections::{BTreeMap, HashMap};
 
 use gpui::{Context, Window};
 use notes_domain::{ControlValue, NoteId, SourceBinding, ViewSpecId};
 use notes_eval::{EvaluatedView, compute_drift_signature, normalize_zero};
 
-#[cfg(test)]
-use super::utf8_to_utf16_offset;
 use super::{Editor, report};
 use crate::{
     app_state::{Desktop, Result},
-    bindings::{self, DocumentEdit, NumericBinding},
+    bindings::{self, DocumentEdit},
 };
+#[cfg(test)]
+use std::ops::Range;
 
 #[derive(Default)]
 pub(super) struct LiveState {
@@ -200,22 +197,9 @@ impl Editor {
         result
     }
 
-    pub(super) fn live_bindings(&mut self) -> &[NumericBinding] {
-        let Some(note) = self.state.note.as_ref() else {
-            return &[];
-        };
-        self.live.binding_cache.get(&note.markdown)
-    }
-
     pub(super) fn live_model(&mut self) -> Option<&bindings::Inputs> {
         let markdown = self.state.note.as_ref()?.markdown.as_str();
         Some(self.live.binding_cache.get(markdown))
-    }
-
-    pub(super) fn live_number(&self, key: &str, committed: f64) -> f64 {
-        self.live_preview()
-            .and_then(|preview| preview.numbers.get(key).copied())
-            .unwrap_or(committed)
     }
 
     pub(super) fn what_if_diffs(&self) -> Vec<WhatIfDiff> {
@@ -296,53 +280,6 @@ impl Editor {
         self.live.invalidate_eval();
     }
 
-    pub(super) fn change_binding_number(
-        &mut self,
-        key: String,
-        value: f64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(note) = self.state.note.as_ref() else {
-            return;
-        };
-        if !value.is_finite() {
-            return;
-        }
-        let value = normalize_zero(value);
-        if !self.is_scenario() {
-            self.live.scenario = None;
-        }
-        if self
-            .live
-            .slider
-            .as_ref()
-            .is_some_and(|preview| !preview.current(&self.state))
-        {
-            self.live.slider = None;
-        }
-        let model = self.live.binding_cache.get(&note.markdown);
-        let Some(binding) = model.iter().find(|input| input.key == key) else {
-            return;
-        };
-        let edit = DocumentEdit::SetNumber {
-            key: binding.key.clone(),
-            value,
-        };
-        let draft = self.live.scenario.as_mut().unwrap_or_else(|| {
-            self.live
-                .slider
-                .get_or_insert_with(|| Preview::new(&self.state).unwrap())
-        });
-        if let Err(error) = draft.apply_edit(edit) {
-            self.status = error.to_string().into();
-        } else if self.live.scenario.is_none() {
-            self.finish_slider(window, cx);
-        }
-        self.live.invalidate_eval();
-        cx.notify();
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "shared control mutation path for sliders, selects, checkboxes, radios, and text"
@@ -382,7 +319,7 @@ impl Editor {
                     .get_or_insert_with(|| Preview::new(&self.state).unwrap())
             });
             if let Err(error) = draft.apply_edit(edit) {
-                self.status = error.to_string().into();
+                self.status.set_error(error.to_string());
             } else if immediate_commit && self.live.scenario.is_none() {
                 self.finish_slider(window, cx);
             }
@@ -390,10 +327,10 @@ impl Editor {
             preview.controls.insert(id, value);
         } else if immediate_commit {
             if let Err(error) = self.state.control(id, value) {
-                self.status = error.to_string().into();
+                self.status.set_error(error.to_string());
             }
         } else if let Err(error) = self.state.stage_control(id, value) {
-            self.status = error.to_string().into();
+            self.status.set_error(error.to_string());
         }
         self.live.invalidate_eval();
         cx.notify();
@@ -419,7 +356,7 @@ impl Editor {
                 .get_or_insert_with(|| Preview::new(&self.state).unwrap())
         });
         if let Err(error) = draft.apply_edit(edit) {
-            self.status = error.to_string().into();
+            self.status.set_error(error.to_string());
         } else if self.live.scenario.is_none() {
             self.finish_slider(window, cx);
         }
@@ -430,12 +367,12 @@ impl Editor {
     pub(super) fn finish_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(preview) = self.live.slider.take() {
             if let Err(error) = self.apply_preview(&preview, window, cx) {
-                self.status = error.to_string().into();
+                self.status.set_error(error.to_string());
             }
             cx.notify();
         }
         if let Err(error) = self.state.flush_controls() {
-            self.status = error.to_string().into();
+            self.status.set_error(error.to_string());
             cx.notify();
         }
     }
@@ -455,7 +392,7 @@ impl Editor {
                 }
                 Err(error) => {
                     self.live.scenario = Some(preview);
-                    self.status = error.to_string().into();
+                    self.status.set_error(error.to_string());
                 }
             }
             cx.notify();
@@ -610,32 +547,6 @@ impl BindingCache {
     }
 }
 
-pub(super) fn step_number(current: f64, delta: f64, source_token: &str) -> Option<f64> {
-    if !current.is_finite() || !delta.is_finite() {
-        return None;
-    }
-    let precision = source_token
-        .split_once('.')
-        .map_or(0, |(_, digits)| digits.len())
-        .max(
-            delta
-                .to_string()
-                .split_once('.')
-                .map_or(0, |(_, digits)| digits.len()),
-        )
-        .max(
-            current
-                .to_string()
-                .split_once('.')
-                .map_or(0, |(_, digits)| digits.len()),
-        )
-        .min(6);
-    let number = format!("{:.precision$}", current + delta)
-        .parse::<f64>()
-        .ok()?;
-    number.is_finite().then(|| normalize_zero(number))
-}
-
 pub(super) fn slider_number(value: f32, min: f64, max: f64, step: f64) -> Option<f64> {
     if !value.is_finite()
         || ![min, max, step].into_iter().all(f64::is_finite)
@@ -681,26 +592,16 @@ fn changed_text<'a>(old: &str, new: &'a str) -> Option<(Range<usize>, &'a str)> 
 mod tests {
     use super::*;
 
+    fn utf8_to_utf16_offset(text: &str, byte_offset: usize) -> usize {
+        text[..byte_offset].encode_utf16().count()
+    }
+
     #[test]
     fn slider_values_keep_declared_precision_before_editing_markdown() {
         assert_eq!(slider_number(7.0 * 0.1_f32, 0.0, 1.0, 0.1), Some(0.7));
         assert_eq!(slider_number(0.1, 0.15, 1.0, 0.1), Some(0.15));
         assert_eq!(slider_number(f32::NAN, 0.0, 1.0, 0.1), None);
         let zero = slider_number(-0.0_f32, -10.0, 10.0, 1.0).unwrap();
-        assert!(!zero.is_sign_negative());
-    }
-
-    #[test]
-    fn step_number_avoids_float_drift_and_negative_zero() {
-        assert_eq!(step_number(1.2, -1.0, "1.2"), Some(0.2));
-        assert_eq!(step_number(0.1, 0.2, "0.1"), Some(0.3));
-        assert_eq!(step_number(0.65, -0.05, "0.65"), Some(0.6));
-        assert_eq!(
-            step_number(820_000.0, -10_000.0, "820.000"),
-            Some(810_000.0)
-        );
-        let zero = step_number(-1.0, 1.0, "-1").unwrap();
-        assert_eq!(zero, 0.0);
         assert!(!zero.is_sign_negative());
     }
 

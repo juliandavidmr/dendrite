@@ -102,7 +102,10 @@ fn supports_gemini_fast_mode(endpoint: &str, model: &str) -> bool {
     } else {
         model
     };
-    let m = raw.trim().trim_start_matches("models/").to_ascii_lowercase();
+    let m = raw
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
     const SUPPORTED: &[&str] = &[
         "gemini-4-carbon",
         "gemini-4-neon",
@@ -115,9 +118,10 @@ fn supports_gemini_fast_mode(endpoint: &str, model: &str) -> bool {
         "gemini-3-flash-preview",
         "gemini-2.5-flash-lite",
     ];
-    SUPPORTED
-        .iter()
-        .any(|prefix| m.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
+    SUPPORTED.iter().any(|prefix| {
+        m.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    })
 }
 
 fn supports_xai_fast_mode(model: &str) -> bool {
@@ -192,7 +196,10 @@ pub fn cloud_fast_mode_support(
 pub fn ollama_fast_mode_support(model: &str) -> FastModeSupport {
     let m = model.trim().to_ascii_lowercase();
     let without_registry = m.rsplit('/').next().unwrap_or(&m);
-    let base = without_registry.split(':').next().unwrap_or(without_registry);
+    let base = without_registry
+        .split(':')
+        .next()
+        .unwrap_or(without_registry);
     if matches_family(base, "gpt-oss") {
         FastModeSupport::Supported(FastModeMechanism::OllamaLowThinking)
     } else if matches_family(base, "qwen3")
@@ -230,9 +237,7 @@ pub fn cli_fast_mode_support(cli: DesktopCli, model: Option<&str>) -> FastModeSu
         },
         DesktopCli::Claude => match selected {
             None => FastModeSupport::Supported(FastModeMechanism::ClaudeCliFastMode),
-            Some(m)
-                if m.eq_ignore_ascii_case("opus") || supports_anthropic_fast_mode(m) =>
-            {
+            Some(m) if m.eq_ignore_ascii_case("opus") || supports_anthropic_fast_mode(m) => {
                 FastModeSupport::Supported(FastModeMechanism::ClaudeCliFastMode)
             }
             Some(_) => FastModeSupport::Unsupported("This model does not support Claude fast mode"),

@@ -4,39 +4,26 @@
 use gpui::{App, BoxShadow, Hsla, Rgba, point, px, rgb};
 use gpui_component::{ThemeMode, button::ButtonCustomVariant, theme::Theme};
 
-// Claude Code / Claude Desktop reference palette tokens
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use gpui::{Window, WindowAppearance};
+
+// Claude Code / Claude Desktop reference palette tokens (light) with Notion-like dark values.
 pub const CANVAS_HEX: u32 = 0xFFFFFF;
-pub const SIDEBAR_BG_SOLID_HEX: u32 = 0xF5F4F2;
-pub const SURFACE_SUBTLE_HEX: u32 = 0xF8F8F7;
-pub const SURFACE_ELEVATED_HEX: u32 = 0xFFFFFF;
-pub const SEGMENTED_TRACK_HEX: u32 = 0xEDEDEB;
-pub const SEGMENTED_THUMB_HEX: u32 = 0xFFFFFF;
-pub const BORDER_SUBTLE_HEX: u32 = 0xEAEAE8;
-pub const BORDER_CARD_HEX: u32 = 0xDFDFDC;
-pub const BORDER_STRONG_HEX: u32 = 0xC8C8C4;
 pub const INK_HEX: u32 = 0x1A1A18;
-pub const INK_SECONDARY_HEX: u32 = 0x3F3F3C;
-pub const INK_MUTED_HEX: u32 = 0x70706B;
-pub const INK_SUBTLE_HEX: u32 = 0x8E8E89;
-pub const ACCENT_HEX: u32 = 0x1A1A18;
-pub const ACCENT_HOVER_HEX: u32 = 0x333330;
-pub const ACCENT_INK_HEX: u32 = 0xFFFFFF;
 pub const CLAUDE_WARM_HEX: u32 = 0xC6613F;
 pub const DANGER_HEX: u32 = 0xB9382C;
 pub const LINK_BLUE_HEX: u32 = 0x2C59B5;
 
-const CHART_PALETTE: [u32; 5] = [
-    INK_HEX,
-    CLAUDE_WARM_HEX,
-    0x5B6B7C,
-    0x8A7A63,
-    0x3D6B59,
-];
+const CHART_PALETTE: [u32; 5] = [INK_HEX, CLAUDE_WARM_HEX, 0x5B6B7C, 0x8A7A63, 0x3D6B59];
+const CHART_PALETTE_DARK: [u32; 5] = [0xD4D4D1, 0xE0825F, 0x8FA2B6, 0xB9A684, 0x6FAE92];
 
 // Layout, geometry & typography tokens
 pub const WINDOW_WIDTH: f32 = 1280.0;
 pub const WINDOW_HEIGHT: f32 = 820.0;
 pub const SIDEBAR_WIDTH: f32 = 256.0;
+pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 420.0;
 pub const DRAWER_WIDTH: f32 = 380.0;
 pub const TOP_BAR_HEIGHT: f32 = 48.0;
 pub const SETTINGS_MAX_WIDTH: f32 = 680.0;
@@ -47,9 +34,110 @@ pub const RADIUS_LG: f32 = 12.0;
 pub const RADIUS_XL: f32 = 16.0;
 pub const RADIUS_PILL: f32 = 999.0;
 
-pub const FONT_SANS: &str = "SF Pro Text";
+/// Notion-style reading column: 708px of text plus gutters (Obsidian's readable width ~700px).
+pub const READABLE_WIDTH: f32 = 720.0;
+/// Body text: 16px with a 1.5 line height (Notion and Obsidian defaults).
+pub const TEXT_BODY: f32 = 16.0;
+pub const LINE_HEIGHT_BODY: f32 = 24.0;
+pub const TEXT_H1: f32 = 30.0;
+pub const TEXT_H2: f32 = 24.0;
+pub const TEXT_H3: f32 = 20.0;
+pub const TEXT_CODE: f32 = 14.0;
+/// UI chrome sizes.
+pub const TEXT_UI: f32 = 14.0;
+pub const TEXT_UI_SMALL: f32 = 12.5;
+pub const TEXT_UI_TINY: f32 = 11.0;
+
+#[cfg(target_os = "macos")]
+pub const FONT_SANS: &str = ".SystemUIFont";
+#[cfg(target_os = "windows")]
+pub const FONT_SANS: &str = "Segoe UI";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const FONT_SANS: &str = "Inter";
 pub const FONT_SERIF: &str = "Charter";
+#[cfg(target_os = "macos")]
 pub const FONT_MONO: &str = "Menlo";
+#[cfg(target_os = "windows")]
+pub const FONT_MONO: &str = "Consolas";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const FONT_MONO: &str = "DejaVu Sans Mono";
+
+/// The user's theme choice; `System` follows the OS appearance like Obsidian and Notion.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub fn resolve(self, appearance: WindowAppearance) -> bool {
+        match self {
+            Self::Light => false,
+            Self::Dark => true,
+            Self::System => matches!(
+                appearance,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+        }
+    }
+}
+
+static PREFERENCE: AtomicU8 = AtomicU8::new(0);
+static DARK: AtomicBool = AtomicBool::new(false);
+
+pub fn preference() -> ThemePreference {
+    match PREFERENCE.load(Ordering::Relaxed) {
+        1 => ThemePreference::Light,
+        2 => ThemePreference::Dark,
+        _ => ThemePreference::System,
+    }
+}
+
+pub fn set_preference(preference: ThemePreference) {
+    let value = match preference {
+        ThemePreference::System => 0,
+        ThemePreference::Light => 1,
+        ThemePreference::Dark => 2,
+    };
+    PREFERENCE.store(value, Ordering::Relaxed);
+}
+
+pub fn is_dark() -> bool {
+    DARK.load(Ordering::Relaxed)
+}
+
+/// Resolves the preference against the window's appearance and re-installs colors.
+pub fn apply(window: &Window, cx: &mut App) {
+    DARK.store(preference().resolve(window.appearance()), Ordering::Relaxed);
+    install(cx);
+}
+
+fn pick(light: u32, dark: u32) -> Hsla {
+    rgb(if is_dark() { dark } else { light }).into()
+}
+
+fn pick_rgba(light: (u8, u8, u8, f32), dark: (u8, u8, u8, f32)) -> Hsla {
+    let (r, g, b, a) = if is_dark() { dark } else { light };
+    rgba_hsla_parts(r, g, b, a).into()
+}
 
 const fn rgba_hsla_parts(r: u8, g: u8, b: u8, a: f32) -> Rgba {
     Rgba {
@@ -61,99 +149,99 @@ const fn rgba_hsla_parts(r: u8, g: u8, b: u8, a: f32) -> Rgba {
 }
 
 pub fn canvas() -> Hsla {
-    rgb(CANVAS_HEX).into()
+    pick(CANVAS_HEX, 0x191919)
 }
 
 pub fn sidebar_bg() -> Hsla {
-    rgba_hsla_parts(243, 242, 240, 0.80).into()
+    pick_rgba((243, 242, 240, 0.80), (32, 32, 31, 0.86))
 }
 
 pub fn sidebar_bg_solid() -> Hsla {
-    rgb(SIDEBAR_BG_SOLID_HEX).into()
+    pick(0xF5F4F2, 0x202020)
 }
 
 pub fn sidebar_hover() -> Hsla {
-    rgba_hsla_parts(26, 26, 24, 0.055).into()
+    pick_rgba((26, 26, 24, 0.055), (255, 255, 255, 0.055))
 }
 
 pub fn sidebar_active() -> Hsla {
-    rgba_hsla_parts(26, 26, 24, 0.095).into()
+    pick_rgba((26, 26, 24, 0.095), (255, 255, 255, 0.095))
 }
 
 pub fn surface_subtle() -> Hsla {
-    rgb(SURFACE_SUBTLE_HEX).into()
+    pick(0xF8F8F7, 0x202020)
 }
 
 pub fn surface_elevated() -> Hsla {
-    rgb(SURFACE_ELEVATED_HEX).into()
+    pick(0xFFFFFF, 0x252525)
 }
 
 pub fn segmented_track() -> Hsla {
-    rgb(SEGMENTED_TRACK_HEX).into()
+    pick(0xEDEDEB, 0x2C2C2B)
 }
 
 pub fn segmented_thumb() -> Hsla {
-    rgb(SEGMENTED_THUMB_HEX).into()
+    pick(0xFFFFFF, 0x3A3A38)
 }
 
 pub fn border_sidebar() -> Hsla {
-    rgba_hsla_parts(26, 26, 24, 0.10).into()
+    pick_rgba((26, 26, 24, 0.10), (255, 255, 255, 0.08))
 }
 
 pub fn border_subtle() -> Hsla {
-    rgb(BORDER_SUBTLE_HEX).into()
+    pick(0xEAEAE8, 0x2F2F2E)
 }
 
 pub fn border_card() -> Hsla {
-    rgb(BORDER_CARD_HEX).into()
+    pick(0xDFDFDC, 0x373736)
 }
 
 pub fn border_strong() -> Hsla {
-    rgb(BORDER_STRONG_HEX).into()
+    pick(0xC8C8C4, 0x4A4A48)
 }
 
 pub fn ink() -> Hsla {
-    rgb(INK_HEX).into()
+    pick(INK_HEX, 0xD4D4D1)
 }
 
 pub fn ink_secondary() -> Hsla {
-    rgb(INK_SECONDARY_HEX).into()
+    pick(0x3F3F3C, 0xB8B8B4)
 }
 
 pub fn ink_muted() -> Hsla {
-    rgb(INK_MUTED_HEX).into()
+    pick(0x70706B, 0x9B9B97)
 }
 
 pub fn ink_subtle() -> Hsla {
-    rgb(INK_SUBTLE_HEX).into()
+    pick(0x8E8E89, 0x7D7D79)
 }
 
 pub fn accent() -> Hsla {
-    rgb(ACCENT_HEX).into()
+    pick(0x1A1A18, 0xE6E6E3)
 }
 
 pub fn accent_hover() -> Hsla {
-    rgb(ACCENT_HOVER_HEX).into()
+    pick(0x333330, 0xFFFFFF)
 }
 
 pub fn accent_ink() -> Hsla {
-    rgb(ACCENT_INK_HEX).into()
+    pick(0xFFFFFF, 0x191919)
 }
 
 pub fn claude_warm() -> Hsla {
-    rgb(CLAUDE_WARM_HEX).into()
+    pick(CLAUDE_WARM_HEX, 0xE0825F)
 }
 
 pub fn tint_warm() -> Hsla {
-    rgba_hsla_parts(198, 97, 63, 0.10).into()
+    pick_rgba((198, 97, 63, 0.10), (224, 130, 95, 0.22))
 }
 
 pub fn tint_warm_border() -> Hsla {
-    rgba_hsla_parts(198, 97, 63, 0.28).into()
+    pick_rgba((198, 97, 63, 0.28), (224, 130, 95, 0.36))
 }
 
 pub fn drop_target_bg() -> Hsla {
-    rgba_hsla_parts(198, 97, 63, 0.10).into()
+    pick_rgba((198, 97, 63, 0.10), (224, 130, 95, 0.16))
 }
 
 pub fn drop_target_border() -> Hsla {
@@ -161,49 +249,59 @@ pub fn drop_target_border() -> Hsla {
 }
 
 pub fn block_text_color(color: notes_domain::TextColor) -> Hsla {
+    use notes_domain::TextColor;
     match color {
-        notes_domain::TextColor::Default => ink(),
-        notes_domain::TextColor::Gray => rgb(0x70706B).into(),
-        notes_domain::TextColor::Red => rgb(0xB9382C).into(),
-        notes_domain::TextColor::Orange => rgb(0xC6613F).into(),
-        notes_domain::TextColor::Amber => rgb(0xA16207).into(),
-        notes_domain::TextColor::Green => rgb(0x2F6B4F).into(),
-        notes_domain::TextColor::Blue => rgb(0x2C59B5).into(),
-        notes_domain::TextColor::Purple => rgb(0x6D45A5).into(),
+        TextColor::Default => ink(),
+        TextColor::Gray => pick(0x70706B, 0x9B9B97),
+        TextColor::Red => pick(0xB9382C, 0xE57368),
+        TextColor::Orange => pick(0xC6613F, 0xE0825F),
+        TextColor::Amber => pick(0xA16207, 0xD9A441),
+        TextColor::Green => pick(0x2F6B4F, 0x5FB088),
+        TextColor::Blue => pick(0x2C59B5, 0x6C9BEF),
+        TextColor::Purple => pick(0x6D45A5, 0xA888DB),
     }
 }
 
 pub fn block_highlight_bg(color: notes_domain::TextColor) -> Hsla {
-    match color {
-        notes_domain::TextColor::Default => rgba_hsla_parts(0, 0, 0, 0.0).into(),
-        notes_domain::TextColor::Gray => rgba_hsla_parts(112, 112, 107, 0.12).into(),
-        notes_domain::TextColor::Red => rgba_hsla_parts(185, 56, 44, 0.12).into(),
-        notes_domain::TextColor::Orange => rgba_hsla_parts(198, 97, 63, 0.13).into(),
-        notes_domain::TextColor::Amber => rgba_hsla_parts(161, 98, 7, 0.14).into(),
-        notes_domain::TextColor::Green => rgba_hsla_parts(47, 107, 79, 0.13).into(),
-        notes_domain::TextColor::Blue => rgba_hsla_parts(44, 89, 181, 0.12).into(),
-        notes_domain::TextColor::Purple => rgba_hsla_parts(109, 69, 165, 0.12).into(),
-    }
+    use notes_domain::TextColor;
+    let alpha = if is_dark() { 0.28 } else { 0.13 };
+    let (r, g, b) = match color {
+        TextColor::Default => return rgba_hsla_parts(0, 0, 0, 0.0).into(),
+        TextColor::Gray => (112, 112, 107),
+        TextColor::Red => (185, 56, 44),
+        TextColor::Orange => (198, 97, 63),
+        // Amber doubles as the `==highlight==` color, so it is a little stronger.
+        TextColor::Amber => return rgba_hsla_parts(230, 180, 40, alpha + 0.12).into(),
+        TextColor::Green => (47, 107, 79),
+        TextColor::Blue => (44, 89, 181),
+        TextColor::Purple => (109, 69, 165),
+    };
+    rgba_hsla_parts(r, g, b, alpha).into()
 }
 
 pub fn block_selection_bg() -> Hsla {
-    rgba_hsla_parts(198, 97, 63, 0.09).into()
+    pick_rgba((35, 131, 226, 0.14), (35, 131, 226, 0.28))
 }
 
 pub fn danger() -> Hsla {
-    rgb(DANGER_HEX).into()
+    pick(DANGER_HEX, 0xE57368)
 }
 
 pub fn tint_danger() -> Hsla {
-    rgba_hsla_parts(185, 56, 44, 0.09).into()
+    pick_rgba((185, 56, 44, 0.09), (229, 115, 104, 0.16))
 }
 
 pub fn link_blue() -> Hsla {
-    rgb(LINK_BLUE_HEX).into()
+    pick(LINK_BLUE_HEX, 0x6C9BEF)
 }
 
 pub fn chart_color(index: usize) -> Hsla {
-    rgb(CHART_PALETTE[index % CHART_PALETTE.len()]).into()
+    let palette = if is_dark() {
+        CHART_PALETTE_DARK
+    } else {
+        CHART_PALETTE
+    };
+    rgb(palette[index % palette.len()]).into()
 }
 
 pub fn shadow_card() -> Vec<BoxShadow> {
@@ -255,7 +353,7 @@ pub fn chip_button(selected: bool, cx: &App) -> ButtonCustomVariant {
             .color(sidebar_active())
             .foreground(ink())
             .border(border_strong())
-            .hover(sidebar_active())
+            .hover(sidebar_hover())
             .active(sidebar_active())
     } else {
         ButtonCustomVariant::new(cx)
@@ -288,10 +386,14 @@ pub fn primary_icon_button(cx: &App) -> ButtonCustomVariant {
 /// Apply the Claude Code reference palette to `gpui_component`'s global theme at app startup.
 pub fn install(cx: &mut App) {
     let theme = Theme::global_mut(cx);
-    theme.mode = ThemeMode::Light;
+    theme.mode = if is_dark() {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
     theme.font_family = FONT_SANS.into();
     theme.mono_font_family = FONT_MONO.into();
-    theme.font_size = px(14.5);
+    theme.font_size = px(TEXT_UI);
     theme.radius = px(RADIUS_MD);
     theme.radius_lg = px(RADIUS_LG);
     theme.shadow = true;
@@ -380,5 +482,8 @@ pub fn install(cx: &mut App) {
 
     colors.scrollbar = rgba_hsla_parts(0, 0, 0, 0.0).into();
     colors.scrollbar_thumb = border_strong();
+    colors.input = border_card();
+    colors.title_bar = canvas();
+    colors.title_bar_border = border_subtle();
     colors.scrollbar_thumb_hover = ink_muted();
 }

@@ -487,7 +487,9 @@ fn parse_styled_number(s: &str) -> Option<(StyledNumber, usize)> {
     let prefix_len = s.len() - after_currency.len();
 
     // Try dot-thousands: 1..=3 digits followed by one or more `.ddd` groups, not followed by digit or `.d`.
-    if let Some((value, num_len)) = parse_grouped_number(after_currency, b'.', b',', currency.is_some()) {
+    if let Some((value, num_len)) =
+        parse_grouped_number(after_currency, b'.', b',', currency.is_some())
+    {
         return Some((
             StyledNumber {
                 value,
@@ -502,7 +504,9 @@ fn parse_styled_number(s: &str) -> Option<(StyledNumber, usize)> {
     }
 
     // Try comma-thousands: 1..=3 digits followed by one or more `,ddd` groups, not followed by digit.
-    if let Some((value, num_len)) = parse_grouped_number(after_currency, b',', b'.', currency.is_some()) {
+    if let Some((value, num_len)) =
+        parse_grouped_number(after_currency, b',', b'.', currency.is_some())
+    {
         return Some((
             StyledNumber {
                 value,
@@ -721,10 +725,7 @@ fn is_target_line(text: &str) -> bool {
     if !is_total_label {
         return false;
     }
-    let rest = raw_rest
-        .trim()
-        .trim_start_matches(['$', '€', '£'])
-        .trim();
+    let rest = raw_rest.trim().trim_start_matches(['$', '€', '£']).trim();
     rest.is_empty()
         || matches!(rest, "[ ]" | "[]" | "?" | "??" | "???")
         || rest.chars().all(|c| c == '_')
@@ -798,10 +799,7 @@ fn tokenize_prose(text: &str) -> Vec<ProseToken> {
     fold_trailing_currencies(tokens)
 }
 
-fn match_trailing_currency(
-    word: &str,
-    next: Option<&ProseToken>,
-) -> Option<(NumberStyle, usize)> {
+fn match_trailing_currency(word: &str, next: Option<&ProseToken>) -> Option<(NumberStyle, usize)> {
     match word {
         "peso" | "pesos" => {
             if let Some(ProseToken::Word(nat)) = next {
@@ -1352,12 +1350,14 @@ fn parse_prose_calculation(text: &str) -> Option<ProseCalc> {
         return None;
     }
     let raw_value = total?;
-    let value =
-        if raw_value.is_finite() && raw_value.abs() < 1e15 && (raw_value - raw_value.round()).abs() < 1e-9 {
-            raw_value.round()
-        } else {
-            raw_value
-        };
+    let value = if raw_value.is_finite()
+        && raw_value.abs() < 1e15
+        && (raw_value - raw_value.round()).abs() < 1e-9
+    {
+        raw_value.round()
+    } else {
+        raw_value
+    };
     let display = format_styled_number(value, style);
     Some(ProseCalc {
         value,

@@ -355,8 +355,10 @@ impl<T: HttpTransport> AiProvider for OllamaProvider<'_, T> {
         if request.json_schema_hint.is_some() {
             base_body["format"] = json!("json");
         }
-        let think_value = self.fast_mode.then(|| ollama_fast_mode_support(self.model)).and_then(
-            |support| match support {
+        let think_value = self
+            .fast_mode
+            .then(|| ollama_fast_mode_support(self.model))
+            .and_then(|support| match support {
                 FastModeSupport::Supported(FastModeMechanism::OllamaDisableThinking) => {
                     Some(json!(false))
                 }
@@ -364,8 +366,7 @@ impl<T: HttpTransport> AiProvider for OllamaProvider<'_, T> {
                     Some(json!("low"))
                 }
                 _ => None,
-            },
-        );
+            });
         let response = if let Some(think) = think_value {
             let mut fast_body = base_body.clone();
             fast_body["think"] = think;

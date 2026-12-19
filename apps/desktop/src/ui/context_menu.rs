@@ -1,6 +1,6 @@
 use gpui::{
-    Context, MouseButton, Pixels, Point, SharedString, Window, anchored, deferred, div,
-    prelude::*, px,
+    Context, MouseButton, Pixels, Point, SharedString, Window, anchored, deferred, div, prelude::*,
+    px,
 };
 use gpui_component::StyledExt;
 use notes_domain::{FolderId, NoteId};
@@ -62,20 +62,19 @@ impl Editor {
                     .iter()
                     .find(|h| h.id == id)
                     .and_then(|h| h.folder_id);
-                let mut panel = menu_panel()
-                    .child(menu_row(
-                        "ctx-new-subnote",
-                        icons::PLUS,
-                        "New sub-note",
-                        false,
-                        false,
-                        false,
-                        cx.listener(move |this, _, window, cx| {
-                            this.context_menu = None;
-                            this.expanded_notes.insert(id);
-                            this.create_note_in(folder_for_sub, Some(id), window, cx);
-                        }),
-                    ));
+                let mut panel = menu_panel().child(menu_row(
+                    "ctx-new-subnote",
+                    icons::PLUS,
+                    "New sub-note",
+                    false,
+                    false,
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.expanded_notes.insert(id);
+                        this.create_note_in(folder_for_sub, Some(id), window, cx);
+                    }),
+                ));
                 if is_nested {
                     panel = panel.child(menu_row(
                         "ctx-note-move-root",
@@ -109,48 +108,63 @@ impl Editor {
                             cx.notify();
                         }),
                     ))
+                    .child(menu_row(
+                        "ctx-note-duplicate",
+                        icons::COPY,
+                        "Duplicate",
+                        false,
+                        false,
+                        false,
+                        cx.listener(move |this, _, window, cx| {
+                            this.context_menu = None;
+                            let from = this.state.note.as_ref().map(|n| n.id);
+                            if this.flush_editor(cx)
+                                && let Some(copy) =
+                                    report(&mut this.status, this.state.duplicate_note(id), "")
+                            {
+                                this.nav.visit(from, copy);
+                                this.reveal_active_ancestors();
+                                this.load_editor(window, cx);
+                                this.focus_note_start(window, cx);
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(menu_row(
+                        "ctx-note-copy-link",
+                        icons::CORNER_UP_LEFT,
+                        "Copy link",
+                        false,
+                        false,
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            let title = this
+                                .state
+                                .note_headers()
+                                .iter()
+                                .find(|h| h.id == id)
+                                .map(|h| h.title.clone())
+                                .unwrap_or_default();
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!(
+                                "[{title}](dendrite:{})",
+                                id.0
+                            )));
+                            this.status.set_info("Link copied");
+                            cx.notify();
+                        }),
+                    ))
                     .child(menu_separator())
                     .child(menu_row(
                         "ctx-note-delete",
                         icons::TRASH,
-                        if state.confirm_delete {
-                            "Confirm delete"
-                        } else {
-                            "Delete note"
-                        },
+                        "Move to trash",
                         true,
-                        state.confirm_delete,
+                        false,
                         false,
                         cx.listener(move |this, _, window, cx| {
-                            let confirmed = this
-                                .context_menu
-                                .as_ref()
-                                .is_some_and(|m| m.confirm_delete);
-                            if !confirmed {
-                                if let Some(menu) = this.context_menu.as_mut() {
-                                    menu.confirm_delete = true;
-                                }
-                                cx.notify();
-                                return;
-                            }
                             this.context_menu = None;
-                            let was_active =
-                                this.state.note.as_ref().is_some_and(|n| n.id == id);
-                            if was_active && !this.flush_editor(cx) {
-                                cx.notify();
-                                return;
-                            }
-                            if report(
-                                &mut this.status,
-                                this.state.delete_note_by_id(id),
-                                "Note deleted",
-                            )
-                            .is_some()
-                                && was_active
-                            {
-                                this.load_editor(window, cx);
-                            }
-                            cx.notify();
+                            this.move_note_to_trash(id, window, cx);
                         }),
                     ));
                 panel
@@ -236,10 +250,8 @@ impl Editor {
                     state.confirm_delete,
                     false,
                     cx.listener(move |this, _, _, cx| {
-                        let confirmed = this
-                            .context_menu
-                            .as_ref()
-                            .is_some_and(|m| m.confirm_delete);
+                        let confirmed =
+                            this.context_menu.as_ref().is_some_and(|m| m.confirm_delete);
                         if !confirmed {
                             if let Some(menu) = this.context_menu.as_mut() {
                                 menu.confirm_delete = true;
@@ -335,11 +347,7 @@ fn menu_panel() -> gpui::Stateful<gpui::Div> {
 }
 
 fn menu_separator() -> gpui::Div {
-    div()
-        .h(px(1.))
-        .mx_1()
-        .my_1()
-        .bg(theme::border_subtle())
+    div().h(px(1.)).mx_1().my_1().bg(theme::border_subtle())
 }
 
 fn menu_row(

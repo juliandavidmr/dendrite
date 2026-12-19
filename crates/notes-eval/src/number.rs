@@ -65,7 +65,8 @@ pub fn parse_number(token: &str) -> Option<ParsedNumber> {
     }
     let has_dot = body.contains('.');
     let has_comma = body.contains(',');
-    let (normalized, thousands_sep, decimal_sep, decimals, whole_part) = match (has_dot, has_comma) {
+    let (normalized, thousands_sep, decimal_sep, decimals, whole_part) = match (has_dot, has_comma)
+    {
         (true, true) => {
             let last_dot = body.rfind('.').unwrap();
             let last_comma = body.rfind(',').unwrap();
@@ -143,10 +144,9 @@ pub fn parse_number(token: &str) -> Option<ParsedNumber> {
 
     let value = normalized.parse::<f64>().ok().filter(|n| n.is_finite())?;
     let omit_leading_zero = whole_part.is_empty() && decimal_sep.is_some();
-    let leading_zero_width = (thousands_sep.is_none()
-        && whole_part.starts_with('0')
-        && whole_part.len() > 1)
-        .then_some(whole_part.len());
+    let leading_zero_width =
+        (thousands_sep.is_none() && whole_part.starts_with('0') && whole_part.len() > 1)
+            .then_some(whole_part.len());
 
     Some(ParsedNumber {
         value: normalize_zero(value),
@@ -338,9 +338,15 @@ mod tests {
 
     #[test]
     fn format_like_template_preserves_grouping_and_precision() {
-        assert_eq!(format_like_template(1_850_000.0, "$1.770.000"), "$1.850.000");
+        assert_eq!(
+            format_like_template(1_850_000.0, "$1.770.000"),
+            "$1.850.000"
+        );
         assert_eq!(format_like_template(16.94915, "16.9 meses"), "16.9 meses");
-        assert_eq!(format_like_template(125_000.0, "$120.000 COP"), "$125.000 COP");
+        assert_eq!(
+            format_like_template(125_000.0, "$120.000 COP"),
+            "$125.000 COP"
+        );
         assert_eq!(format_like_template(-500.0, "$1.000"), "-$500");
         assert_eq!(format_like_template(1_250.0, "$1.250"), "$1.250");
     }

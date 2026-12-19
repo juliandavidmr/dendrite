@@ -55,9 +55,7 @@ fn resolve_default_database_path(
             .map(|home| PathBuf::from(home).join("Library/Application Support/Dendrite")),
         Platform::Windows => non_empty(appdata)
             .map(|base| PathBuf::from(base).join("Dendrite"))
-            .or_else(|| {
-                non_empty(local_appdata).map(|base| PathBuf::from(base).join("Dendrite"))
-            })
+            .or_else(|| non_empty(local_appdata).map(|base| PathBuf::from(base).join("Dendrite")))
             .or_else(|| {
                 non_empty(userprofile)
                     .map(|base| PathBuf::from(base).join("AppData/Roaming/Dendrite"))
@@ -144,7 +142,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         LaunchMode::Gui { db_path } => db_path,
     };
 
-    if let Some(parent) = db_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    if let Some(parent) = db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
 
@@ -154,6 +155,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_assets(ui::icons::Assets)
         .run(move |cx| {
             gpui_component::init(cx);
+            ui::init(cx);
             ui::theme::install(cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(
@@ -200,14 +202,7 @@ mod tests {
             PathBuf::from("/Users/ada/Library/Application Support/Dendrite/dendrite.sqlite3")
         );
         assert_eq!(
-            resolve_default_database_path(
-                Platform::MacOs,
-                Some("".into()),
-                None,
-                None,
-                None,
-                None,
-            ),
+            resolve_default_database_path(Platform::MacOs, Some("".into()), None, None, None, None,),
             PathBuf::from("dendrite.sqlite3")
         );
 
@@ -307,7 +302,10 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_launch_args(["-psn_0_123456".into(), "custom.sqlite3".into()], default.clone()),
+            parse_launch_args(
+                ["-psn_0_123456".into(), "custom.sqlite3".into()],
+                default.clone()
+            ),
             Ok(LaunchMode::Gui {
                 db_path: PathBuf::from("custom.sqlite3")
             })
@@ -336,11 +334,17 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_launch_args(["custom.sqlite3".into(), "--unknown".into()], default.clone()),
+            parse_launch_args(
+                ["custom.sqlite3".into(), "--unknown".into()],
+                default.clone()
+            ),
             Err("Usage: notes-desktop [DATABASE [--export OUTPUT.md]]")
         );
         assert_eq!(
-            parse_launch_args(["custom.sqlite3".into(), "--export".into()], default.clone()),
+            parse_launch_args(
+                ["custom.sqlite3".into(), "--export".into()],
+                default.clone()
+            ),
             Err("Missing export path")
         );
         assert_eq!(

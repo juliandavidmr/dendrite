@@ -7,7 +7,9 @@ use notes_domain::{
     CompiledInlineCalc, ExtractionRule, Note, NoteId, ProactiveAnalysis, SourceBinding, Suggestion,
     ViewPrimitive, ViewSpec,
 };
-use notes_eval::{EvalContext, evaluate_view, extract_note_key_values, extract_vars, parse_document};
+use notes_eval::{
+    EvalContext, evaluate_view, extract_note_key_values, extract_vars, parse_document,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -520,11 +522,7 @@ fn sanitize_table_columns(view: &mut ViewSpec) {
     walk(&mut view.primitive, &table_cols);
 }
 
-fn dry_run_view(
-    spec: &ViewSpec,
-    note: &Note,
-    candidate_texts: &HashMap<NoteId, String>,
-) -> bool {
+fn dry_run_view(spec: &ViewSpec, note: &Note, candidate_texts: &HashMap<NoteId, String>) -> bool {
     if !spec
         .referenced_notes
         .iter()

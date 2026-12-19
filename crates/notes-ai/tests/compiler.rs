@@ -160,17 +160,24 @@ fn parses_prose_wrapped_fenced_and_raw_cli_responses_while_rejecting_invalid_spe
         "Sure! Here is the reactive view for your note:\n\n\x60\x60\x60json\n{valid_spec}\n\x60\x60\x60\n\nHope that helps!"
     );
     assert!(matches!(
-        ViewSpecCompiler::new(MockProvider(prose_fenced))
-            .compile_view_spec(&note(), "total expenses", None, &[]),
+        ViewSpecCompiler::new(MockProvider(prose_fenced)).compile_view_spec(
+            &note(),
+            "total expenses",
+            None,
+            &[]
+        ),
         Ok(CompileOutcome::Compiled(_))
     ));
 
-    let prose_raw = format!(
-        "[codex] Analyzing note...\nHere is your compiled ViewSpec:\n{valid_spec}\nDone."
-    );
+    let prose_raw =
+        format!("[codex] Analyzing note...\nHere is your compiled ViewSpec:\n{valid_spec}\nDone.");
     assert!(matches!(
-        ViewSpecCompiler::new(MockProvider(prose_raw))
-            .compile_view_spec(&note(), "total expenses", None, &[]),
+        ViewSpecCompiler::new(MockProvider(prose_raw)).compile_view_spec(
+            &note(),
+            "total expenses",
+            None,
+            &[]
+        ),
         Ok(CompileOutcome::Compiled(_))
     ));
 
@@ -196,16 +203,24 @@ fn parses_prose_wrapped_fenced_and_raw_cli_responses_while_rejecting_invalid_spe
         json!({"Metric": {"label": "Total", "value": {"Number": 70}, "script": "alert(1)"}});
     let prose_invalid = format!("Here you go:\n{invalid}\nEnjoy!");
     assert_eq!(
-        ViewSpecCompiler::new(MockProvider(prose_invalid))
-            .compile_view_spec(&note(), "total expenses", None, &[]),
+        ViewSpecCompiler::new(MockProvider(prose_invalid)).compile_view_spec(
+            &note(),
+            "total expenses",
+            None,
+            &[]
+        ),
         Err(AiError::InvalidViewSpec)
     );
 
     // Does not rescue a valid ViewSpec nested inside an invalid outer JSON object.
     let nested_invalid = json!({"wrapper": spec()}).to_string();
     assert_eq!(
-        ViewSpecCompiler::new(MockProvider(nested_invalid))
-            .compile_view_spec(&note(), "total expenses", None, &[]),
+        ViewSpecCompiler::new(MockProvider(nested_invalid)).compile_view_spec(
+            &note(),
+            "total expenses",
+            None,
+            &[]
+        ),
         Err(AiError::InvalidViewSpec)
     );
 }
@@ -535,7 +550,10 @@ fn dry_run_filters_broken_suggestions_and_allows_linked_candidate_refs() {
         .analyze_note_with_candidates(&note(), None, &[(rates_id, "Tarifas".into())], &texts)
         .unwrap();
     assert_eq!(linked_analysis.suggestions.len(), 1);
-    assert_eq!(linked_analysis.suggestions[0].view.referenced_notes, vec![rates_id]);
+    assert_eq!(
+        linked_analysis.suggestions[0].view.referenced_notes,
+        vec![rates_id]
+    );
 }
 
 #[test]
@@ -603,7 +621,9 @@ fn sanitizes_hallucinated_table_columns_and_accepts_live_luna_outputs() {
     let pizza_note = Note {
         id: NoteId::from_u128(310),
         title: "Masa de pizza".into(),
-        markdown: "# Masa de pizza\n\nHarina (kg): 1.2\nHidratación: 0.65\nSal (g): 24\nPorciones = 4\n".into(),
+        markdown:
+            "# Masa de pizza\n\nHarina (kg): 1.2\nHidratación: 0.65\nSal (g): 24\nPorciones = 4\n"
+                .into(),
         document: None,
         folder_id: None,
         parent_note_id: None,
@@ -651,7 +671,8 @@ fn sanitizes_hallucinated_table_columns_and_accepts_live_luna_outputs() {
     let finance_note = Note {
         id: NoteId::from_u128(320),
         title: "Finanzas".into(),
-        markdown: "Tengo $30 millones ahorrados.\n- Arriendo: $820.000\n- Alimentación: $500.000\n".into(),
+        markdown: "Tengo $30 millones ahorrados.\n- Arriendo: $820.000\n- Alimentación: $500.000\n"
+            .into(),
         document: None,
         folder_id: None,
         parent_note_id: None,

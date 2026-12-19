@@ -39,6 +39,13 @@ pub struct NoteHeader {
     pub modified_at_ms: i64,
 }
 
+/// One segment of a note's breadcrumb.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Crumb {
+    Folder(FolderId),
+    Note(NoteId),
+}
+
 pub struct Desktop {
     store: SqliteNoteStore,
     pub note: Option<Note>,
@@ -111,6 +118,15 @@ impl Desktop {
             app.open(*id)?;
         }
         Ok(app)
+    }
+
+    pub fn ui_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.store.get_setting(key)?)
+    }
+
+    pub fn save_ui_setting(&mut self, key: &str, value_json: &str) -> Result<()> {
+        self.store.save_setting(key, value_json)?;
+        Ok(())
     }
 
     pub fn allow_bash(&self) -> Result<bool> {
@@ -237,16 +253,43 @@ impl Desktop {
         parts.join(" / ")
     }
 
-    pub fn note_folder_name(&self, id: NoteId) -> Option<String> {
-        let folder_id = self.headers.iter().find(|h| h.id == id)?.folder_id?;
-        self.folders
-            .iter()
-            .find(|f| f.id == folder_id)
-            .map(|f| f.name.clone())
-    }
-
     pub fn hierarchy_version(&self) -> u64 {
         self.hierarchy_version
+    }
+
+    /// Clickable breadcrumb for `id`: folders from the root, then parent notes, then the note.
+    pub fn breadcrumbs(&self, id: NoteId) -> Vec<(Crumb, String)> {
+        let mut notes = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = Some(id);
+        let mut folder = None;
+        while let Some(note_id) = current {
+            if !seen.insert(note_id) {
+                break;
+            }
+            let Some(header) = self.headers.iter().find(|h| h.id == note_id) else {
+                break;
+            };
+            notes.push((Crumb::Note(note_id), header.title.clone()));
+            folder = header.folder_id;
+            current = header.parent_note_id;
+        }
+        notes.reverse();
+        let mut folders = Vec::new();
+        let mut seen_folders = HashSet::new();
+        while let Some(folder_id) = folder {
+            if !seen_folders.insert(folder_id) {
+                break;
+            }
+            let Some(entry) = self.folders.iter().find(|f| f.id == folder_id) else {
+                break;
+            };
+            folders.push((Crumb::Folder(folder_id), entry.name.clone()));
+            folder = entry.parent_id;
+        }
+        folders.reverse();
+        folders.extend(notes);
+        folders
     }
 
     pub fn note_path(&self, id: NoteId) -> String {
@@ -387,6 +430,8 @@ impl Desktop {
     }
 
     pub fn open(&mut self, id: NoteId) -> Result<()> {
+        // Never drop staged edits when switching notes, even if a caller forgot to flush.
+        self.flush_edit()?;
         let note = self.store.get(id)?.ok_or("Note no longer exists")?;
         self.flush_controls()?;
         let pinned = self.store.list_pinned_views(id)?;
@@ -552,6 +597,64 @@ Flour per serving: 125
         Ok(())
     }
 
+    /// Creates a note whose first line is `# title`, so the derived title sticks.
+    pub fn create_titled(&mut self, title: &str) -> Result<NoteId> {
+        let title = title.trim();
+        let title = if title.is_empty() { "Untitled" } else { title };
+        self.create_with_content(title, &format!("# {title}"), None, None)
+    }
+
+    /// Copies a note next to the original (same folder/parent) as "Title (copy)" and opens it.
+    pub fn duplicate_note(&mut self, id: NoteId) -> Result<NoteId> {
+        self.flush_edit()?;
+        let source = self.store.get(id)?.ok_or("Note no longer exists")?;
+        let title = format!("{} (copy)", source.title);
+        let markdown = match source.markdown.split_once('\n') {
+            Some((first, rest)) if first.trim_start_matches('#').trim() == source.title => {
+                format!("# {title}\n{rest}")
+            }
+            None if source.markdown.trim_start_matches('#').trim() == source.title => {
+                format!("# {title}")
+            }
+            _ => source.markdown.clone(),
+        };
+        self.create_with_content(&title, &markdown, source.folder_id, source.parent_note_id)
+    }
+
+    pub fn trashed_notes(&self) -> Result<Vec<NoteHeader>> {
+        Ok(self
+            .store
+            .list_trashed_notes()?
+            .into_iter()
+            .map(|note| NoteHeader {
+                id: note.id,
+                title: note.title,
+                folder_id: note.folder_id,
+                parent_note_id: note.parent_note_id,
+                modified_at_ms: note.sync.modified_at_ms,
+            })
+            .collect())
+    }
+
+    /// Restores a trashed note in place and opens it.
+    pub fn restore_note(&mut self, id: NoteId) -> Result<()> {
+        let note = self.store.restore_note(id)?;
+        self.update_header(&note);
+        self.reload_hierarchy()?;
+        self.load_edges()?;
+        Ok(())
+    }
+
+    pub fn purge_note(&mut self, id: NoteId) -> Result<()> {
+        self.store.purge_note(id)?;
+        self.load_edges()?;
+        Ok(())
+    }
+
+    pub fn note_exists(&self, id: NoteId) -> bool {
+        self.headers.iter().any(|row| row.id == id)
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -709,10 +812,7 @@ Flour per serving: 125
         {
             if let Ok(uuid) = uuid::Uuid::parse_str(raw) {
                 let id = NoteId(uuid);
-                if id != note.id
-                    && self.headers.iter().any(|row| row.id == id)
-                    && seen.insert(id)
-                {
+                if id != note.id && self.headers.iter().any(|row| row.id == id) && seen.insert(id) {
                     ids.push(id);
                 }
             }
@@ -727,9 +827,7 @@ Flour per serving: 125
             .collect()
     }
 
-    pub fn linked_candidates_with_texts(
-        &self,
-    ) -> (Vec<(NoteId, String)>, HashMap<NoteId, String>) {
+    pub fn linked_candidates_with_texts(&self) -> (Vec<(NoteId, String)>, HashMap<NoteId, String>) {
         let mut candidates = Vec::new();
         let mut texts = HashMap::new();
         for id in self.linked_note_ids() {
@@ -1016,7 +1114,55 @@ Flour per serving: 125
         if path.extension().is_none_or(|ext| ext != "md") {
             return Err("The export path must end in .md".into());
         }
-        Ok(self.store.export_note_markdown(id, path, false)?)
+        let markdown = self.portable_markdown(id)?;
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        file.write_all(markdown.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    /// Obsidian-compatible Markdown for a note: note links become `[[Title]]` wikilinks and
+    /// blocks are separated so lists, quotes and tables don't swallow the next line.
+    pub fn portable_markdown(&self, id: NoteId) -> Result<String> {
+        let note = self.store.get(id)?.ok_or("Note no longer exists")?;
+        let titles: HashMap<String, String> = self
+            .headers
+            .iter()
+            .map(|header| (header.id.0.to_string(), header.title.clone()))
+            .collect();
+        Ok(note
+            .resolved_document()
+            .to_portable_markdown(&|target| titles.get(target).cloned()))
+    }
+
+    /// Notes whose saved content links to `id` (Obsidian's backlinks / Notion's "N backlinks").
+    pub fn backlinks(&self, id: NoteId) -> Vec<(NoteId, String)> {
+        let mut out: Vec<(NoteId, String, i64)> = self
+            .edges
+            .iter()
+            .filter(|(source, targets)| **source != id && targets.contains(&id))
+            .filter_map(|(source, _)| {
+                self.headers
+                    .iter()
+                    .find(|header| header.id == *source)
+                    .map(|header| (header.id, header.title.clone(), header.modified_at_ms))
+            })
+            .collect();
+        out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+        out.into_iter().map(|(id, title, _)| (id, title)).collect()
+    }
+
+    /// Note id for a `[[wikilink]]` title (case-insensitive, most recently edited wins).
+    pub fn note_by_title(&self, title: &str) -> Option<NoteId> {
+        let title = title.trim();
+        self.headers
+            .iter()
+            .find(|header| header.title.eq_ignore_ascii_case(title))
+            .map(|header| header.id)
     }
 
     pub fn save_ai_cache(

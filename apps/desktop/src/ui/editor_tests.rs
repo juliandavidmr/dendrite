@@ -1,0 +1,429 @@
+//! Keyboard-level regression tests: drive the real `Editor` through gpui's test platform and
+//! simulated keystrokes, the way a user coming from Notion/Obsidian would type.
+
+use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use notes_domain::{BlockKind, NoteId};
+use notes_storage::SqliteNoteStore;
+
+use super::{Editor, palette::PaletteMode, theme};
+use crate::app_state::Desktop;
+
+fn setup<'a>(
+    cx: &'a mut TestAppContext,
+    notes: &[&str],
+) -> (Entity<Editor>, &'a mut VisualTestContext, Vec<NoteId>) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        super::actions::bind(cx);
+        theme::install(cx);
+    });
+    let mut state = Desktop::new(SqliteNoteStore::open(":memory:").unwrap()).unwrap();
+    let mut ids = Vec::new();
+    for markdown in notes {
+        let title = markdown
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim_start_matches("# ");
+        let id = state.create_titled(title).unwrap();
+        state.edit((*markdown).to_owned()).unwrap();
+        ids.push(id);
+    }
+    if let Some(first) = ids.first() {
+        state.open(*first).unwrap();
+    }
+    let mut slot = None;
+    let window = cx.add_window(|window, cx| {
+        let editor = cx.new(|cx| Editor::new(state, window, cx));
+        slot = Some(editor.clone());
+        gpui_component::Root::new(editor, window, cx)
+    });
+    let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+    cx.run_until_parked();
+    (slot.unwrap(), cx, ids)
+}
+
+fn focus_block(editor: &Entity<Editor>, cx: &mut VisualTestContext, index: usize, offset: usize) {
+    editor.update_in(cx, |editor, window, cx| {
+        let id = editor.blocks.doc.blocks[index].id;
+        editor.focus_block(id, Some(offset), window, cx);
+    });
+    cx.run_until_parked();
+}
+
+fn texts(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<String> {
+    editor.read_with(cx, |editor, _| {
+        editor
+            .blocks
+            .doc
+            .blocks
+            .iter()
+            .map(|block| block.plain_text())
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn cmd_shift_arrows_move_the_focused_block(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\none\ntwo\nthree"]);
+    focus_block(&editor, cx, 1, 0);
+    cx.simulate_keystrokes("cmd-shift-down");
+    assert_eq!(texts(&editor, cx), ["Doc", "two", "one", "three"]);
+    cx.simulate_keystrokes("cmd-shift-up cmd-shift-up");
+    assert_eq!(texts(&editor, cx), ["one", "Doc", "two", "three"]);
+    // Undo restores the order in one step per move.
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(texts(&editor, cx), ["Doc", "one", "two", "three"]);
+}
+
+#[gpui::test]
+fn escape_selects_the_block_and_typing_no_longer_edits_it(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\none\ntwo\nthree\nfour"]);
+    focus_block(&editor, cx, 4, 0);
+    cx.simulate_keystrokes("escape shift-up shift-up shift-up");
+    let selected = editor.read_with(cx, |editor, _| editor.blocks.ordered_selection().len());
+    assert_eq!(selected, 4, "Shift+Up keeps growing the selection upwards");
+    cx.simulate_input("x");
+    assert_eq!(texts(&editor, cx), ["Doc", "one", "two", "three", "four"]);
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(texts(&editor, cx), ["Doc"]);
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(texts(&editor, cx).len(), 5);
+}
+
+#[gpui::test]
+fn copy_selected_blocks_as_markdown(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\n- [ ] task\nplain"]);
+    focus_block(&editor, cx, 1, 0);
+    cx.simulate_keystrokes("escape shift-down cmd-c");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("- [ ] task\nplain"));
+}
+
+#[gpui::test]
+fn enter_at_start_of_heading_keeps_the_heading(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nbody"]);
+    focus_block(&editor, cx, 0, 0);
+    cx.simulate_keystrokes("enter");
+    editor.read_with(cx, |editor, _| {
+        let blocks = &editor.blocks.doc.blocks;
+        assert!(matches!(blocks[0].kind, BlockKind::Paragraph { .. }));
+        assert!(matches!(
+            blocks[1].kind,
+            BlockKind::Heading { level: 1, .. }
+        ));
+        assert_eq!(blocks[1].plain_text(), "Doc");
+    });
+}
+
+#[gpui::test]
+fn forward_delete_joins_the_next_block(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nfoo\nbar"]);
+    focus_block(&editor, cx, 1, 3);
+    cx.simulate_keystrokes("delete");
+    assert_eq!(texts(&editor, cx), ["Doc", "foobar"]);
+}
+
+#[gpui::test]
+fn tab_in_a_paragraph_does_not_insert_spaces(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nplain"]);
+    focus_block(&editor, cx, 1, 0);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(texts(&editor, cx), ["Doc", "plain"]);
+}
+
+#[gpui::test]
+fn ctrl_d_is_not_duplicate_on_macos(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\none"]);
+    focus_block(&editor, cx, 1, 0);
+    cx.simulate_keystrokes("cmd-d");
+    assert_eq!(texts(&editor, cx), ["Doc", "one", "one"]);
+    if cfg!(target_os = "macos") {
+        cx.simulate_keystrokes("ctrl-d");
+        assert_eq!(texts(&editor, cx).len(), 3);
+    }
+}
+
+#[gpui::test]
+fn select_all_twice_selects_every_block(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\none\ntwo"]);
+    focus_block(&editor, cx, 1, 0);
+    cx.simulate_keystrokes("cmd-a");
+    let after_first = editor.read_with(cx, |editor, _| editor.blocks.selected_blocks.len());
+    assert_eq!(after_first, 0, "first Cmd+A selects the text of the block");
+    cx.simulate_keystrokes("cmd-a");
+    let after_second = editor.read_with(cx, |editor, _| editor.blocks.selected_blocks.len());
+    assert_eq!(after_second, 3);
+}
+
+#[gpui::test]
+fn quick_switcher_opens_notes_and_history_goes_back(cx: &mut TestAppContext) {
+    let (editor, cx, ids) = setup(cx, &["# Alpha\nfirst", "# Beta\nsecond"]);
+    focus_block(&editor, cx, 1, 0);
+    cx.simulate_keystrokes("cmd-o");
+    let open = editor.read_with(cx, |editor, _| {
+        editor
+            .palette
+            .as_ref()
+            .map(|palette| palette.mode == PaletteMode::Notes)
+    });
+    assert_eq!(open, Some(true));
+    cx.simulate_input("bet");
+    cx.simulate_keystrokes("enter");
+    let current = editor.read_with(cx, |editor, _| editor.state.note.as_ref().map(|n| n.id));
+    assert_eq!(current, Some(ids[1]));
+    assert!(editor.read_with(cx, |editor, _| editor.palette.is_none()));
+
+    cx.simulate_keystrokes("cmd-[");
+    let back = editor.read_with(cx, |editor, _| editor.state.note.as_ref().map(|n| n.id));
+    assert_eq!(back, Some(ids[0]));
+    cx.simulate_keystrokes("cmd-]");
+    let forward = editor.read_with(cx, |editor, _| editor.state.note.as_ref().map(|n| n.id));
+    assert_eq!(forward, Some(ids[1]));
+}
+
+#[gpui::test]
+fn quick_switcher_creates_missing_notes(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Alpha\nfirst"]);
+    cx.simulate_keystrokes("cmd-o");
+    cx.simulate_input("Fresh idea");
+    cx.simulate_keystrokes("up enter");
+    let title = editor.read_with(cx, |editor, _| {
+        editor.state.note.as_ref().map(|note| note.title.clone())
+    });
+    assert_eq!(title.as_deref(), Some("Fresh idea"));
+}
+
+#[gpui::test]
+fn cmd_k_links_the_selection_to_a_note(cx: &mut TestAppContext) {
+    let (editor, cx, ids) = setup(cx, &["# Alpha\nsee beta", "# Beta\nsecond"]);
+    focus_block(&editor, cx, 1, 8);
+    cx.simulate_keystrokes("shift-alt-left cmd-k");
+    let mode = editor.read_with(cx, |editor, _| {
+        editor.palette.as_ref().map(|p| p.mode.clone())
+    });
+    assert!(matches!(mode, Some(PaletteMode::Link { .. })), "{mode:?}");
+    cx.simulate_input("Beta");
+    cx.simulate_keystrokes("enter");
+    editor.read_with(cx, |editor, _| {
+        let runs = editor.blocks.doc.blocks[1].runs().unwrap();
+        let link = runs.iter().find(|run| run.text == "beta").unwrap();
+        assert_eq!(
+            link.marks.link.as_deref(),
+            Some(format!("dendrite:{}", ids[1].0).as_str())
+        );
+    });
+}
+
+#[gpui::test]
+fn command_palette_toggles_the_sidebar(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Alpha"]);
+    let before = editor.read_with(cx, |editor, _| editor.sidebar);
+    cx.simulate_keystrokes("cmd-p");
+    cx.simulate_input("toggle sidebar");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(editor.read_with(cx, |editor, _| editor.sidebar), !before);
+    cx.simulate_keystrokes("cmd-\\");
+    assert_eq!(editor.read_with(cx, |editor, _| editor.sidebar), before);
+}
+
+#[gpui::test]
+fn typing_double_brackets_links_a_note_like_obsidian(cx: &mut TestAppContext) {
+    let (editor, cx, ids) = setup(cx, &["# Alpha\nsee", "# Beta\nsecond"]);
+    focus_block(&editor, cx, 1, 3);
+    cx.simulate_input(" [[Bet");
+    let picker = editor.read_with(cx, |editor, _| editor.links.as_ref().map(Vec::len));
+    assert_eq!(picker, Some(1));
+    cx.simulate_keystrokes("enter");
+    editor.read_with(cx, |editor, _| {
+        let block = &editor.blocks.doc.blocks[1];
+        assert_eq!(block.plain_text(), "see Beta ");
+        let link = block.runs().unwrap().iter().find(|run| run.text == "Beta").unwrap();
+        assert_eq!(
+            link.marks.link.as_deref(),
+            Some(format!("dendrite:{}", ids[1].0).as_str())
+        );
+    });
+}
+
+#[gpui::test]
+fn trash_restores_a_deleted_note(cx: &mut TestAppContext) {
+    let (editor, cx, ids) = setup(cx, &["# Alpha\nkeep", "# Beta\nsecond"]);
+    editor.update_in(cx, |editor, window, cx| {
+        editor.move_note_to_trash(ids[0], window, cx);
+    });
+    assert!(editor.read_with(cx, |editor, _| !editor.state.note_exists(ids[0])));
+    cx.simulate_keystrokes("cmd-p");
+    cx.simulate_input("open trash");
+    cx.simulate_keystrokes("enter");
+    assert!(editor.read_with(cx, |editor, _| editor.trash_open));
+    editor.update_in(cx, |editor, window, cx| {
+        editor.state.restore_note(ids[0]).unwrap();
+        editor.navigate_to(ids[0], true, window, cx);
+    });
+    let current = editor.read_with(cx, |editor, _| editor.state.note.as_ref().map(|n| n.id));
+    assert_eq!(current, Some(ids[0]));
+    assert!(editor.read_with(cx, |editor, _| !editor.trash_open));
+}
+
+#[gpui::test]
+fn typing_a_closed_wikilink_converts_it_to_a_link(cx: &mut TestAppContext) {
+    let (editor, cx, ids) = setup(cx, &["# Alpha\nsee", "# Beta\nsecond"]);
+    focus_block(&editor, cx, 1, 3);
+    cx.simulate_input(" [[Beta]] now");
+    editor.read_with(cx, |editor, _| {
+        let block = &editor.blocks.doc.blocks[1];
+        assert_eq!(block.plain_text(), "see Beta now");
+        let link = block.runs().unwrap().iter().find(|run| run.text == "Beta").unwrap();
+        assert_eq!(
+            link.marks.link.as_deref(),
+            Some(format!("dendrite:{}", ids[1].0).as_str())
+        );
+    });
+}
+
+#[gpui::test]
+fn appearance_choice_applies_and_persists(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nbody"]);
+    editor.update_in(cx, |editor, window, cx| {
+        editor.set_theme(theme::ThemePreference::Dark, window, cx);
+    });
+    assert_eq!(theme::preference(), theme::ThemePreference::Dark);
+    assert!(theme::is_dark());
+    let saved = editor.read_with(cx, |editor, _| editor.state.ui_setting("ui_state").unwrap());
+    assert!(saved.unwrap_or_default().contains("\"dark\""));
+    editor.update_in(cx, |editor, window, cx| {
+        editor.set_theme(theme::ThemePreference::System, window, cx);
+    });
+    assert_eq!(theme::preference(), theme::ThemePreference::System);
+}
+
+#[gpui::test]
+fn typing_markdown_markers_formats_inline_and_undo_restores_them(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nx"]);
+    focus_block(&editor, cx, 1, 1);
+    cx.simulate_keystrokes("backspace");
+    cx.simulate_input("make **bold** text");
+    editor.read_with(cx, |editor, _| {
+        let runs = editor.blocks.doc.blocks[1].runs().unwrap().to_vec();
+        assert_eq!(notes_domain::runs_plain_text(&runs), "make bold text");
+        let bold: Vec<_> = runs.iter().filter(|r| r.marks.bold).collect();
+        assert_eq!(bold.len(), 1);
+        assert_eq!(bold[0].text, "bold");
+    });
+    // Undo right after the autoformat brings the literal markers back.
+    cx.simulate_input(" **again**");
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(texts(&editor, cx)[1], "make bold text **again**");
+}
+
+#[gpui::test]
+fn fence_and_enter_opens_a_code_block(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nx"]);
+    focus_block(&editor, cx, 1, 1);
+    cx.simulate_keystrokes("backspace");
+    cx.simulate_input("```rust");
+    cx.simulate_keystrokes("enter");
+    editor.read_with(cx, |editor, _| match &editor.blocks.doc.blocks[1].kind {
+        BlockKind::Code { language, code } => {
+            assert_eq!(language, "rust");
+            assert!(code.is_empty());
+        }
+        other => panic!("expected code block, got {other:?}"),
+    });
+}
+
+#[gpui::test]
+fn cmd_enter_toggles_a_todo(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\n- [ ] task"]);
+    focus_block(&editor, cx, 1, 2);
+    cx.simulate_keystrokes("cmd-enter");
+    let checked = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+        editor.read_with(cx, |editor, _| {
+            matches!(
+                editor.blocks.doc.blocks[1].kind,
+                BlockKind::Checklist { checked: true, .. }
+            )
+        })
+    };
+    assert!(checked(&editor, cx));
+    assert_eq!(texts(&editor, cx), ["Doc", "task"]);
+    cx.simulate_keystrokes("cmd-enter");
+    assert!(!checked(&editor, cx));
+}
+
+#[gpui::test]
+fn markdown_shortcuts_also_work_inside_list_items(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\n- item"]);
+    focus_block(&editor, cx, 1, 0);
+    cx.simulate_input("[] ");
+    editor.read_with(cx, |editor, _| {
+        assert!(matches!(
+            editor.blocks.doc.blocks[1].kind,
+            BlockKind::Checklist { checked: false, .. }
+        ));
+    });
+    assert_eq!(texts(&editor, cx), ["Doc", "item"]);
+}
+
+#[gpui::test]
+fn strikethrough_and_highlight_shortcuts_toggle_marks(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nword"]);
+    focus_block(&editor, cx, 1, 4);
+    cx.simulate_keystrokes("shift-left shift-left cmd-shift-s cmd-shift-h");
+    let marks = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+        editor.read_with(cx, |editor, _| {
+            let runs = editor.blocks.doc.blocks[1].runs().unwrap().to_vec();
+            let last = runs.last().unwrap().clone();
+            (last.text, last.marks.strikethrough, last.marks.background.is_some())
+        })
+    };
+    assert_eq!(marks(&editor, cx), ("rd".to_owned(), true, true));
+    cx.simulate_keystrokes("cmd-shift-h");
+    assert_eq!(marks(&editor, cx), ("rd".to_owned(), true, false));
+}
+
+#[gpui::test]
+fn pasting_a_url_over_selected_text_links_it(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nsee docs"]);
+    focus_block(&editor, cx, 1, 8);
+    cx.simulate_keystrokes("shift-left shift-left shift-left shift-left");
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "https://example.com".to_owned(),
+    ));
+    cx.simulate_keystrokes("cmd-v");
+    editor.read_with(cx, |editor, _| {
+        let runs = editor.blocks.doc.blocks[1].runs().unwrap().to_vec();
+        assert_eq!(notes_domain::runs_plain_text(&runs), "see docs");
+        assert_eq!(runs[1].text, "docs");
+        assert_eq!(runs[1].marks.link.as_deref(), Some("https://example.com"));
+    });
+}
+
+#[gpui::test]
+fn pasting_several_lines_creates_blocks(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nx"]);
+    focus_block(&editor, cx, 1, 1);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("a\nb".to_owned()));
+    cx.simulate_keystrokes("cmd-v");
+    assert_eq!(texts(&editor, cx), ["Doc", "xa", "b"]);
+}
+
+#[gpui::test]
+fn arrow_keys_keep_the_caret_column_across_blocks(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\nabcdefgh\nab\nabcdefgh"]);
+    focus_block(&editor, cx, 1, 5);
+    let caret = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+        editor.update(cx, |editor, cx| {
+            let focused = editor.blocks.focused_block.unwrap();
+            let index = editor.blocks.doc.index_of(focused).unwrap();
+            (index, editor.blocks.active_input.read(cx).cursor())
+        })
+    };
+    cx.simulate_keystrokes("down");
+    assert_eq!(caret(&editor, cx), (2, 2), "short line: caret at its end");
+    cx.simulate_keystrokes("down");
+    let (index, column) = caret(&editor, cx);
+    assert_eq!(index, 3);
+    assert!((4..=6).contains(&column), "goal column restored, got {column}");
+}
