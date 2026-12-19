@@ -34,6 +34,7 @@ Place the caret on a number's line and use **−** or **+** to adjust it, or **E
 
 - In an empty note, choose **Try an interactive note** to open a separate recipe with a live calculation. No AI setup is required.
 - Select text for **Bold**, **Link**, **Heading**, or **Checklist** actions. Markdown stays editable. Enter continues lists; Enter on an empty item exits the list. Click a checkbox to toggle it.
+- Paste Markdown into a note to turn headings, quotes, and checklists into editable blocks.
 - **Go to source** on a result or a view jumps to its source line when one is known.
 
 ### Turn a list into a view

@@ -12,12 +12,12 @@ use gpui_component::{
     RopeExt as _, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
-    input::{Backspace, Enter, Input, InputState, Redo, Undo},
+    input::{Backspace, Enter, Input, InputState, Paste, Redo, Undo},
     tooltip::Tooltip,
 };
 use notes_domain::{
     Block, BlockConversion, BlockDocument, BlockId, BlockKind, DocumentHistory, MarkAction,
-    TextColor, TextRun, ViewSpecId,
+    TextColor, TextRun, ViewSpecId, split_runs_at,
 };
 use notes_runner::ExecutionTrigger;
 
@@ -296,6 +296,61 @@ type BlockAnnotation = (usize, AnnotationRow);
 
 /// Converts a slice of `TextRun`s into a GPUI `StyledText` with native highlights
 /// for bold, italic, underline, strikethrough, inline code, links, and colors.
+fn paste_markdown_blocks(
+    doc: &mut BlockDocument,
+    block_id: BlockId,
+    selection: Range<usize>,
+    markdown: &str,
+    history: &mut DocumentHistory,
+) -> Option<(BlockId, usize)> {
+    let index = doc.index_of(block_id)?;
+    let source = &doc.blocks[index];
+    let runs = source.runs()?;
+    let mut pasted = BlockDocument::from_markdown(markdown).blocks;
+    if pasted
+        .iter()
+        .all(|block| matches!(block.kind, BlockKind::Paragraph { .. }))
+    {
+        return None;
+    }
+
+    let (prefix, _) = split_runs_at(runs, selection.start);
+    let (_, suffix) = split_runs_at(runs, selection.end);
+    let suffix_block = if suffix.is_empty() {
+        None
+    } else {
+        let mut block = source.clone();
+        if !prefix.is_empty() {
+            block.id = BlockId::new();
+        }
+        *block.runs_mut()? = suffix;
+        Some(block)
+    };
+    if !prefix.is_empty() {
+        let mut block = source.clone();
+        *block.runs_mut()? = prefix;
+        pasted.insert(0, block);
+    } else if suffix_block.is_none() {
+        pasted[0].id = block_id;
+    }
+
+    let last = pasted.last()?;
+    let focus = if last.is_text_block() || matches!(last.kind, BlockKind::Code { .. }) {
+        (last.id, last.plain_text().len())
+    } else if let Some(suffix) = &suffix_block {
+        (suffix.id, 0)
+    } else {
+        let next = Block::paragraph("");
+        let id = next.id;
+        pasted.push(next);
+        (id, 0)
+    };
+    pasted.extend(suffix_block);
+    history.push_before_edit(doc.clone());
+    doc.blocks.splice(index..=index, pasted);
+    Some(focus)
+}
+
 fn styled_text_for_runs(
     runs: &[TextRun],
     block_color: Option<TextColor>,
@@ -775,6 +830,40 @@ impl Editor {
             }
         }
         self.commit_block_document(window, cx);
+    }
+
+    fn handle_block_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(block_id) = self.blocks.focused_block else {
+            return;
+        };
+        let Some(markdown) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let selection = self.blocks.active_input.update(cx, |input, cx| {
+            let selected = input.selected_text_range(false, window, cx)?.range;
+            let rope = input.text();
+            Some(
+                rope.offset_utf16_to_offset(selected.start)
+                    ..rope.offset_utf16_to_offset(selected.end),
+            )
+        });
+        let Some(selection) = selection else {
+            return;
+        };
+        if let Some((focus, cursor)) = paste_markdown_blocks(
+            &mut self.blocks.doc,
+            block_id,
+            selection,
+            &markdown,
+            &mut self.blocks.history,
+        ) {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.blocks.typing = None;
+            self.clear_block_completion();
+            self.focus_block(focus, Some(cursor), window, cx);
+            self.commit_block_document(window, cx);
+        }
     }
 
     pub(super) fn handle_block_enter(
@@ -2484,6 +2573,9 @@ impl Editor {
             .text_color(text_color)
             .when(bold, |d| d.font_weight(FontWeight::BOLD))
             .when(italic, |d| d.italic())
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+                this.handle_block_paste(window, cx);
+            }))
             .capture_action(cx.listener(|this, event: &Enter, window, cx| {
                 this.handle_block_enter(event, window, cx);
             }))
@@ -3033,6 +3125,78 @@ impl Render for DragPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_paste_creates_a_heading_quote_and_continuable_checklist() {
+        let mut doc = BlockDocument::empty();
+        let id = doc.blocks[0].id;
+        let before = doc.clone();
+        let mut history = DocumentHistory::default();
+        let (focus, cursor) = paste_markdown_blocks(
+            &mut doc,
+            id,
+            0..0,
+            "# Checklist de lectura\n\n> Nota rápida para probar bloques y formato.\n\n- [ ] Leer arquitectura del proyecto\n- [ ] Probar selección de texto y pasarla a negrita\n- [ ] Presionar Enter al final para continuar la lista",
+            &mut history,
+        )
+        .expect("Markdown paste should be handled by the block editor");
+
+        assert_eq!(doc.blocks.len(), 7);
+        assert_eq!(doc.blocks[0].id, id);
+        assert!(matches!(
+            doc.blocks[0].kind,
+            BlockKind::Heading { level: 1, .. }
+        ));
+        assert_eq!(doc.blocks[0].plain_text(), "Checklist de lectura");
+        assert!(matches!(doc.blocks[2].kind, BlockKind::Quote { .. }));
+        assert_eq!(
+            doc.blocks[2].plain_text(),
+            "Nota rápida para probar bloques y formato."
+        );
+        for (block, text) in doc.blocks[4..].iter().zip([
+            "Leer arquitectura del proyecto",
+            "Probar selección de texto y pasarla a negrita",
+            "Presionar Enter al final para continuar la lista",
+        ]) {
+            assert!(matches!(
+                block.kind,
+                BlockKind::Checklist { checked: false, .. }
+            ));
+            assert_eq!(block.plain_text(), text);
+        }
+        assert_eq!(focus, doc.blocks[6].id);
+        assert_eq!(cursor, doc.blocks[6].plain_text().len());
+        let pasted = doc.clone();
+        let next = doc.split_block(focus, cursor).unwrap();
+        assert!(matches!(
+            doc.get(next).unwrap().kind,
+            BlockKind::Checklist { checked: false, .. }
+        ));
+        assert_eq!(history.undo(pasted), Some(before));
+    }
+
+    #[test]
+    fn markdown_paste_preserves_surrounding_marks_and_leaves_literal_fields_alone() {
+        let mut doc = BlockDocument::from_markdown("**á**🍃*é*\n```js\n// example\n```");
+        let id = doc.blocks[0].id;
+        let code = doc.blocks[1].clone();
+        let before = doc.clone();
+        let mut history = DocumentHistory::default();
+        assert_eq!(paste_markdown_blocks(&mut doc, id, 2..6, "plain text", &mut history), None);
+        assert_eq!(paste_markdown_blocks(&mut doc, code.id, 0..0, "# Literal", &mut history), None);
+        assert_eq!(doc, before);
+        assert!(!history.can_undo());
+
+        paste_markdown_blocks(&mut doc, id, 2..6, "- [x] Done", &mut history).unwrap();
+        assert_eq!(doc.blocks[0].id, id);
+        assert_eq!(doc.blocks[3], code);
+        assert!(matches!(doc.blocks[1].kind, BlockKind::Checklist { checked: true, .. }));
+        assert_eq!(doc.blocks[0].plain_text(), "á");
+        assert_eq!(doc.blocks[2].plain_text(), "é");
+        assert!(doc.blocks[0].runs().unwrap()[0].marks.bold);
+        assert!(doc.blocks[2].runs().unwrap()[0].marks.italic);
+        assert_eq!(history.undo(doc), Some(before));
+    }
 
     #[test]
     fn normalized_markdown_cannot_route_run_to_another_fence() {
