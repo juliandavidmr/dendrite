@@ -11,7 +11,9 @@ use gpui_component::{
 use notes_ai::{
     FastModeSupport, cli_fast_mode_support, cloud_fast_mode_support, ollama_fast_mode_support,
 };
-use notes_domain::{CloudProviderKind, DesktopCli, ProviderConfig, TaskCategory};
+use notes_domain::{
+    AiRoutingConfig, CloudProviderKind, DesktopCli, ProviderConfig, TaskCategory,
+};
 
 use super::{Editor, InputEntity, field, report, theme};
 
@@ -69,6 +71,15 @@ const REASONING_EFFORTS: [(ReasoningEffort, &str); 4] = [
 ];
 
 impl ReasoningEffort {
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+
     fn from_label(label: &str) -> Self {
         REASONING_EFFORTS
             .iter()
@@ -282,6 +293,69 @@ fn fast_mode_status_text(
         }
         FastModeSupport::Unsupported(reason) => format!("Fast mode not applied: {reason}."),
     })
+}
+
+/// Compact `model · tool · reasoning` label for the sidebar footer, derived from
+/// the persisted routing config so it stays correct before settings are opened.
+pub(super) fn routing_status_text(config: &AiRoutingConfig) -> String {
+    let provider = config
+        .default_provider
+        .as_ref()
+        .or_else(|| config.routes.values().next());
+    let Some(provider) = provider else {
+        return "— · Fallback · Reasoning Default".into();
+    };
+    format!(
+        "{} · {} · Reasoning {}",
+        provider_model(provider),
+        provider_label(provider_kind(provider)),
+        provider_reasoning(provider).short_label(),
+    )
+}
+
+fn provider_kind(config: &ProviderConfig) -> Kind {
+    match config {
+        ProviderConfig::CloudByok { kind, .. } => Kind::Cloud(*kind),
+        ProviderConfig::Ollama { .. } => Kind::Ollama,
+        ProviderConfig::DesktopCli { cli, .. } => Kind::Cli(*cli),
+    }
+}
+
+fn provider_label(kind: Kind) -> &'static str {
+    PROVIDERS
+        .iter()
+        .find(|(candidate, _)| *candidate == kind)
+        .map_or("Fallback", |(_, label)| *label)
+}
+
+fn provider_model(config: &ProviderConfig) -> String {
+    let model = match config {
+        ProviderConfig::CloudByok { model, .. } => model,
+        ProviderConfig::Ollama { model, .. } => model,
+        ProviderConfig::DesktopCli { model, .. } => {
+            let trimmed = model.as_deref().unwrap_or_default().trim();
+            return if trimmed.is_empty() {
+                "default".into()
+            } else {
+                trimmed.to_owned()
+            };
+        }
+    };
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        "—".into()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn provider_reasoning(config: &ProviderConfig) -> ReasoningEffort {
+    match config {
+        ProviderConfig::DesktopCli { cli, extra_args, .. } => {
+            ReasoningEffort::from_extra_args(*cli, extra_args)
+        }
+        _ => ReasoningEffort::Default,
+    }
 }
 
 pub(super) struct Settings {
@@ -1132,6 +1206,47 @@ fn labeled_select(label: &'static str, select: &Entity<Dropdown>) -> gpui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_status_text_reports_model_tool_and_reasoning() {
+        let mut config = AiRoutingConfig::default();
+        assert_eq!(
+            routing_status_text(&config),
+            "— · Fallback · Reasoning Default"
+        );
+
+        config.default_provider = Some(ProviderConfig::DesktopCli {
+            cli: DesktopCli::Codex,
+            model: Some("gpt-6.2-sol".into()),
+            extra_args: ReasoningEffort::High.to_extra_args(DesktopCli::Codex),
+        });
+        assert_eq!(
+            routing_status_text(&config),
+            "gpt-6.2-sol · Codex CLI · Reasoning High"
+        );
+
+        config.default_provider = Some(ProviderConfig::DesktopCli {
+            cli: DesktopCli::Claude,
+            model: None,
+            extra_args: Vec::new(),
+        });
+        assert_eq!(
+            routing_status_text(&config),
+            "default · Claude CLI · Reasoning Default"
+        );
+
+        config.default_provider = Some(ProviderConfig::CloudByok {
+            kind: CloudProviderKind::OpenAi,
+            endpoint: "https://api.openai.com/v1".into(),
+            model: "  gpt-6.2-sol  ".into(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            inline_api_key: None,
+        });
+        assert_eq!(
+            routing_status_text(&config),
+            "gpt-6.2-sol · OpenAI · Reasoning Default"
+        );
+    }
 
     #[test]
     fn reasoning_effort_round_trips_for_codex_and_grok() {

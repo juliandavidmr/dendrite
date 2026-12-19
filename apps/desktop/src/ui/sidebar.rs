@@ -12,7 +12,7 @@ use gpui_component::{
 };
 use notes_domain::{Folder, FolderId, MAX_FOLDER_DEPTH, NoteId};
 
-use super::{Editor, context_menu::ContextMenuTarget, icons, theme};
+use super::{Editor, context_menu::ContextMenuTarget, icons, settings, theme};
 use crate::app_state::NoteHeader;
 
 const MAX_VISUAL_INDENT_LEVEL: usize = 8;
@@ -293,6 +293,9 @@ impl Editor {
             Some(FolderDraftMode::Rename { .. }) => Some("Rename folder".to_owned()),
             None => None,
         };
+
+        let routing_status = settings::routing_status_text(&self.state.settings);
+        let fast_mode = self.state.settings.fast_mode;
 
         div()
             .h_full()
@@ -646,6 +649,32 @@ impl Editor {
                                         .child(self.status.clone()),
                                 )
                             })
+                            // Active routing summary: model · tool · reasoning (+ fast mode bolt)
+                            .child(
+                                div()
+                                    .id("sidebar-routing-status")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_1p5()
+                                    .text_size(px(11.))
+                                    .text_color(theme::ink_muted())
+                                    .when(fast_mode, |row| {
+                                        row.child(icons::icon_sized(
+                                            icons::ZAP,
+                                            12.0,
+                                            theme::ink_secondary(),
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(routing_status),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex()

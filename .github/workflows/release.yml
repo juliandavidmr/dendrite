@@ -2,7 +2,6 @@ name: Release
 
 on:
   push:
-    branches: [main, master]
     tags:
       - "v*"
   workflow_dispatch:
@@ -16,77 +15,10 @@ permissions:
   contents: read
 
 jobs:
-  release-plz-release:
-    name: Release-plz release
-    if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: read
-    outputs:
-      releases_created: ${{ steps.release-plz.outputs.releases_created }}
-      tag: ${{ steps.extract-tag.outputs.tag }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install 1.96.0 --profile minimal
-          rustup default 1.96.0
-      - name: Run release-plz release
-        id: release-plz
-        uses: release-plz/action@v0.5
-        with:
-          command: release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Extract released tag
-        id: extract-tag
-        shell: bash
-        env:
-          RELEASES_JSON: ${{ steps.release-plz.outputs.releases }}
-        run: |
-          tag="$(jq -r '.[0].tag // empty' <<< "${RELEASES_JSON:-[]}")"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-
-  release-plz-pr:
-    name: Release-plz PR
-    needs: [release-plz-release]
-    if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-    concurrency:
-      group: release-plz-${{ github.ref }}
-      cancel-in-progress: false
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install 1.96.0 --profile minimal
-          rustup default 1.96.0
-      - name: Run release-plz release-pr
-        uses: release-plz/action@v0.5
-        with:
-          command: release-pr
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
   resolve-target:
     name: Resolve packaging target
-    needs: [release-plz-release]
-    if: ${{ always() && (needs.release-plz-release.result == 'success' || needs.release-plz-release.result == 'skipped') }}
     runs-on: ubuntu-latest
     outputs:
-      should_package: ${{ steps.resolve.outputs.should_package }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       git_ref: ${{ steps.resolve.outputs.git_ref }}
     steps:
@@ -98,23 +30,14 @@ jobs:
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
-          RELEASES_CREATED: ${{ needs.release-plz-release.outputs.releases_created }}
-          RELEASE_PLZ_TAG: ${{ needs.release-plz-release.outputs.tag }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          should_package=false
           release_tag=""
           git_ref=""
-          if [[ "$RELEASES_CREATED" == "true" && -n "$RELEASE_PLZ_TAG" ]]; then
-            should_package=true
-            release_tag="$RELEASE_PLZ_TAG"
-            git_ref="refs/tags/$RELEASE_PLZ_TAG"
-          elif [[ "$EVENT_NAME" == "push" && "$REF" == refs/tags/v* ]]; then
-            should_package=true
+          if [[ "$EVENT_NAME" == "push" && "$REF" == refs/tags/v* ]]; then
             release_tag="$REF_NAME"
             git_ref="$REF"
           elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            should_package=true
             if [[ -n "$INPUT_TAG" ]]; then
               release_tag="$INPUT_TAG"
               git_ref="refs/tags/$INPUT_TAG"
@@ -123,7 +46,6 @@ jobs:
             fi
           fi
           {
-            echo "should_package=${should_package}"
             echo "release_tag=${release_tag}"
             echo "git_ref=${git_ref}"
           } >> "$GITHUB_OUTPUT"
@@ -131,7 +53,6 @@ jobs:
   package:
     name: Package (${{ matrix.name }})
     needs: [resolve-target]
-    if: ${{ needs.resolve-target.outputs.should_package == 'true' }}
     permissions:
       contents: read
     strategy:

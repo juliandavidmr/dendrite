@@ -40,13 +40,11 @@ cargo run --locked --release -p notes-storage --example fts5_search
 
 ## Releases & Packaging
 
-Dendrite uses automated SemVer releases driven by Conventional Commits (`release-plz.toml` and `.github/workflows/release.yml`):
+Dendrite uses manual SemVer releases via `.github/workflows/release.yml`:
 
-1. Pushing Conventional Commits to `master` or `main` opens or updates a Release PR that bumps the workspace version and updates `CHANGELOG.md`.
-2. Merging the Release PR creates a `vX.Y.Z` tag and a draft GitHub Release, builds native installers across macOS (Apple Silicon and Intel `.dmg`), Windows (`.exe` NSIS and `.msi`), and Linux (`.deb` and `.AppImage`), attaches `SHA256SUMS.txt`, and publishes the release.
-3. Manual `v*` tag pushes and `workflow_dispatch` runs (with an optional existing tag for publishing, or empty for a packaging dry run) are also supported.
-
-One-time GitHub repository setup: enable **Settings -> Actions -> General -> Workflow permissions -> Allow GitHub Actions to create and approve pull requests**.
+1. Bump `[workspace.package] version` in `Cargo.toml` (and run `cargo update --workspace` so `Cargo.lock` stays in sync), commit, and push to `master`.
+2. Push a version tag (`git tag v0.1.0 && git push origin v0.1.0`) or create a GitHub Release with a `v*` tag. The workflow builds native installers across macOS (Apple Silicon and Intel `.dmg`), Windows (`.exe` NSIS and `.msi`), and Linux (`.deb` and `.AppImage`), attaches `SHA256SUMS.txt`, and publishes the release.
+3. `workflow_dispatch` is also supported: pass an existing `tag` to rebuild and attach installers to that release, or leave `tag` empty for a packaging dry run without publishing.
 
 When launched without a CLI database path, the installed desktop app stores its SQLite database in the OS data directory (and creates the directory automatically):
 

@@ -26,6 +26,7 @@ pub const CORNER_UP_LEFT: &str = "icons/corner-up-left.svg";
 pub const AI_ORBIT_OUTER: &str = "icons/ai-orbit-outer.svg";
 pub const AI_ORBIT_INNER: &str = "icons/ai-orbit-inner.svg";
 pub const AI_BLOOM: &str = "icons/ai-bloom.svg";
+pub const ZAP: &str = "icons/zap.svg";
 
 const PANEL_LEFT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>"#;
 const SEND_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>"#;
@@ -52,6 +53,8 @@ const AI_ORBIT_OUTER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" wi
 const AI_ORBIT_INNER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"><ellipse cx="12" cy="12" rx="8.6" ry="4.6" transform="rotate(-28 12 12)"/></svg>"#;
 const AI_BLOOM_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="0.6" stroke-linejoin="round"><path d="M12 2.2C12.8 8.3 15.7 11.2 21.8 12C15.7 12.8 12.8 15.7 12 21.8C11.2 15.7 8.3 12.8 2.2 12C8.3 11.2 11.2 8.3 12 2.2Z"/></svg>"#;
 
+const ZAP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>"#;
+
 const ALL_PATHS: &[&str] = &[
     PANEL_LEFT,
     SEND,
@@ -77,6 +80,7 @@ const ALL_PATHS: &[&str] = &[
     AI_ORBIT_OUTER,
     AI_ORBIT_INNER,
     AI_BLOOM,
+    ZAP,
 ];
 
 pub struct Assets;
@@ -108,6 +112,7 @@ impl AssetSource for Assets {
             AI_ORBIT_OUTER => Some(AI_ORBIT_OUTER_SVG),
             AI_ORBIT_INNER => Some(AI_ORBIT_INNER_SVG),
             AI_BLOOM => Some(AI_BLOOM_SVG),
+            ZAP => Some(ZAP_SVG),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
