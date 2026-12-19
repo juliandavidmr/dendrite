@@ -1,21 +1,31 @@
 # Dendrite
 
-**A local-first notebook that turns your notes into interactive tools.** Write in Markdown, work with calculations, link ideas, and create views from your notes—without leaving your writing behind.
+**Notes that think with you.** Dendrite reads what you write, understands the context, and acts on it: it does the math, answers your questions in place, and turns plain text into live tools. It runs on the AI you already use: Claude, Codex, AGY, OpenCode, and more.
 
-## Screenshot
+Write a recipe and get a dough calculator. Write a budget and get a runway simulator. Write a question and see the answer next to it. Often, you don't even have to ask.
 
-<!-- Add a screenshot here, for example: ![Dendrite desktop app](docs/screenshot.png) -->
+![Dendrite desktop app: a pizza recipe note with live calculations and an AI-built dough calculator](docs/screenshot.png)
+
+*Write plain notes. Ask in one sentence. Get a live calculator wired back to your text.*
+
+## Why Dendrite
+
+- **Proactive, not prompted.** Dendrite analyzes each note as you write and suggests what would help: a total, a breakdown, a chart, a simulator. Questions like *"How much flour do I need?"* get answered inline.
+- **Context-aware.** It reads numbers, units, percentages, and prose like *"3 items at $45 each with 15% off"*, and keeps every result in sync when the note changes.
+- **Your AI, your tools.** Plug in the CLI you already have installed and signed in (Claude, Codex, AGY, OpenCode, Grok) or use an API key for OpenAI, Anthropic, Gemini, or a local Ollama model. You don't need a new account.
+- **Notes become tools.** One sentence turns a note into a table, chart, checklist, or simulator. Sliders write back to your text, so the note stays the single source of truth.
+- **Yours, on your machine.** Notes live in a local SQLite database, export to plain Markdown, and sync between devices only through encrypted bundles you move yourself.
 
 ## Features
 
-1. **Local-first notes** — Keep your notes in a local SQLite database and export them as plain Markdown.
-2. **Inline calculations** — See calculations alongside your writing as you work.
-3. **Linked notes** — Use `@` to find and reference another note.
-4. **Interactive views** — Ask Dendrite to create a table, chart, checklist, or summary from a note.
-5. **Live numeric controls** — Adjust a named number in your note and see linked views update.
-6. **What-if scenarios** — Preview numeric changes before deciding whether to commit them.
-7. **Manual code blocks** — Run supported JavaScript and, with explicit opt-in, Bash blocks when you choose.
-8. **Encrypted file sync** — Transfer encrypted bundles between devices and merge them manually.
+1. **Inline answers** — Results appear next to the line that asks for them, whether it's a formula like `total / 2 =`, a list, or a question in plain words.
+2. **Proactive suggestions** — Dendrite proposes useful views for each note without being asked.
+3. **Interactive views** — Ask for a table, chart, checklist, grouped list, or simulator in one sentence. Pin the ones you want to keep.
+4. **Live controls** — Nudge any named number with **−** / **+**, or drag a slider, and every linked result updates.
+5. **What-if scenarios** — Preview a change across the whole note, then **Apply** or **Discard** it.
+6. **Linked notes** — Type `@` to reference another note and use its content in views.
+7. **Runnable code blocks** — Run JavaScript in a sandbox, or Bash if you opt in. Nothing runs unless you click **Run**.
+8. **Local-first and portable** — Data stays in SQLite on your machine, exports as Markdown, and syncs through encrypted files.
 
 ## Examples
 

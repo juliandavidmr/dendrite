@@ -1674,11 +1674,24 @@ pub(crate) fn preview_from_markdown(markdown: &str) -> String {
         .unwrap_or_default()
 }
 
+/// A computed number as a reader sees it: rounded to 2 decimals (4 below 1, so small
+/// quantities like 0.0035 keep their meaning), trailing zeros dropped. `891.79548156956`
+/// shows as `891.8`; integers stay integers.
+pub fn display_number(value: f64) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let decimals = if value.abs() >= 1.0 { 2 } else { 4 };
+    let text = format!("{value:.decimals$}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" { "0".into() } else { text.into() }
+}
+
 pub fn scalar(value: &EvalValue) -> String {
     match value {
         EvalValue::Null => "—".into(),
         EvalValue::Bool(value) => value.to_string(),
-        EvalValue::Number(value) => value.to_string(),
+        EvalValue::Number(value) => display_number(*value),
         EvalValue::Text(value) => value.clone(),
         EvalValue::List(items) => items.iter().map(scalar).collect::<Vec<_>>().join(", "),
         EvalValue::Record(fields) => fields
@@ -1969,5 +1982,21 @@ mod live_regressions {
                 .controls_state
                 .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod display_number_tests {
+    use super::display_number;
+
+    #[test]
+    fn view_numbers_round_instead_of_showing_float_noise() {
+        assert_eq!(display_number(891.79548156956), "891.8");
+        assert_eq!(display_number(579.6670630202141), "579.67");
+        assert_eq!(display_number(1500.0), "1500");
+        assert_eq!(display_number(0.1 + 0.2), "0.3");
+        assert_eq!(display_number(0.0035), "0.0035");
+        assert_eq!(display_number(-0.00001), "0");
+        assert_eq!(display_number(-12.345), "-12.35");
     }
 }

@@ -15,7 +15,7 @@ use notes_domain::{ButtonAction, ChartKind, ControlValue, LayoutDirection};
 use notes_eval::{ControlInput, EvaluatedView};
 
 use super::{Editor, InputEntity, Job, field, icons, inline, live, report, theme};
-use crate::app_state::scalar;
+use crate::app_state::{display_number, scalar};
 
 type Dropdown = SelectState<SearchableVec<SharedString>>;
 
@@ -1013,7 +1013,7 @@ impl Editor {
                                         div()
                                             .font_medium()
                                             .text_color(theme::ink())
-                                            .child(value.to_string()),
+                                            .child(display_number(value)),
                                     )
                             })),
                     )
@@ -1243,7 +1243,7 @@ impl Editor {
                                     div()
                                         .text_xs()
                                         .text_color(theme::ink_muted())
-                                        .child(value.to_string()),
+                                        .child(display_number(value)),
                                 )
                                 .into_any_element()
                         } else {
