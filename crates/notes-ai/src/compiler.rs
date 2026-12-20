@@ -329,7 +329,7 @@ fn trace_exchange(task: TaskCategory, input: &Value, response: &str) {
             let shape = typed
                 .as_ref()
                 .ok()
-                .map(|typed| known_shape(&value, &serde_json::to_value(typed).unwrap_or_default()));
+                .map(|typed| shape_mismatch(&value, &serde_json::to_value(typed).unwrap_or_default(), "$".into()));
             format!(
                 "JSON ok; as ProactiveAnalysis: {:?}; known_shape: {shape:?}\n",
                 typed.err()
