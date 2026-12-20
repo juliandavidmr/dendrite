@@ -147,3 +147,32 @@ impl SqliteNoteStore {
             .optional()?)
     }
 }
+
+impl SqliteNoteStore {
+    /// Caches text recognized in an asset (`text_json` is the engine's result, opaque here).
+    /// Recognition is deterministic per bytes, so the content hash is the cache key.
+    pub fn put_asset_text(
+        &mut self,
+        hash: &str,
+        engine: &str,
+        text_json: &str,
+    ) -> Result<(), StoreError> {
+        self.0.execute(
+            "INSERT INTO asset_text (hash, engine, text_json, created_at_ms)
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM assets WHERE hash = ?1)
+             ON CONFLICT(hash) DO UPDATE SET engine = excluded.engine,
+                 text_json = excluded.text_json, created_at_ms = excluded.created_at_ms",
+            params![hash, engine, text_json, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// `(engine, text_json)` cached for an asset.
+    pub fn asset_text(&self, hash: &str) -> Result<Option<(String, String)>, StoreError> {
+        Ok(self
+            .0
+            .prepare_cached("SELECT engine, text_json FROM asset_text WHERE hash = ?1")?
+            .query_row([hash], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?)
+    }
+}

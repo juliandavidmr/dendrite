@@ -1,8 +1,8 @@
 mod assets;
 mod context;
-mod schema;
 mod portability;
 mod replication;
+mod schema;
 mod search;
 
 use std::{
@@ -194,7 +194,6 @@ pub trait NoteStore {
         self.create_note(title, &markdown)
     }
     fn backup_database(&self, dest_path: &Path) -> Result<(), StoreError>;
-
 
     /// A live (not trashed) note.
     fn get(&self, id: NoteId) -> Result<Option<Note>, StoreError> {

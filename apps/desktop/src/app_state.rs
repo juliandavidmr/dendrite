@@ -1262,6 +1262,19 @@ Flour per serving: 125
         Ok(self.store.get_asset(hash)?)
     }
 
+    /// Text recognized earlier in an image, if cached.
+    pub fn image_text(&self, hash: &str) -> Result<Option<notes_ocr::ImageText>> {
+        let Some((_, json)) = self.store.asset_text(hash)? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str(&json).ok())
+    }
+
+    pub fn save_image_text(&mut self, hash: &str, text: &notes_ocr::ImageText) -> Result<()> {
+        let json = serde_json::to_string(text)?;
+        Ok(self.store.put_asset_text(hash, &text.engine, &json)?)
+    }
+
     /// Obsidian-compatible Markdown for a note: note links become `[[Title]]` wikilinks and
     /// blocks are separated so lists, quotes and tables don't swallow the next line.
     pub fn portable_markdown(&self, id: NoteId) -> Result<String> {

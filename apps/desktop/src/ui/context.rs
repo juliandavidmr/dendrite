@@ -1014,11 +1014,11 @@ impl Editor {
         let Some(note_id) = self.state.note.as_ref().map(|n| n.id) else {
             return;
         };
-        if self.suggest_job.is_some() || self.context_pending(note_id) {
+        if self.suggest_job.is_some() || self.ai_context_pending(note_id) {
             // A queued job reads the sidecar when it starts and re-checks when it ends.
             return;
         }
-        let sidecar = self.context_sidecar();
+        let sidecar = self.ai_sidecar();
         if sidecar.is_none() {
             return;
         }

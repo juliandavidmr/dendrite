@@ -1271,6 +1271,7 @@ impl Editor {
         }
         self.schedule_save(window, cx);
         self.schedule_drift(window, cx);
+        self.schedule_image_text(window, cx);
         self.schedule_proactive_suggest(window, cx);
         cx.notify();
     }

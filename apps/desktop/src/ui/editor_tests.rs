@@ -665,6 +665,64 @@ fn pasting_an_image_stores_the_original_bytes_and_inserts_an_image_block(cx: &mu
     assert_eq!(texts(&editor, cx), ["Doc", "above"]);
 }
 
+struct FakeOcr;
+
+impl notes_ocr::OcrEngine for FakeOcr {
+    fn id(&self) -> &'static str {
+        "fake"
+    }
+
+    fn recognize(&self, _: &[u8]) -> Result<notes_ocr::ImageText, notes_ocr::OcrError> {
+        Ok(notes_ocr::ImageText::new(
+            "fake",
+            vec![notes_ocr::TextRegion {
+                text: "Vena porta".into(),
+                bbox: [0.6, 0.4, 0.2, 0.1],
+                confidence: 0.95,
+            }],
+        ))
+    }
+}
+
+#[gpui::test]
+fn text_recognized_in_a_pasted_image_reaches_the_ai_context(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Doc\n"]);
+    editor.update_in(cx, |editor, window, cx| {
+        editor.image_text.engine = Some(std::sync::Arc::new(FakeOcr));
+        let anchor = editor.blocks.doc.blocks.last().map(|b| b.id);
+        editor.insert_images(
+            vec![(PNG_1X1.to_vec(), "lámina".into())],
+            anchor,
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    editor.read_with(cx, |editor, _| {
+        let note_id = editor.state.note.as_ref().unwrap().id;
+        assert!(!editor.ai_context_pending(note_id));
+        let sidecar = editor.ai_sidecar().expect("image text in the sidecar");
+        let image = &sidecar["images"][0];
+        assert_eq!(image["text"], "Vena porta");
+        assert_eq!(image["alt"], "lámina");
+        assert_eq!(image["line"], 1);
+        assert_eq!(image["regions"][0]["box"][0], 0.6);
+        // Cached by content hash, so the next session reads it without recognizing again.
+        let BlockKind::Image { asset, .. } = &editor.blocks.doc.blocks[1].kind else {
+            panic!("expected the image block");
+        };
+        assert_eq!(
+            editor
+                .state
+                .image_text(asset)
+                .unwrap()
+                .unwrap()
+                .plain_text(),
+            "Vena porta"
+        );
+    });
+}
+
 #[gpui::test]
 fn image_resize_commits_one_undoable_width_change(cx: &mut TestAppContext) {
     let (editor, cx, _) = setup(cx, &["# Doc\n"]);

@@ -63,3 +63,43 @@ fn assets_survive_reopening_the_database() {
     assert_eq!(reopened.get_asset(&hash).unwrap().unwrap().bytes, original);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn caches_recognized_text_per_asset() {
+    let mut store = SqliteNoteStore::open(":memory:").unwrap();
+    let hash = store.put_asset(&png(b"labels")).unwrap().hash;
+    assert_eq!(store.asset_text(&hash).unwrap(), None);
+    store
+        .put_asset_text(&hash, "tesseract", "{\"a\":1}")
+        .unwrap();
+    store.put_asset_text(&hash, "vision", "{\"a\":2}").unwrap();
+    assert_eq!(
+        store.asset_text(&hash).unwrap(),
+        Some(("vision".into(), "{\"a\":2}".into()))
+    );
+    // Text for an image that is not stored is ignored rather than orphaned.
+    let unknown = "f".repeat(64);
+    store.put_asset_text(&unknown, "vision", "{}").unwrap();
+    assert_eq!(store.asset_text(&unknown).unwrap(), None);
+}
+
+#[test]
+fn databases_created_before_the_text_cache_gain_it_on_open() {
+    let dir = std::env::temp_dir().join(format!("dendrite-asset-text-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("notes.db");
+    let _ = std::fs::remove_file(&path);
+    let hash = SqliteNoteStore::open(&path)
+        .unwrap()
+        .put_asset(&png(b"old"))
+        .unwrap()
+        .hash;
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE asset_text")
+        .unwrap();
+    let mut reopened = SqliteNoteStore::open(&path).unwrap();
+    reopened.put_asset_text(&hash, "vision", "{}").unwrap();
+    assert!(reopened.asset_text(&hash).unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -12,6 +12,7 @@ mod editor_tests;
 mod error_text;
 pub mod icons;
 mod image_block;
+mod image_text;
 mod inline;
 mod lens_origin;
 mod live;
@@ -195,6 +196,8 @@ pub struct Editor {
     picker: provider_picker::PickerState,
     /// Local-tool context engine: entities, facts, claims, tool badges and the bell.
     context: context::ContextState,
+    /// Text recognized in the open note's images (AI context).
+    image_text: image_text::ImageTextState,
     /// Horizontal padding of the writing surface, derived from the available width.
     content_pad_x: f32,
     /// Focus target for the editor itself (block-selection mode, no note open).
@@ -379,6 +382,7 @@ impl Editor {
             trash_open: false,
             picker: Default::default(),
             context: Default::default(),
+            image_text: Default::default(),
             content_pad_x: EDITOR_PAD_X,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -503,6 +507,7 @@ impl Editor {
         });
         self.syncing_split = false;
         self.schedule_drift(window, cx);
+        self.schedule_image_text(window, cx);
         self.schedule_proactive_suggest(window, cx);
         cx.notify();
     }
@@ -659,7 +664,7 @@ impl Editor {
                         && job_content_matches(editor.state.note.as_ref(), note_id, &note_markdown)
                         // Tool facts for this note are on their way: analyzing now would
                         // answer without them. The fetch re-schedules analysis when done.
-                        && !editor.context_pending(note_id);
+                        && !editor.ai_context_pending(note_id);
                     if matches {
                         editor.suggest_busy = true;
                     } else {
@@ -676,7 +681,7 @@ impl Editor {
             let (linked_candidates, linked_texts, note_context) = this
                 .update_in(cx, |editor, _, _| {
                     let (candidates, texts) = editor.state.linked_candidates_with_texts();
-                    (candidates, texts, editor.context_sidecar())
+                    (candidates, texts, editor.ai_sidecar())
                 })
                 .unwrap_or_default();
             let context_fp = sidecar_fingerprint(note_context.as_ref());
@@ -791,6 +796,7 @@ impl Editor {
             });
             self.mention_selected = 0;
             self.schedule_drift(window, cx);
+            self.schedule_image_text(window, cx);
             if !preserve_ai {
                 self.schedule_proactive_suggest(window, cx);
             }
@@ -923,7 +929,7 @@ impl Editor {
             }
         };
         let executor = cx.background_executor().clone();
-        let note_context = self.context_sidecar();
+        let note_context = self.ai_sidecar();
         self.job = Some(cx.spawn_in(window, async move |this, cx| {
             // Dropping this task (Cancel, a newer request, another note) kills the CLI run.
             let cancel = notes_ai::CancelToken::default();
