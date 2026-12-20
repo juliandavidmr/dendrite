@@ -14,7 +14,8 @@ use crate::{
 };
 
 const GRAPHQL_BATCH: usize = 30;
-const REST_LIMIT: usize = 12;
+/// Most REST requests in one fetch: the unauthenticated GitHub API allows 60 per hour.
+pub const REST_LIMIT: usize = 12;
 
 #[derive(Clone, Debug, Default)]
 pub struct FetchResult {
@@ -26,6 +27,9 @@ pub struct FetchResult {
     pub unavailable: Option<ToolId>,
     /// Keys no provider could resolve.
     pub unresolved: Vec<String>,
+    /// Keys not attempted this round (over [`REST_LIMIT`]): neither facts nor failures,
+    /// fetch them in a later round.
+    pub deferred: Vec<String>,
 }
 
 fn ready(tools: &[ToolInfo], id: ToolId) -> Option<&ToolInfo> {
@@ -63,6 +67,9 @@ pub fn fetch_pull_requests(
             continue;
         };
         let runs_before = result.runs.len();
+        if provider.id == manifest::GITHUB_PR_REST {
+            result.deferred = pending.iter().skip(REST_LIMIT).map(PrRef::key).collect();
+        }
         let resolved = match provider.id.as_str() {
             manifest::GITHUB_PR_GH => {
                 run_graphql(exec, path, provider, &pending, now_ms, &mut result.runs)
@@ -81,7 +88,11 @@ pub fn fetch_pull_requests(
             break;
         }
     }
-    result.unresolved = pending.iter().map(PrRef::key).collect();
+    result.unresolved = pending
+        .iter()
+        .map(PrRef::key)
+        .filter(|k| !result.deferred.contains(k))
+        .collect();
     result
 }
 
@@ -104,6 +115,7 @@ pub fn fetch_github(
         result.releases = more.releases;
         result.runs.extend(more.runs);
         result.unresolved.extend(more.unresolved);
+        result.deferred.extend(more.deferred);
         result.unavailable = result.unavailable.or(more.unavailable);
     }
     result
@@ -139,6 +151,13 @@ pub fn fetch_releases(
             continue;
         };
         let runs_before = result.runs.len();
+        if provider.id == manifest::GITHUB_PR_REST {
+            result.deferred = pending
+                .iter()
+                .skip(REST_LIMIT)
+                .map(ReleaseRef::key)
+                .collect();
+        }
         let resolved = match provider.id.as_str() {
             manifest::GITHUB_PR_GH => {
                 release_graphql(exec, path, provider, &pending, now_ms, &mut result.runs)
@@ -157,7 +176,11 @@ pub fn fetch_releases(
             break;
         }
     }
-    result.unresolved = pending.iter().map(ReleaseRef::key).collect();
+    result.unresolved = pending
+        .iter()
+        .map(ReleaseRef::key)
+        .filter(|k| !result.deferred.contains(k))
+        .collect();
     result
 }
 
@@ -520,6 +543,26 @@ mod tests {
         assert_eq!(curl.unavailable, Some(ToolId::Gh));
         assert_eq!(curl.releases[0].source, manifest::GITHUB_PR_REST);
         assert_eq!(curl.releases[0].url, "h");
+    }
+
+    #[test]
+    fn rest_defers_what_exceeds_its_per_round_limit() {
+        let prs: Vec<PrRef> = (1..=REST_LIMIT as u64 + 3)
+            .map(|number| PrRef {
+                repo: "a/b".into(),
+                number,
+            })
+            .collect();
+        let r = fetch_pull_requests(
+            &FakeExec::default(),
+            &[tool(ToolId::Gh, ToolStatus::Missing), ready(ToolId::Curl)],
+            &builtin_providers(),
+            &prs,
+            7,
+        );
+        assert_eq!(r.deferred.len(), 3);
+        assert_eq!(r.deferred[0], format!("gh-pr:a/b#{}", REST_LIMIT + 1));
+        assert_eq!(r.unresolved.len(), REST_LIMIT, "attempted and failed");
     }
 
     #[test]

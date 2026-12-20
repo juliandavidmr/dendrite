@@ -13,7 +13,7 @@ use std::{
 use gpui::{ClipboardItem, Context, Task, Window};
 use notes_context::{
     BlockText, Claim, ClaimPredicate, EntityKind, EntityRef, Exec, Notification,
-    NotificationCenter, NotificationKind, PrFacts, PrRef, ProviderManifest, ReleaseFacts,
+    NotificationCenter, NotificationKind, PrFacts, PrRef, PrState, ProviderManifest, ReleaseFacts,
     ReleaseRef, StackCheck, StackInfo, SystemExec, ToolId, ToolInfo, ToolRun, ToolStatus,
     check_stack_order, compute_stacks, detect_claims, detect_tools, fetch_github,
     infer_default_repo, now_ms, recognize,
@@ -24,6 +24,14 @@ use super::Editor;
 
 const RUNS_PER_NOTE: usize = 40;
 const FETCH_DEBOUNCE: Duration = Duration::from_millis(700);
+/// Soonest the automatic refresh fires again, however short the TTL.
+const MIN_REFRESH_DELAY: Duration = Duration::from_secs(15);
+/// Facts this close to expiry ride along with a refresh that is happening anyway, so
+/// entities fetched at different times converge on one round instead of one timer each.
+const COALESCE_MS: i64 = 60_000;
+/// REST requests per hour the automatic refresh may spend for the open note. The
+/// unauthenticated GitHub API allows 60, shared with everything else on this machine.
+const REST_HOURLY_BUDGET: i64 = 40;
 const REDETECT_AFTER: Duration = Duration::from_secs(20);
 const SNOOZE_MS: i64 = 24 * 60 * 60 * 1000;
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -104,11 +112,17 @@ pub(super) struct ContextState {
     pub runs: HashMap<NoteId, Vec<ToolRun>>,
     pub note: Option<NoteContext>,
     fetch_job: Option<Task<()>>,
+    /// Timer that re-fetches the open note's facts when the oldest one expires.
+    refresh_job: Option<Task<()>>,
     pub fetching: bool,
     /// Preferred tool that was unavailable on the last fetch.
     pub unavailable: Option<ToolId>,
     /// Keys the last fetch could not resolve (shown as `?`).
     pub unresolved: HashSet<String>,
+    /// When the current `unresolved` set was last attempted (ms), to pace retries.
+    unresolved_at: i64,
+    /// Keys the last fetch did not get to (REST per-round limit): fetched next round.
+    pub deferred: HashSet<String>,
     pub notifications: NotificationCenter,
     pub bell_open: bool,
     pub tools_card: ToolsCard,
@@ -333,6 +347,7 @@ impl Editor {
                 .facts
                 .retain(|_, (f, _)| f.source == notes_context::manifest::GITHUB_PR_GH);
             self.context.unresolved.clear();
+            self.context.deferred.clear();
             self.schedule_context_fetch(window, cx, true);
         } else {
             self.schedule_context_fetch(window, cx, false);
@@ -421,6 +436,81 @@ impl Editor {
         if stale && any_needed_unready {
             self.detect_tools(window, cx);
         }
+        // Background ticks are skipped while the window is inactive: catch up now.
+        self.schedule_context_fetch(window, cx, false);
+    }
+
+    /// When the open note's facts next go stale, in ms from now. Merged PRs are final and
+    /// never wake the timer on their own.
+    pub(super) fn next_refresh_in_ms(&self) -> Option<i64> {
+        let ctx = self.context.note.as_ref()?;
+        if self.context.paused.contains(&ctx.note_id) {
+            return None;
+        }
+        let now = now_ms();
+        let expiries = ctx.entities.iter().filter_map(|e| match &e.kind {
+            EntityKind::GithubPr(_) => self
+                .context
+                .facts
+                .get(&e.key)
+                .filter(|(f, _)| f.state != PrState::Merged)
+                .map(|(f, at)| at + self.fact_ttl_ms(&f.source)),
+            EntityKind::GithubRelease(_) => self
+                .context
+                .releases
+                .get(&e.key)
+                .map(|(f, at)| at + self.fact_ttl_ms(&f.source)),
+        });
+        // Unreadable entities are retried once per TTL of the provider in use.
+        let retry = ctx
+            .entities
+            .iter()
+            .any(|e| self.context.unresolved.contains(&e.key))
+            .then(|| self.context.unresolved_at + self.retry_ttl_ms());
+        // Entities the REST limit pushed out of the last round: next round, right away.
+        let deferred = ctx
+            .entities
+            .iter()
+            .any(|e| self.context.deferred.contains(&e.key))
+            .then_some(now);
+        expiries
+            .chain(retry)
+            .chain(deferred)
+            .map(|at| (at - now).max(0))
+            .min()
+    }
+
+    /// Arms (or re-arms) the timer that refreshes the open note's facts when they expire, so
+    /// PR and release states stay current without editing the note.
+    fn arm_context_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(delay_ms) = self.next_refresh_in_ms() else {
+            self.context.refresh_job = None;
+            return;
+        };
+        let note_id = self.context.note.as_ref().map(|c| c.note_id);
+        let delay = Duration::from_millis(delay_ms as u64).max(MIN_REFRESH_DELAY);
+        let executor = cx.background_executor().clone();
+        self.context.refresh_job = Some(cx.spawn_in(window, async move |this, cx| {
+            executor.timer(delay).await;
+            let _ = this.update_in(cx, |editor, window, cx| {
+                editor.context.refresh_job = None;
+                if editor.context.note.as_ref().map(|c| c.note_id) != note_id {
+                    return;
+                }
+                if !window.is_window_active() {
+                    // `on_window_activated` refreshes when the user comes back.
+                    return;
+                }
+                let retry_due =
+                    now_ms() - editor.context.unresolved_at >= editor.retry_ttl_ms() - COALESCE_MS;
+                if retry_due && let Some(ctx) = editor.context.note.as_ref() {
+                    for e in &ctx.entities {
+                        editor.context.unresolved.remove(&e.key);
+                    }
+                }
+                editor.schedule_context_fetch(window, cx, false);
+            });
+        }));
     }
 
     /// Recomputes entities and claims when the document changed; called every render, so it
@@ -504,6 +594,7 @@ impl Editor {
         });
         if note_changed {
             self.context.unresolved.clear();
+            self.context.deferred.clear();
             self.context.last_order.clear();
         }
         self.recompute_derived(false);
@@ -575,13 +666,63 @@ impl Editor {
         }
     }
 
-    fn ttl_ms(&self) -> i64 {
-        notes_context::manifest::find(
-            &self.context.manifests,
-            notes_context::manifest::GITHUB_PR_GH,
-        )
-        .map_or(300, |m| m.ttl_secs) as i64
+    fn provider_ttl_ms(&self, id: &str, default_secs: u64) -> i64 {
+        notes_context::manifest::find(&self.context.manifests, id)
+            .map_or(default_secs, |m| m.ttl_secs) as i64
             * 1000
+    }
+
+    /// TTL of facts fetched through `gh`.
+    pub(super) fn ttl_ms(&self) -> i64 {
+        self.provider_ttl_ms(notes_context::manifest::GITHUB_PR_GH, 300)
+    }
+
+    /// How long a fact from provider `source` stays fresh. REST facts use their provider's
+    /// TTL, stretched so refreshing every REST-backed entity of the open note stays within
+    /// [`REST_HOURLY_BUDGET`] requests per hour (40 PRs → hourly, not every 10 minutes).
+    pub(super) fn fact_ttl_ms(&self, source: &str) -> i64 {
+        use notes_context::manifest::GITHUB_PR_REST;
+        if source != GITHUB_PR_REST {
+            return self.ttl_ms();
+        }
+        let gh_missing = self.context.unavailable.is_some();
+        let count = self.context.note.as_ref().map_or(1, |ctx| {
+            ctx.entities
+                .iter()
+                .filter(|e| {
+                    let source = self
+                        .context
+                        .facts
+                        .get(&e.key)
+                        .map(|(f, _)| f.source.as_str())
+                        .or_else(|| {
+                            self.context
+                                .releases
+                                .get(&e.key)
+                                .map(|(f, _)| f.source.as_str())
+                        });
+                    // Without gh, entities with no facts yet will also go through REST.
+                    source.map_or(gh_missing, |s| s == GITHUB_PR_REST)
+                })
+                .count()
+        });
+        let budget = count.max(1) as i64 * 3_600_000 / REST_HOURLY_BUDGET;
+        self.provider_ttl_ms(GITHUB_PR_REST, 600).max(budget)
+    }
+
+    /// A fact fetched at `at` is stale, or close enough to it that it joins this round:
+    /// everything due within [`COALESCE_MS`] refreshes together.
+    pub(super) fn is_due(&self, source: &str, at: i64, now: i64) -> bool {
+        now - at >= self.fact_ttl_ms(source) - COALESCE_MS
+    }
+
+    /// Retry interval for entities that could not be read, by the provider in use.
+    fn retry_ttl_ms(&self) -> i64 {
+        if self.context.unavailable.is_some() {
+            self.fact_ttl_ms(notes_context::manifest::GITHUB_PR_REST)
+        } else {
+            self.ttl_ms()
+        }
     }
 
     /// Fetches facts for entities that are missing or older than their TTL.
@@ -600,7 +741,7 @@ impl Editor {
             return;
         }
         let now = now_ms();
-        let ttl = self.ttl_ms();
+        let stale = |source: &str, at: i64| self.is_due(source, at, now);
         let prs: Vec<PrRef> = ctx
             .pr_refs()
             .into_iter()
@@ -610,7 +751,7 @@ impl Editor {
                         .context
                         .facts
                         .get(&pr.key())
-                        .is_none_or(|(_, at)| now - at >= ttl)
+                        .is_none_or(|(f, at)| stale(&f.source, *at))
             })
             .filter(|pr| force || !self.context.unresolved.contains(&pr.key()))
             .collect();
@@ -623,11 +764,12 @@ impl Editor {
                         .context
                         .releases
                         .get(&r.key())
-                        .is_none_or(|(_, at)| now - at >= ttl)
+                        .is_none_or(|(f, at)| stale(&f.source, *at))
             })
             .filter(|r| force || !self.context.unresolved.contains(&r.key()))
             .collect();
         if prs.is_empty() && releases.is_empty() {
+            self.arm_context_refresh(window, cx);
             return;
         }
         let note_id = ctx.note_id;
@@ -648,6 +790,7 @@ impl Editor {
                 editor.context.fetching = false;
                 editor.apply_fetch(note_id, result);
                 editor.refresh_analysis_for_context(window, cx);
+                editor.arm_context_refresh(window, cx);
                 cx.notify();
             });
         }));
@@ -689,7 +832,19 @@ impl Editor {
             runs.drain(..excess);
         }
         self.context.unavailable = result.unavailable;
+        if !result.unresolved.is_empty() {
+            self.context.unresolved_at = now;
+        }
         self.context.unresolved.extend(result.unresolved);
+        for key in result
+            .facts
+            .iter()
+            .map(PrFacts::key)
+            .chain(result.releases.iter().map(ReleaseFacts::key))
+        {
+            self.context.deferred.remove(&key);
+        }
+        self.context.deferred.extend(result.deferred);
         for (key, from, to, title) in changed_states {
             let mut n = Notification::new(
                 format!("pr-state:{key}"),
@@ -736,7 +891,13 @@ impl Editor {
                 && !self.context.releases.contains_key(&e.key)
                 && !self.context.unresolved.contains(&e.key)
         });
-        missing && (self.context.fetching || self.context.exec.is_none() && !cfg!(test))
+        let deferred = ctx
+            .entities
+            .iter()
+            .any(|e| self.context.deferred.contains(&e.key));
+        // Deferred entities arrive over the next rounds: wait for all of them rather than
+        // analyzing once per round.
+        deferred || missing && (self.context.fetching || self.context.exec.is_none() && !cfg!(test))
     }
 
     /// Re-runs the proactive analysis when the tool facts it would see differ from the ones
@@ -900,6 +1061,7 @@ impl Editor {
     pub(super) fn refresh_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context.fetch_job = None;
         self.context.unresolved.clear();
+        self.context.deferred.clear();
         self.schedule_context_fetch(window, cx, true);
     }
 

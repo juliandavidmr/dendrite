@@ -127,8 +127,9 @@ impl Editor {
     /// `?` when the entity could not be read, `…` while it is being fetched.
     fn push_missing_pill(&self, key: &str, index: usize, what: &str, pills: &mut Vec<AnyElement>) {
         let unresolved = self.context.unresolved.contains(key);
+        let deferred = self.context.deferred.contains(key);
         let missing_tool = self.context.unavailable;
-        if unresolved || (missing_tool.is_some() && !self.context.fetching) {
+        if !deferred && (unresolved || (missing_tool.is_some() && !self.context.fetching)) {
             let hint = match missing_tool {
                 Some(tool) => format!(
                     "Install and sign in to {} to see this {what}'s state",
@@ -148,7 +149,7 @@ impl Editor {
                 .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
                 .into_any_element(),
             );
-        } else if self.context.fetching || self.context.exec.is_none() {
+        } else if deferred || self.context.fetching || self.context.exec.is_none() {
             pills.push(
                 pill(
                     ("ctx-loading", index),

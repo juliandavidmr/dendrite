@@ -1002,3 +1002,82 @@ fn dragging_out_of_the_edited_block_switches_to_block_selection(cx: &mut TestApp
     assert_eq!(selected, 2);
     assert!(!editing, "the input lets go so keys act on the blocks");
 }
+
+#[gpui::test]
+fn context_refresh_wakes_when_the_oldest_open_fact_expires(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(cx, &["# Status\nRepo: a/b\n- #1 open\n- #2 merged"]);
+    editor.update_in(cx, |editor, window, cx| {
+        editor.context.note = None;
+        editor.sync_context(window, cx);
+        assert_eq!(
+            editor.next_refresh_in_ms(),
+            None,
+            "no facts yet: nothing to refresh"
+        );
+
+        let ttl = editor.ttl_ms();
+        let now = notes_context::now_ms();
+        let open = stack_pr(1, "main", "f1");
+        let mut merged = stack_pr(2, "f1", "f2");
+        merged.state = notes_context::PrState::Merged;
+        // The merged PR is older, but it is final: only the open one sets the timer.
+        editor
+            .context
+            .facts
+            .insert(merged.key(), (merged, now - ttl));
+        editor
+            .context
+            .facts
+            .insert(open.key(), (open, now - ttl / 2));
+        let next = editor.next_refresh_in_ms().unwrap();
+        assert!(
+            (ttl / 2 - 1000..=ttl / 2).contains(&next),
+            "{next} vs ttl {ttl}"
+        );
+
+        let note_id = editor.context.note.as_ref().unwrap().note_id;
+        editor.context.paused.insert(note_id);
+        assert_eq!(
+            editor.next_refresh_in_ms(),
+            None,
+            "paused notes never refresh"
+        );
+    });
+}
+
+#[gpui::test]
+fn rest_refresh_stays_within_the_hourly_budget_and_due_facts_coalesce(cx: &mut TestAppContext) {
+    let items: String = (1..=40).map(|n| format!("- #{n}\n")).collect();
+    let (editor, cx, _) = setup(cx, &[&format!("# Train\nRepo: a/b\n{items}")]);
+    editor.update_in(cx, |editor, window, cx| {
+        editor.context.note = None;
+        editor.sync_context(window, cx);
+        let rest = notes_context::manifest::GITHUB_PR_REST;
+        let now = notes_context::now_ms();
+
+        // A couple of REST-backed PRs keep the provider's own TTL (600 s)...
+        for n in 1..=2 {
+            let mut pr = stack_pr(n, "main", &format!("f{n}"));
+            pr.source = rest.into();
+            editor.context.facts.insert(pr.key(), (pr, now));
+        }
+        assert_eq!(editor.fact_ttl_ms(rest), 600_000);
+        // ...forty of them would need 240 requests an hour at that pace: stretch to hourly.
+        for n in 3..=40 {
+            let mut pr = stack_pr(n, "main", &format!("f{n}"));
+            pr.source = rest.into();
+            editor.context.facts.insert(pr.key(), (pr, now));
+        }
+        assert_eq!(editor.fact_ttl_ms(rest), 3_600_000);
+        assert_eq!(
+            editor.fact_ttl_ms("github_pr"),
+            editor.ttl_ms(),
+            "gh is not budgeted"
+        );
+
+        // Due within a minute of the TTL: refreshed with the round that is happening anyway.
+        let ttl = editor.ttl_ms();
+        assert!(editor.is_due("github_pr", now - ttl + 30_000, now));
+        assert!(!editor.is_due("github_pr", now - ttl + 120_000, now));
+    });
+}
