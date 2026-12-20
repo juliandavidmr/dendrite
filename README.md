@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/icon.png" alt="Dendrite icon" width="128" height="128">
+
 # Dendrite
 
 **Notes that think with you.**
