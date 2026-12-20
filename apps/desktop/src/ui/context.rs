@@ -13,9 +13,10 @@ use std::{
 use gpui::{ClipboardItem, Context, Task, Window};
 use notes_context::{
     BlockText, Claim, ClaimPredicate, EntityKind, EntityRef, Exec, Notification,
-    NotificationCenter, NotificationKind, PrFacts, PrRef, ProviderManifest, StackCheck, StackInfo,
-    SystemExec, ToolId, ToolInfo, ToolRun, ToolStatus, check_stack_order, compute_stacks,
-    detect_claims, detect_tools, fetch_pull_requests, infer_default_repo, now_ms, recognize,
+    NotificationCenter, NotificationKind, PrFacts, PrRef, ProviderManifest, ReleaseFacts,
+    ReleaseRef, StackCheck, StackInfo, SystemExec, ToolId, ToolInfo, ToolRun, ToolStatus,
+    check_stack_order, compute_stacks, detect_claims, detect_tools, fetch_github,
+    infer_default_repo, now_ms, recognize,
 };
 use notes_domain::{Block, BlockId, BlockKind, NoteId};
 
@@ -51,8 +52,19 @@ impl NoteContext {
     pub fn pr_refs(&self) -> Vec<PrRef> {
         self.entities
             .iter()
-            .map(|e| match &e.kind {
-                EntityKind::GithubPr(pr) => pr.clone(),
+            .filter_map(|e| match &e.kind {
+                EntityKind::GithubPr(pr) => Some(pr.clone()),
+                EntityKind::GithubRelease(_) => None,
+            })
+            .collect()
+    }
+
+    pub fn release_refs(&self) -> Vec<ReleaseRef> {
+        self.entities
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EntityKind::GithubRelease(release) => Some(release.clone()),
+                EntityKind::GithubPr(_) => None,
             })
             .collect()
     }
@@ -87,6 +99,8 @@ pub(super) struct ContextState {
     detect_job: Option<Task<()>>,
     /// entity key → (facts, fetched at ms).
     pub facts: HashMap<String, (PrFacts, i64)>,
+    /// release entity key → (facts, fetched at ms).
+    pub releases: HashMap<String, (ReleaseFacts, i64)>,
     pub runs: HashMap<NoteId, Vec<ToolRun>>,
     pub note: Option<NoteContext>,
     fetch_job: Option<Task<()>>,
@@ -433,8 +447,14 @@ impl Editor {
             .is_none_or(|c| c.note_id != note_id);
         let default_repo = infer_default_repo(&texts);
         let entities = recognize(&texts, default_repo.as_deref());
-        let claims = detect_claims(&texts, &entities);
-        let missing: Vec<String> = entities
+        // Claims are about PR lists (stack order); release links never take part.
+        let pr_entities: Vec<EntityRef> = entities
+            .iter()
+            .filter(|e| matches!(e.kind, EntityKind::GithubPr(_)))
+            .cloned()
+            .collect();
+        let claims = detect_claims(&texts, &pr_entities);
+        let missing: Vec<String> = pr_entities
             .iter()
             .map(|e| e.key.clone())
             .filter(|k| !self.context.facts.contains_key(k))
@@ -444,6 +464,19 @@ impl Editor {
         {
             for (facts, at) in cached {
                 self.context.facts.insert(facts.key(), (facts, at));
+            }
+        }
+        let missing_releases: Vec<String> = entities
+            .iter()
+            .filter(|e| matches!(e.kind, EntityKind::GithubRelease(_)))
+            .map(|e| e.key.clone())
+            .filter(|k| !self.context.releases.contains_key(k))
+            .collect();
+        if !missing_releases.is_empty()
+            && let Ok(cached) = self.state.load_release_facts(&missing_releases)
+        {
+            for (facts, at) in cached {
+                self.context.releases.insert(facts.key(), (facts, at));
             }
         }
         if !entities.is_empty() {
@@ -581,7 +614,20 @@ impl Editor {
             })
             .filter(|pr| force || !self.context.unresolved.contains(&pr.key()))
             .collect();
-        if prs.is_empty() {
+        let releases: Vec<ReleaseRef> = ctx
+            .release_refs()
+            .into_iter()
+            .filter(|r| {
+                force
+                    || self
+                        .context
+                        .releases
+                        .get(&r.key())
+                        .is_none_or(|(_, at)| now - at >= ttl)
+            })
+            .filter(|r| force || !self.context.unresolved.contains(&r.key()))
+            .collect();
+        if prs.is_empty() && releases.is_empty() {
             return;
         }
         let note_id = ctx.note_id;
@@ -594,13 +640,14 @@ impl Editor {
             let result = executor
                 .spawn(async move {
                     let exec: &dyn Exec = exec.as_ref();
-                    fetch_pull_requests(exec, &tools, &manifests, &prs, now_ms())
+                    fetch_github(exec, &tools, &manifests, &prs, &releases, now_ms())
                 })
                 .await;
-            let _ = this.update_in(cx, |editor, _, cx| {
+            let _ = this.update_in(cx, |editor, window, cx| {
                 editor.context.fetch_job = None;
                 editor.context.fetching = false;
                 editor.apply_fetch(note_id, result);
+                editor.refresh_analysis_for_context(window, cx);
                 cx.notify();
             });
         }));
@@ -625,6 +672,14 @@ impl Editor {
             self.context.facts.insert(key, (facts.clone(), now));
         }
         if let Err(error) = self.state.save_pr_facts(&result.facts, now) {
+            self.status.set_error(format!("Context cache: {error}"));
+        }
+        for release in &result.releases {
+            self.context
+                .releases
+                .insert(release.key(), (release.clone(), now));
+        }
+        if let Err(error) = self.state.save_release_facts(&result.releases, now) {
             self.status.set_error(format!("Context cache: {error}"));
         }
         let runs = self.context.runs.entry(note_id).or_default();
@@ -667,6 +722,55 @@ impl Editor {
         }
     }
 
+    /// Facts for `note_id` are being fetched (or tools are still being detected) while some
+    /// of its entities have none yet.
+    pub(super) fn context_pending(&self, note_id: NoteId) -> bool {
+        let Some(ctx) = self.context.note.as_ref().filter(|c| c.note_id == note_id) else {
+            return false;
+        };
+        if self.context.paused.contains(&note_id) {
+            return false;
+        }
+        let missing = ctx.entities.iter().any(|e| {
+            !self.context.facts.contains_key(&e.key)
+                && !self.context.releases.contains_key(&e.key)
+                && !self.context.unresolved.contains(&e.key)
+        });
+        missing && (self.context.fetching || self.context.exec.is_none() && !cfg!(test))
+    }
+
+    /// Re-runs the proactive analysis when the tool facts it would see differ from the ones
+    /// the installed analysis saw (e.g. gh answered after the AI had already run).
+    pub(super) fn refresh_analysis_for_context(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(note_id) = self.state.note.as_ref().map(|n| n.id) else {
+            return;
+        };
+        if self.suggest_job.is_some() || self.context_pending(note_id) {
+            // A queued job reads the sidecar when it starts and re-checks when it ends.
+            return;
+        }
+        let sidecar = self.context_sidecar();
+        if sidecar.is_none() {
+            return;
+        }
+        let fp = super::sidecar_fingerprint(sidecar.as_ref());
+        if self.analysis_context == Some((note_id, fp)) {
+            return;
+        }
+        if self
+            .last_suggested
+            .as_ref()
+            .is_some_and(|(id, _)| *id == note_id)
+        {
+            self.last_suggested = None;
+        }
+        self.schedule_proactive_suggest(window, cx);
+    }
+
     /// Model-facing summary of entities, facts and claims for the open note.
     pub(super) fn context_sidecar(&self) -> Option<serde_json::Value> {
         let ctx = self.context.note.as_ref()?;
@@ -686,9 +790,20 @@ impl Editor {
             .get(&ctx.note_id)
             .cloned()
             .unwrap_or_default();
+        let releases: HashMap<String, ReleaseFacts> = ctx
+            .entities
+            .iter()
+            .filter_map(|e| {
+                self.context
+                    .releases
+                    .get(&e.key)
+                    .map(|(f, _)| (e.key.clone(), f.clone()))
+            })
+            .collect();
         notes_context::sidecar::build_sidecar(
             &ctx.entities,
             &facts,
+            &releases,
             &ctx.stacks,
             &ctx.claims,
             &decisions,

@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 use crate::{
-    entity::PrRef,
+    entity::{PrRef, ReleaseRef},
     exec::{Exec, display_command},
-    github::{self, PrFacts},
+    github::{self, PrFacts, ReleaseFacts},
     manifest::{self, ProviderManifest},
     redact::redact,
     tools::{ToolId, ToolInfo},
@@ -19,6 +19,7 @@ const REST_LIMIT: usize = 12;
 #[derive(Clone, Debug, Default)]
 pub struct FetchResult {
     pub facts: Vec<PrFacts>,
+    pub releases: Vec<ReleaseFacts>,
     pub runs: Vec<ToolRun>,
     /// The preferred tool for these entities, when it was not ready (drives `?` pills and
     /// install suggestions).
@@ -82,6 +83,174 @@ pub fn fetch_pull_requests(
     }
     result.unresolved = pending.iter().map(PrRef::key).collect();
     result
+}
+
+/// Pull requests and releases in one pass; both go through the GitHub provider chain.
+pub fn fetch_github(
+    exec: &dyn Exec,
+    tools: &[ToolInfo],
+    manifests: &[ProviderManifest],
+    prs: &[PrRef],
+    releases: &[ReleaseRef],
+    now_ms: i64,
+) -> FetchResult {
+    let mut result = if prs.is_empty() {
+        FetchResult::default()
+    } else {
+        fetch_pull_requests(exec, tools, manifests, prs, now_ms)
+    };
+    if !releases.is_empty() {
+        let more = fetch_releases(exec, tools, manifests, releases, now_ms);
+        result.releases = more.releases;
+        result.runs.extend(more.runs);
+        result.unresolved.extend(more.unresolved);
+        result.unavailable = result.unavailable.or(more.unavailable);
+    }
+    result
+}
+
+/// Latest (or tagged) releases through the same chain as pull requests: `gh` GraphQL,
+/// then the public REST API through `curl`.
+pub fn fetch_releases(
+    exec: &dyn Exec,
+    tools: &[ToolInfo],
+    manifests: &[ProviderManifest],
+    releases: &[ReleaseRef],
+    now_ms: i64,
+) -> FetchResult {
+    let mut result = FetchResult::default();
+    let mut pending: Vec<ReleaseRef> = Vec::new();
+    for release in releases {
+        if !pending.contains(release) {
+            pending.push(release.clone());
+        }
+    }
+    let chain = manifest::chain_for(manifests, "github_pr");
+    if let Some(primary) = chain.first()
+        && ready(tools, primary.tool).is_none()
+    {
+        result.unavailable = Some(primary.tool);
+    }
+    for provider in chain {
+        if pending.is_empty() {
+            break;
+        }
+        let Some(path) = ready(tools, provider.tool).and_then(|t| t.path.as_deref()) else {
+            continue;
+        };
+        let runs_before = result.runs.len();
+        let resolved = match provider.id.as_str() {
+            manifest::GITHUB_PR_GH => {
+                release_graphql(exec, path, provider, &pending, now_ms, &mut result.runs)
+            }
+            manifest::GITHUB_PR_REST
+                if provider.allow_hosts.iter().any(|h| h == "api.github.com") =>
+            {
+                release_rest(exec, path, provider, &pending, now_ms, &mut result.runs)
+            }
+            _ => Vec::new(),
+        };
+        pending.retain(|r| !resolved.iter().any(|f| f.key() == r.key()));
+        let answered = !resolved.is_empty() || result.runs[runs_before..].iter().any(|r| r.ok);
+        result.releases.extend(resolved);
+        if answered {
+            break;
+        }
+    }
+    result.unresolved = pending.iter().map(ReleaseRef::key).collect();
+    result
+}
+
+fn release_graphql(
+    exec: &dyn Exec,
+    path: &std::path::Path,
+    provider: &ProviderManifest,
+    releases: &[ReleaseRef],
+    now_ms: i64,
+    runs: &mut Vec<ToolRun>,
+) -> Vec<ReleaseFacts> {
+    let mut facts = Vec::new();
+    for batch in releases.chunks(GRAPHQL_BATCH) {
+        let Some(args) = github::gh_release_args(batch) else {
+            continue;
+        };
+        let (parsed, error) = match exec.run(path, &args, Duration::from_secs(20)) {
+            Ok(out) => {
+                let parsed = github::parse_release_graphql(&out.stdout, batch);
+                let error = if out.timed_out {
+                    Some("timed out".to_owned())
+                } else if parsed.is_empty() {
+                    Some(
+                        first_line(&out.stderr)
+                            .unwrap_or("no data returned")
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
+                (parsed, error)
+            }
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        runs.push(ToolRun {
+            tool: provider.tool,
+            provider_id: provider.id.clone(),
+            purpose: "Read the latest release of a repository".into(),
+            command: format!(
+                "{} ({} release{})",
+                display_command("gh", &args),
+                batch.len(),
+                if batch.len() == 1 { "" } else { "s" }
+            ),
+            entity_keys: batch.iter().map(ReleaseRef::key).collect(),
+            at_ms: now_ms,
+            ok: error.is_none(),
+            error: error.map(|e| redact(&e)),
+        });
+        facts.extend(parsed);
+    }
+    facts
+}
+
+fn release_rest(
+    exec: &dyn Exec,
+    path: &std::path::Path,
+    provider: &ProviderManifest,
+    releases: &[ReleaseRef],
+    now_ms: i64,
+    runs: &mut Vec<ToolRun>,
+) -> Vec<ReleaseFacts> {
+    let mut facts = Vec::new();
+    for release in releases.iter().take(REST_LIMIT) {
+        let Some(args) = github::curl_release_args(release) else {
+            continue;
+        };
+        let (parsed, error) = match exec.run(path, &args, Duration::from_secs(10)) {
+            Ok(out) => {
+                let parsed = github::parse_release_rest(&out.stdout, release);
+                let error = parsed.is_none().then(|| {
+                    first_line(&out.stderr)
+                        .or_else(|| first_line(&out.stdout))
+                        .unwrap_or("request failed")
+                        .to_owned()
+                });
+                (parsed, error)
+            }
+            Err(error) => (None, Some(error.to_string())),
+        };
+        runs.push(ToolRun {
+            tool: provider.tool,
+            provider_id: provider.id.clone(),
+            purpose: "Read the latest public release via the GitHub REST API".into(),
+            command: display_command("curl", &args),
+            entity_keys: vec![release.key()],
+            at_ms: now_ms,
+            ok: error.is_none(),
+            error: error.map(|e| redact(&e)),
+        });
+        facts.extend(parsed);
+    }
+    facts
 }
 
 fn run_graphql(
@@ -308,6 +477,49 @@ mod tests {
                 .iter()
                 .all(|c| !c.starts_with("curl"))
         );
+    }
+
+    #[test]
+    fn fetches_releases_with_gh_and_falls_back_to_curl() {
+        let releases = [ReleaseRef {
+            repo: "a/b".into(),
+            tag: None,
+        }];
+        let mut exec = FakeExec::default();
+        exec.responses.insert(
+            "gh api graphql -f query=query{x0:repository".into(),
+            FakeExec::ok(
+                r#"{"data":{"x0":{"nameWithOwner":"a/b","r":{"tagName":"v2","name":"Two","url":"u","publishedAt":"2026-01-01T00:00:00Z","isPrerelease":false,"isDraft":false}}}}"#,
+            ),
+        );
+        exec.responses.insert(
+            "curl -sS --fail-with-body --max-time 8 --proto =https -H Accept: application/vnd.github+json -H User-Agent: dendrite-notes https://api.github.com/repos/a/b/releases/latest".into(),
+            FakeExec::ok(r#"{"tag_name":"v2","html_url":"h"}"#),
+        );
+        let gh = fetch_github(
+            &exec,
+            &[ready(ToolId::Gh), ready(ToolId::Curl)],
+            &builtin_providers(),
+            &[],
+            &releases,
+            7,
+        );
+        assert_eq!(gh.releases.len(), 1);
+        assert_eq!(gh.releases[0].tag_name, "v2");
+        assert_eq!(gh.releases[0].source, manifest::GITHUB_PR_GH);
+        assert!(gh.unresolved.is_empty() && gh.unavailable.is_none());
+
+        let curl = fetch_github(
+            &exec,
+            &[tool(ToolId::Gh, ToolStatus::Missing), ready(ToolId::Curl)],
+            &builtin_providers(),
+            &[],
+            &releases,
+            7,
+        );
+        assert_eq!(curl.unavailable, Some(ToolId::Gh));
+        assert_eq!(curl.releases[0].source, manifest::GITHUB_PR_REST);
+        assert_eq!(curl.releases[0].url, "h");
     }
 
     #[test]

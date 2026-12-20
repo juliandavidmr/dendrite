@@ -170,6 +170,9 @@ pub struct Editor {
     last_suggested: Option<(NoteId, String)>,
     /// Markdown the in-flight proactive job was scheduled for.
     suggest_source: Option<(NoteId, String)>,
+    /// Fingerprint of the context sidecar (tool facts) the installed analysis saw, so it is
+    /// redone when gh/curl facts arrive or change. `None` = unknown (e.g. loaded from cache).
+    analysis_context: Option<(NoteId, u64)>,
     /// Markdown the last Derived View drift revision was scheduled for.
     drift_source: Option<(NoteId, String)>,
     palette: Option<palette::PaletteState>,
@@ -347,6 +350,7 @@ impl Editor {
             suggest_busy: false,
             last_suggested: None,
             suggest_source: None,
+            analysis_context: None,
             drift_source: None,
             palette: None,
             palette_input,
@@ -463,6 +467,7 @@ impl Editor {
             .as_ref()
             .map(|note| (note.markdown.clone(), note.resolved_document()))
             .unwrap_or_else(|| (String::new(), notes_domain::BlockDocument::empty()));
+        self.analysis_context = None;
         if let Some(note_id) = self.state.note.as_ref().map(|note| note.id)
             && let Ok(Some(analysis)) = self.state.load_ai_cache(note_id, &text)
             && (!analysis.inline_calcs.is_empty() || !analysis.suggestions.is_empty())
@@ -626,7 +631,10 @@ impl Editor {
             let still_current = this
                 .update_in(cx, |editor, _, cx| {
                     let matches = editor.state.settings == settings
-                        && job_content_matches(editor.state.note.as_ref(), note_id, &note_markdown);
+                        && job_content_matches(editor.state.note.as_ref(), note_id, &note_markdown)
+                        // Tool facts for this note are on their way: analyzing now would
+                        // answer without them. The fetch re-schedules analysis when done.
+                        && !editor.context_pending(note_id);
                     if matches {
                         editor.suggest_busy = true;
                     } else {
@@ -646,6 +654,7 @@ impl Editor {
                     (candidates, texts, editor.context_sidecar())
                 })
                 .unwrap_or_default();
+            let context_fp = sidecar_fingerprint(note_context.as_ref());
             let result = executor
                 .spawn(async move {
                     run_job_with_candidates(
@@ -658,7 +667,7 @@ impl Editor {
                     )
                 })
                 .await;
-            let _ = this.update_in(cx, |editor, _, cx| {
+            let _ = this.update_in(cx, |editor, window, cx| {
                 editor.suggest_busy = false;
                 editor.suggest_job = None;
                 editor.suggest_source = None;
@@ -675,8 +684,11 @@ impl Editor {
                                         .save_ai_cache(note_id, &note_markdown, &analysis);
                             }
                             editor.remember_analysis(note_id, note_markdown, analysis);
+                            editor.analysis_context = Some((note_id, context_fp));
                             // Trivial edits made while the job ran: re-anchor the result.
                             editor.rebase_analysis_onto_current();
+                            // Facts that arrived while the job ran: analyze again with them.
+                            editor.refresh_analysis_for_context(window, cx);
                         }
                         Err(error) => {
                             editor.status.set_error(format!("AI: {error}"));
@@ -1663,6 +1675,14 @@ fn job_content_matches(note: Option<&Note>, note_id: NoteId, markdown: &str) -> 
     note.is_some_and(|note| {
         note.id == note_id && !ai_gate::is_meaningful_change(markdown, &note.markdown)
     })
+}
+
+/// Stable hash of the model-facing context sidecar (no timestamps inside).
+fn sidecar_fingerprint(sidecar: Option<&serde_json::Value>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    sidecar.map(ToString::to_string).hash(&mut hasher);
+    hasher.finish()
 }
 
 fn proactive_suggest_eligible(

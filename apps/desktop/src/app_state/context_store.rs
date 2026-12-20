@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use notes_context::{Notification, PrFacts, ProviderManifest};
+use notes_context::{Notification, PrFacts, ProviderManifest, ReleaseFacts};
 use notes_domain::NoteId;
 use notes_storage::{NoteStore, StoredFacts};
 
@@ -30,6 +30,37 @@ impl Desktop {
     }
 
     pub fn save_pr_facts(&mut self, facts: &[PrFacts], fetched_at_ms: i64) -> Result<()> {
+        let rows = facts
+            .iter()
+            .map(|f| {
+                Ok(StoredFacts {
+                    entity_key: f.key(),
+                    provider: f.source.clone(),
+                    facts_json: serde_json::to_string(f)?,
+                    fetched_at_ms,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.store.save_entity_facts(&rows)?;
+        Ok(())
+    }
+
+    /// Release facts share the `entity_facts` table with PRs; keys never collide
+    /// (`gh-release:` vs `gh-pr:`).
+    pub fn load_release_facts(&self, keys: &[String]) -> Result<Vec<(ReleaseFacts, i64)>> {
+        Ok(self
+            .store
+            .load_entity_facts(keys)?
+            .into_iter()
+            .filter_map(|row| {
+                serde_json::from_str(&row.facts_json)
+                    .ok()
+                    .map(|facts| (facts, row.fetched_at_ms))
+            })
+            .collect())
+    }
+
+    pub fn save_release_facts(&mut self, facts: &[ReleaseFacts], fetched_at_ms: i64) -> Result<()> {
         let rows = facts
             .iter()
             .map(|f| {

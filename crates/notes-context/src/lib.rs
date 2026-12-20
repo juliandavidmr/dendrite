@@ -19,10 +19,12 @@ pub mod tools;
 pub mod usage;
 
 pub use claims::{Claim, ClaimPredicate, ListItem, detect_claims};
-pub use engine::{FetchResult, fetch_pull_requests};
-pub use entity::{BlockText, EntityKind, EntityRef, PrRef, infer_default_repo, recognize};
+pub use engine::{FetchResult, fetch_github, fetch_pull_requests, fetch_releases};
+pub use entity::{
+    BlockText, EntityKind, EntityRef, PrRef, ReleaseRef, infer_default_repo, recognize,
+};
 pub use exec::{CmdOutput, Exec, SystemExec};
-pub use github::{CheckState, PrFacts, PrState};
+pub use github::{CheckState, PrFacts, PrState, ReleaseFacts};
 pub use manifest::{ProviderManifest, Tier, builtin_providers, merge_overrides};
 pub use notify::{Notification, NotificationCenter, NotificationKind};
 pub use stack::{StackCheck, StackDirection, StackInfo, check_stack_order, compute_stacks};

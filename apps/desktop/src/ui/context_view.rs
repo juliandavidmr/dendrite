@@ -10,8 +10,8 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use notes_context::{
-    CheckState, NotificationKind, PrFacts, PrState, ToolId, ToolStatus, ToolUsage, aggregate_usage,
-    format_age, now_ms,
+    CheckState, EntityKind, NotificationKind, PrFacts, PrState, ReleaseFacts, ToolId, ToolStatus,
+    ToolUsage, aggregate_usage, format_age, now_ms,
 };
 use notes_domain::{BlockId, TextColor};
 
@@ -76,9 +76,91 @@ fn facts_tooltip(f: &PrFacts, age: &str) -> String {
     lines.join("\n")
 }
 
+fn release_tooltip(r: &ReleaseFacts, age: &str) -> String {
+    let mut lines = Vec::new();
+    if r.found {
+        let title = if r.name.is_empty() || r.name == r.tag_name {
+            r.tag_name.clone()
+        } else {
+            format!("{} · {}", r.tag_name, r.name)
+        };
+        lines.push(format!("{} · {title}", r.repo));
+        if let Some(published) = r.published_ms() {
+            lines.push(format!("Published {}", format_age(published, now_ms())));
+        } else if r.is_draft {
+            lines.push("Draft (not published)".into());
+        }
+        if r.is_prerelease {
+            lines.push("Pre-release".into());
+        }
+    } else {
+        lines.push(match &r.requested_tag {
+            Some(tag) => format!("{} has no release tagged {tag}", r.repo),
+            None => format!("{} has no published release", r.repo),
+        });
+    }
+    lines.push(format!("via {} · {age}", r.source));
+    lines.join("\n")
+}
+
+/// Pill text and colors for a release: tag plus how long ago it shipped.
+fn release_pill(r: &ReleaseFacts, now: i64) -> (String, (Hsla, Hsla)) {
+    if !r.found {
+        return ("No releases".into(), tinted(TextColor::Gray));
+    }
+    let when = r
+        .published_ms()
+        .map(|at| format_age(at, now))
+        .unwrap_or_else(|| "draft".into());
+    let label = format!("{} · {when}", r.tag_name);
+    let colors = if r.is_prerelease || r.is_draft {
+        tinted(TextColor::Amber)
+    } else {
+        tinted(TextColor::Green)
+    };
+    (label, colors)
+}
+
 impl Editor {
     /// Pills shown at the right of a block: stack position and PR state for PR items, the
     /// claim chip on the sentence that stated the claim, and the reorder action.
+    /// `?` when the entity could not be read, `…` while it is being fetched.
+    fn push_missing_pill(&self, key: &str, index: usize, what: &str, pills: &mut Vec<AnyElement>) {
+        let unresolved = self.context.unresolved.contains(key);
+        let missing_tool = self.context.unavailable;
+        if unresolved || (missing_tool.is_some() && !self.context.fetching) {
+            let hint = match missing_tool {
+                Some(tool) => format!(
+                    "Install and sign in to {} to see this {what}'s state",
+                    tool.bin()
+                ),
+                None => {
+                    format!("Couldn't read this {what}. Private repo? Check that gh is signed in.")
+                }
+            };
+            pills.push(
+                pill(
+                    ("ctx-unknown", index),
+                    "?",
+                    theme::ink_muted(),
+                    theme::surface_subtle(),
+                )
+                .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                .into_any_element(),
+            );
+        } else if self.context.fetching || self.context.exec.is_none() {
+            pills.push(
+                pill(
+                    ("ctx-loading", index),
+                    "…",
+                    theme::ink_subtle(),
+                    theme::surface_subtle(),
+                )
+                .into_any_element(),
+            );
+        }
+    }
+
     pub(super) fn render_context_pills(
         &self,
         block_id: BlockId,
@@ -201,7 +283,23 @@ impl Editor {
             && !paused
         {
             let key = entity.key.clone();
-            match self.context.facts.get(&key) {
+            let is_release = matches!(entity.kind, EntityKind::GithubRelease(_));
+            match self.context.releases.get(&key).filter(|_| is_release) {
+                Some((release, at)) => {
+                    let tip = release_tooltip(release, &format_age(*at, now));
+                    let (label, (fg, bg)) = release_pill(release, now);
+                    pills.push(
+                        pill(("ctx-release", index), label, fg, bg)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .into_any_element(),
+                    );
+                }
+                None if is_release => {
+                    self.push_missing_pill(&key, index, "release", &mut pills);
+                }
+                None => {}
+            }
+            match self.context.facts.get(&key).filter(|_| !is_release) {
                 Some((facts, at)) => {
                     let age = format_age(*at, now);
                     let tip = facts_tooltip(facts, &age);
@@ -249,7 +347,8 @@ impl Editor {
                         (PrState::Merged, _) => Some(("Merged", tinted(TextColor::Purple))),
                         (PrState::Closed, _) => Some(("Closed", tinted(TextColor::Gray))),
                         (_, true) => Some(("Draft", tinted(TextColor::Gray))),
-                        _ => None,
+                        // Always say what gh found, even with no CI or review to report.
+                        _ => Some(("Open", tinted(TextColor::Green))),
                     };
                     if let Some((label, (fg, bg))) = state {
                         let tip = tip.clone();
@@ -305,42 +404,10 @@ impl Editor {
                         }
                     }
                 }
-                None => {
-                    let unresolved = self.context.unresolved.contains(&key);
-                    let missing_tool = self.context.unavailable;
-                    if unresolved || (missing_tool.is_some() && !self.context.fetching) {
-                        let hint = match (missing_tool, unresolved) {
-                            (Some(tool), _) => format!(
-                                "Install and sign in to {} to see this PR's state and stack",
-                                tool.bin()
-                            ),
-                            (None, _) => {
-                                "Couldn't read this PR. Private repo? Check that gh is signed in."
-                                    .into()
-                            }
-                        };
-                        pills.push(
-                            pill(
-                                ("ctx-unknown", index),
-                                "?",
-                                theme::ink_muted(),
-                                theme::surface_subtle(),
-                            )
-                            .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
-                            .into_any_element(),
-                        );
-                    } else if self.context.fetching || self.context.exec.is_none() {
-                        pills.push(
-                            pill(
-                                ("ctx-loading", index),
-                                "…",
-                                theme::ink_subtle(),
-                                theme::surface_subtle(),
-                            )
-                            .into_any_element(),
-                        );
-                    }
+                None if !is_release => {
+                    self.push_missing_pill(&key, index, "PR", &mut pills);
                 }
+                None => {}
             }
         }
 

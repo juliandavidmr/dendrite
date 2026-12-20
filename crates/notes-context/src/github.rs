@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::entity::{PrRef, valid_repo};
+use crate::entity::{PrRef, ReleaseRef, valid_repo, valid_tag};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -256,9 +256,285 @@ pub fn parse_rest(stdout: &str, pr: &PrRef) -> Option<PrFacts> {
     })
 }
 
+/// A repository's latest release (or a specific tag), as a local tool reported it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReleaseFacts {
+    pub repo: String,
+    /// The tag the note asked for; `None` = latest.
+    #[serde(default)]
+    pub requested_tag: Option<String>,
+    /// `false` when the repository resolved but has no (matching) release.
+    pub found: bool,
+    #[serde(default)]
+    pub tag_name: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    /// ISO 8601, when published.
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub is_prerelease: bool,
+    #[serde(default)]
+    pub is_draft: bool,
+    pub source: String,
+}
+
+impl ReleaseFacts {
+    pub fn reference(&self) -> ReleaseRef {
+        ReleaseRef {
+            repo: self.repo.clone(),
+            tag: self.requested_tag.clone(),
+        }
+    }
+
+    pub fn key(&self) -> String {
+        self.reference().key()
+    }
+
+    /// Milliseconds since the Unix epoch of `published_at`.
+    pub fn published_ms(&self) -> Option<i64> {
+        parse_iso8601_ms(self.published_at.as_deref()?)
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.fff]Z` (what GitHub returns) → epoch ms. Offsets other than `Z`
+/// are not produced by GitHub and are rejected.
+pub fn parse_iso8601_ms(text: &str) -> Option<i64> {
+    let text = text.trim().strip_suffix('Z')?;
+    let (date, time) = text.split_once('T')?;
+    let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let time = time.split('.').next()?;
+    let mut t = time.split(':').map(|p| p.parse::<i64>().ok());
+    let (hh, mm, ss) = (t.next()??, t.next()??, t.next()??);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days from civil (Howard Hinnant).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 86_400) + hh * 3600 + mm * 60 + ss) * 1000)
+}
+
+const RELEASE_FIELDS: &str = "tagName name url publishedAt isPrerelease isDraft";
+
+/// One GraphQL document for many release lookups. Repos and tags are validated before
+/// interpolation.
+pub fn release_graphql_query(releases: &[ReleaseRef]) -> Option<String> {
+    let valid: Vec<&ReleaseRef> = releases
+        .iter()
+        .filter(|r| valid_repo(&r.repo) && r.tag.as_deref().is_none_or(valid_tag))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let mut query = String::from("query{");
+    for (i, release) in valid.iter().enumerate() {
+        let (owner, name) = release.repo.split_once('/')?;
+        let field = match &release.tag {
+            Some(tag) => format!("release(tagName:\"{tag}\")"),
+            None => "latestRelease".into(),
+        };
+        query.push_str(&format!(
+            "x{i}:repository(owner:\"{owner}\",name:\"{name}\"){{nameWithOwner r:{field}{{{RELEASE_FIELDS}}}}}"
+        ));
+    }
+    query.push('}');
+    Some(query)
+}
+
+pub fn gh_release_args(releases: &[ReleaseRef]) -> Option<Vec<String>> {
+    Some(vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={}", release_graphql_query(releases)?),
+    ])
+}
+
+/// Field names of a release object in each API.
+#[derive(Clone, Copy)]
+struct ReleaseKeys {
+    tag: &'static str,
+    published: &'static str,
+    prerelease: &'static str,
+    draft: &'static str,
+    url: &'static str,
+}
+
+const GRAPHQL_KEYS: ReleaseKeys = ReleaseKeys {
+    tag: "tagName",
+    published: "publishedAt",
+    prerelease: "isPrerelease",
+    draft: "isDraft",
+    url: "url",
+};
+
+const REST_KEYS: ReleaseKeys = ReleaseKeys {
+    tag: "tag_name",
+    published: "published_at",
+    prerelease: "prerelease",
+    draft: "draft",
+    url: "html_url",
+};
+
+fn release_from_node(
+    release: &ReleaseRef,
+    node: Option<&Value>,
+    source: &str,
+    keys: &ReleaseKeys,
+) -> ReleaseFacts {
+    let ReleaseKeys {
+        tag: tag_key,
+        published: published_key,
+        prerelease: prerelease_key,
+        draft: draft_key,
+        url: url_key,
+    } = *keys;
+    let node = node.filter(|v| v.is_object());
+    ReleaseFacts {
+        repo: release.repo.clone(),
+        requested_tag: release.tag.clone(),
+        found: node.is_some(),
+        tag_name: node.and_then(|n| str_field(n, tag_key)).unwrap_or_default(),
+        name: node.and_then(|n| str_field(n, "name")).unwrap_or_default(),
+        url: node
+            .and_then(|n| str_field(n, url_key))
+            .unwrap_or_else(|| release.url()),
+        published_at: node.and_then(|n| str_field(n, published_key)),
+        is_prerelease: node
+            .and_then(|n| n.get(prerelease_key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        is_draft: node
+            .and_then(|n| n.get(draft_key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        source: source.into(),
+    }
+}
+
+/// Parses `gh api graphql` output for [`release_graphql_query`]. A repository that
+/// resolved without a release yields `found: false`; an unresolved repository is skipped.
+pub fn parse_release_graphql(stdout: &str, releases: &[ReleaseRef]) -> Vec<ReleaseFacts> {
+    let Ok(root) = serde_json::from_str::<Value>(stdout) else {
+        return Vec::new();
+    };
+    let Some(data) = root.get("data") else {
+        return Vec::new();
+    };
+    releases
+        .iter()
+        .filter(|r| valid_repo(&r.repo) && r.tag.as_deref().is_none_or(valid_tag))
+        .enumerate()
+        .filter_map(|(i, release)| {
+            let repo = data.get(format!("x{i}")).filter(|v| v.is_object())?;
+            Some(release_from_node(
+                release,
+                repo.get("r"),
+                crate::manifest::GITHUB_PR_GH,
+                &GRAPHQL_KEYS,
+            ))
+        })
+        .collect()
+}
+
+pub fn release_rest_url(release: &ReleaseRef) -> Option<String> {
+    if !valid_repo(&release.repo) {
+        return None;
+    }
+    Some(match &release.tag {
+        Some(tag) if valid_tag(tag) => format!(
+            "https://api.github.com/repos/{}/releases/tags/{tag}",
+            release.repo
+        ),
+        Some(_) => return None,
+        None => format!(
+            "https://api.github.com/repos/{}/releases/latest",
+            release.repo
+        ),
+    })
+}
+
+pub fn curl_release_args(release: &ReleaseRef) -> Option<Vec<String>> {
+    let mut args = curl_rest_args(&PrRef {
+        repo: release.repo.clone(),
+        number: 1,
+    })?;
+    *args.last_mut()? = release_rest_url(release)?;
+    Some(args)
+}
+
+/// REST answers 404 both for "no release" and "no repo": only a real release resolves.
+pub fn parse_release_rest(stdout: &str, release: &ReleaseRef) -> Option<ReleaseFacts> {
+    let node: Value = serde_json::from_str(stdout).ok()?;
+    node.get("tag_name")?.as_str()?;
+    Some(release_from_node(
+        release,
+        Some(&node),
+        crate::manifest::GITHUB_PR_REST,
+        &REST_KEYS,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rel(repo: &str, tag: Option<&str>) -> ReleaseRef {
+        ReleaseRef {
+            repo: repo.into(),
+            tag: tag.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn release_query_batches_and_parses_found_missing_and_unresolved() {
+        let refs = [rel("a/b", None), rel("c/d", Some("v1.0")), rel("e/f", None)];
+        let q = release_graphql_query(&refs).unwrap();
+        assert!(q.contains("x0:repository(owner:\"a\",name:\"b\"){nameWithOwner r:latestRelease{"));
+        assert!(q.contains(
+            "x1:repository(owner:\"c\",name:\"d\"){nameWithOwner r:release(tagName:\"v1.0\"){"
+        ));
+        assert!(release_graphql_query(&[rel("a/b", Some("v1\""))]).is_none());
+        let out = r#"{"data":{"x0":{"nameWithOwner":"a/b","r":{"tagName":"v0.2.0","name":"Second",
+            "url":"u","publishedAt":"2026-12-18T10:00:00Z","isPrerelease":false,"isDraft":false}},
+            "x1":{"nameWithOwner":"c/d","r":null},"x2":null}}"#;
+        let facts = parse_release_graphql(out, &refs);
+        assert_eq!(facts.len(), 2);
+        assert!(facts[0].found && facts[0].tag_name == "v0.2.0");
+        assert_eq!(facts[0].key(), "gh-release:a/b");
+        assert_eq!(facts[0].published_ms(), Some(1_797_588_000_000));
+        assert!(!facts[1].found);
+        assert_eq!(facts[1].key(), "gh-release:c/d@v1.0");
+    }
+
+    #[test]
+    fn release_rest_needs_a_tag_name() {
+        let r = rel("a/b", None);
+        let f = parse_release_rest(
+            r#"{"tag_name":"v1","name":"One","html_url":"h","prerelease":true,"draft":false,"published_at":"1970-01-02T00:00:00Z"}"#,
+            &r,
+        )
+        .unwrap();
+        assert!(f.found && f.is_prerelease && f.url == "h");
+        assert_eq!(f.published_ms(), Some(86_400_000));
+        assert!(parse_release_rest(r#"{"message":"Not Found"}"#, &r).is_none());
+        assert!(
+            curl_release_args(&r)
+                .unwrap()
+                .last()
+                .unwrap()
+                .ends_with("/repos/a/b/releases/latest")
+        );
+    }
 
     fn pr(repo: &str, number: u64) -> PrRef {
         PrRef {

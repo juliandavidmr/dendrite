@@ -25,16 +25,51 @@ impl PrRef {
     }
 }
 
+/// A repository's releases: the latest one, or a specific tag.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct ReleaseRef {
+    pub repo: String,
+    /// `None` = latest release.
+    #[serde(default)]
+    pub tag: Option<String>,
+}
+
+impl ReleaseRef {
+    pub fn key(&self) -> String {
+        let repo = self.repo.to_ascii_lowercase();
+        match &self.tag {
+            Some(tag) => format!("gh-release:{repo}@{tag}"),
+            None => format!("gh-release:{repo}"),
+        }
+    }
+
+    pub fn url(&self) -> String {
+        match &self.tag {
+            Some(tag) => format!("https://github.com/{}/releases/tag/{tag}", self.repo),
+            None => format!("https://github.com/{}/releases/latest", self.repo),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EntityKind {
     GithubPr(PrRef),
+    GithubRelease(ReleaseRef),
 }
 
 impl EntityKind {
     pub fn tag(&self) -> &'static str {
         match self {
             Self::GithubPr(_) => "github_pr",
+            Self::GithubRelease(_) => "github_release",
+        }
+    }
+
+    pub fn repo(&self) -> &str {
+        match self {
+            Self::GithubPr(pr) => &pr.repo,
+            Self::GithubRelease(release) => &release.repo,
         }
     }
 }
@@ -110,6 +145,55 @@ fn leading_number(text: &str) -> Option<(u64, usize)> {
     (number > 0).then_some((number, digits))
 }
 
+/// Release tags end up inside a GraphQL string and a REST path: safe characters only.
+pub fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 100
+        && !tag.starts_with('.')
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
+fn url_tail_segment(text: &str) -> &str {
+    let end = text
+        .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace() || c == ')')
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+/// `github.com/owner/repo/releases[/latest|/tag/v1]` anywhere in `text`.
+fn release_refs(text: &str, out: &mut Vec<ReleaseRef>) {
+    let mut rest = text;
+    while let Some(at) = rest.find("github.com/") {
+        let tail = &rest[at + "github.com/".len()..];
+        rest = tail;
+        let mut parts = tail.splitn(4, '/');
+        let (Some(owner), Some(name), Some(kind)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if url_tail_segment(kind) != "releases" {
+            continue;
+        }
+        let repo = format!("{owner}/{name}");
+        if !valid_repo(&repo) {
+            continue;
+        }
+        let after = if kind.len() == "releases".len() {
+            parts.next().unwrap_or("")
+        } else {
+            ""
+        };
+        let tag = after
+            .strip_prefix("tag/")
+            .map(url_tail_segment)
+            .filter(|t| valid_tag(t))
+            .map(str::to_owned);
+        out.push(ReleaseRef { repo, tag });
+    }
+}
+
 /// `github.com/owner/repo/pull/123` anywhere in `text`.
 fn url_refs(text: &str, out: &mut Vec<PrRef>) {
     let mut rest = text;
@@ -175,16 +259,25 @@ pub fn recognize(blocks: &[BlockText], default_repo: Option<&str>) -> Vec<Entity
         url_refs(&block.text, &mut refs);
         // URLs contain no `#N`, so scanning the same text twice cannot double count.
         hash_refs(&block.text, default_repo, &mut refs);
+        let mut releases = Vec::new();
+        release_refs(&block.text, &mut releases);
+        let kinds = refs
+            .into_iter()
+            .map(|pr| (pr.key(), EntityKind::GithubPr(pr)))
+            .chain(
+                releases
+                    .into_iter()
+                    .map(|r| (r.key(), EntityKind::GithubRelease(r))),
+            );
         let mut seen = Vec::new();
-        for pr in refs {
-            let key = pr.key();
+        for (key, kind) in kinds {
             if seen.contains(&key) {
                 continue;
             }
             seen.push(key.clone());
             entities.push(EntityRef {
                 key,
-                kind: EntityKind::GithubPr(pr),
+                kind,
                 block: index,
             });
         }
@@ -216,7 +309,9 @@ pub fn infer_default_repo(blocks: &[BlockText]) -> Option<String> {
     }
     let mut counts: HashMap<String, (String, usize)> = HashMap::new();
     for entity in recognize(blocks, None) {
-        let EntityKind::GithubPr(pr) = entity.kind;
+        let EntityKind::GithubPr(pr) = entity.kind else {
+            continue;
+        };
         counts
             .entry(pr.repo.to_ascii_lowercase())
             .or_insert_with(|| (pr.repo.clone(), 0))
@@ -281,6 +376,36 @@ mod tests {
         assert_eq!(infer_default_repo(&single).as_deref(), Some("acme/web"));
         let mixed = [BlockText::new("acme/web#2 acme/api#3")];
         assert_eq!(infer_default_repo(&mixed), None);
+    }
+
+    #[test]
+    fn recognizes_release_urls() {
+        let keys = |text: &str| -> Vec<String> {
+            recognize(&[BlockText::new(text)], None)
+                .into_iter()
+                .map(|e| e.key)
+                .collect()
+        };
+        assert_eq!(
+            keys("https://github.com/Acme/Api/releases"),
+            ["gh-release:acme/api"]
+        );
+        assert_eq!(
+            keys("see https://github.com/acme/api/releases/latest."),
+            ["gh-release:acme/api"]
+        );
+        assert_eq!(
+            keys("https://github.com/acme/api/releases/tag/v1.2.0-rc.1"),
+            ["gh-release:acme/api@v1.2.0-rc.1"]
+        );
+        assert_eq!(
+            keys("https://github.com/acme/api/releases/tag/v1\"){x}"),
+            ["gh-release:acme/api"]
+        );
+        assert!(keys("https://github.com/acme/api/releasesx").is_empty());
+        // Release links never count towards the default repo for bare `#N`.
+        let blocks = [BlockText::new("https://github.com/a/b/releases #3")];
+        assert!(infer_default_repo(&blocks).is_none());
     }
 
     #[test]
