@@ -36,11 +36,11 @@ fn allowed(
         "notes-storage" => (
             "crates/notes-storage",
             &["notes-domain"],
-            &["rusqlite", "serde_json"],
+            &["imagesize", "rusqlite", "serde_json", "sha2"],
         ),
         "notes-ai" => (
             "crates/notes-ai",
-            &["notes-domain"],
+            &["notes-domain", "notes-eval"],
             &["serde", "serde_json"],
         ),
         "notes-runner" => ("crates/notes-runner", &["notes-domain"], &["serde_json"]),
@@ -49,6 +49,7 @@ fn allowed(
             &["notes-domain"],
             &["serde", "serde_json", "uuid"],
         ),
+        "notes-context" => ("crates/notes-context", &[], &["serde", "serde_json"]),
         "notes-desktop" => (
             "apps/desktop",
             &[
@@ -59,8 +60,17 @@ fn allowed(
                 "notes-ai",
                 "notes-runner",
                 "notes-sync",
+                "notes-context",
             ],
-            &["gpui", "gpui-component", "serde_json", "uuid"],
+            &[
+                "core-foundation",
+                "core-foundation-sys",
+                "gpui",
+                "gpui-component",
+                "serde",
+                "serde_json",
+                "uuid",
+            ],
         ),
         "notes-web" => (
             "apps/web",
@@ -112,8 +122,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    if metadata.packages.len() != 10 {
-        return Err("Expected ten workspace packages".into());
+    if metadata.packages.len() != 11 {
+        return Err("Expected eleven workspace packages".into());
     }
     println!(
         "Layer boundaries valid ({} packages)",
