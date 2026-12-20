@@ -34,7 +34,7 @@ Dendrite reads what you write, understands the context, and acts on it: it does 
 | 🎚️ | **Live controls** | Nudge any named number with **−** / **+**, or drag a slider, and every linked result updates. |
 | 🔮 | **What-if scenarios** | Preview a change across the whole note, then **Apply** or **Discard** it. |
 | 🔗 | **Linked notes** | Type `@` to reference another note and use its content in views. |
-| ▶️ | **Runnable code blocks** | Run JavaScript in a sandbox, or Bash if you opt in. Nothing runs unless you click **Run**. |
+| ▶️ | **Runnable code blocks** | Run JavaScript in a sandbox, or Bash on desktop. Nothing runs unless you click **Run**. |
 | 💾 | **Local-first and portable** | Data stays in SQLite on your machine, exports as Markdown, and syncs through encrypted files. |
 
 ## Examples
@@ -242,7 +242,7 @@ Use **Run** next to a fenced `js`, `javascript`, `bash`, or `sh` block. If a blo
 
 - Editing, opening, and AI actions never run blocks.
 - JavaScript uses a restricted interpreter with no file, network, or process access.
-- Bash is disabled by default. If you enable **Allow Desktop Bash Execution** in Settings, it runs with your account permissions.
+- Bash is enabled by default on desktop and runs with your account permissions. Turn off **Allow Desktop Bash Execution** in Settings to disable it.
 
 </details>
 

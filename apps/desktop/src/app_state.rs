@@ -130,8 +130,9 @@ impl Desktop {
         Ok(())
     }
 
+    /// On unless the user turned it off: blocks still only run on an explicit Run click.
     pub fn allow_bash(&self) -> Result<bool> {
-        Ok(self.store.get_setting(BASH_SETTING)?.as_deref() == Some("true"))
+        Ok(self.store.get_setting(BASH_SETTING)?.as_deref() != Some("false"))
     }
 
     pub fn set_allow_bash(&mut self, enabled: bool) -> Result<()> {

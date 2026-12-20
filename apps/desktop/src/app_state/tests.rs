@@ -216,23 +216,23 @@ fn active_javascript_requires_a_manual_click() {
 
 #[cfg(unix)]
 #[test]
-fn bash_requires_persisted_opt_in() {
+fn bash_runs_by_default_and_persists_when_disabled() {
     use notes_runner::ExecutionTrigger::ManualUserClick;
     let mut app = app();
     app.create().unwrap();
     app.edit("```sh\nprintf allowed\n```".into()).unwrap();
     let block = &app.code_blocks()[0];
     assert_eq!(
+        app.run_block(block, ManualUserClick).unwrap().stdout,
+        "allowed"
+    );
+    app.set_allow_bash(false).unwrap();
+    let app = Desktop::new(app.store).unwrap();
+    assert_eq!(
         app.run_block(block, ManualUserClick)
             .unwrap_err()
             .to_string(),
         "Bash execution is turned off. Enable it in Settings → Code execution → Allow Desktop Bash Execution"
-    );
-    app.set_allow_bash(true).unwrap();
-    let app = Desktop::new(app.store).unwrap();
-    assert_eq!(
-        app.run_block(block, ManualUserClick).unwrap().stdout,
-        "allowed"
     );
 }
 
