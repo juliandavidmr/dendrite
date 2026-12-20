@@ -132,7 +132,7 @@ impl fmt::Display for ExecutionError {
             }
             Self::JavaScriptDisabled => f.write_str("JavaScript execution is disabled"),
             Self::BashOptInRequired => {
-                f.write_str("Desktop Bash execution requires explicit opt-in")
+                f.write_str("Bash execution is turned off. Enable it in Settings → Code execution → Allow Desktop Bash Execution")
             }
             Self::UnsupportedOnWeb => f.write_str("Bash is unavailable on the web"),
             Self::BashUnavailable => f.write_str("Desktop Bash requires Unix and /bin/bash"),

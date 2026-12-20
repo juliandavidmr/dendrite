@@ -2534,7 +2534,10 @@ mod tests {
         assert!(runs.iter().all(|run| !run.marks.italic));
         let runs = parse_inline_markdown("a ** b ** c and *real* **bold**");
         assert_eq!(runs_plain_text(&runs), "a ** b ** c and real bold");
-        assert!(runs.iter().any(|run| run.marks.italic && run.text == "real"));
+        assert!(
+            runs.iter()
+                .any(|run| run.marks.italic && run.text == "real")
+        );
         assert!(runs.iter().any(|run| run.marks.bold && run.text == "bold"));
     }
 

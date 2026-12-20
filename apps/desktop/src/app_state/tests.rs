@@ -226,7 +226,7 @@ fn bash_requires_persisted_opt_in() {
         app.run_block(block, ManualUserClick)
             .unwrap_err()
             .to_string(),
-        "Desktop Bash execution requires explicit opt-in"
+        "Bash execution is turned off. Enable it in Settings → Code execution → Allow Desktop Bash Execution"
     );
     app.set_allow_bash(true).unwrap();
     let app = Desktop::new(app.store).unwrap();

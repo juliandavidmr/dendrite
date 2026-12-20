@@ -1684,7 +1684,11 @@ pub fn display_number(value: f64) -> String {
     let decimals = if value.abs() >= 1.0 { 2 } else { 4 };
     let text = format!("{value:.decimals$}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
-    if text == "-0" { "0".into() } else { text.into() }
+    if text == "-0" {
+        "0".into()
+    } else {
+        text.into()
+    }
 }
 
 pub fn scalar(value: &EvalValue) -> String {
