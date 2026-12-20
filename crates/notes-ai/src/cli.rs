@@ -9,8 +9,8 @@ use std::{
 };
 
 use crate::{
-    AiError, AiProvider, AiRequest, AiResponse, DesktopCli, FastModeSupport, cli_fast_mode_support,
-    http::completion,
+    AiError, AiProvider, AiRequest, AiResponse, DesktopCli, FastModeSupport, TaskCategory,
+    cli_fast_mode_support, http::completion,
 };
 
 const MAX_STDERR_EXCERPT_CHARS: usize = 160;
@@ -23,6 +23,13 @@ const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(30);
 /// budget only caps truly stalled runs.
 const OPENCODE_CLI_TIMEOUT: Duration = Duration::from_secs(300);
 const CLI_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Prompts up to this size get the plain timeout; the measured 250-block note sends ~31 KB.
+const CLI_TIMEOUT_FREE_PROMPT_BYTES: usize = 16 * 1024;
+/// Extra time per KiB of prompt beyond the free size: long notes take longer to read and to
+/// reason about, so a fixed cap killed healthy runs on them.
+const CLI_TIMEOUT_PER_EXTRA_KIB: Duration = Duration::from_secs(1);
+/// Upper bound for the size allowance, so a stalled run on a huge prompt still ends.
+const CLI_TIMEOUT_MAX_ALLOWANCE: Duration = Duration::from_secs(90);
 const MINIMAL_CODEX_INSTRUCTIONS: &str = "You are Dendrite's reactive view compiler. Never call tools, shell commands, or MCP servers. Output ONLY valid JSON.\n";
 
 /// Search path for desktop CLI binaries. Apps launched from Finder/Dock inherit a minimal
@@ -662,6 +669,20 @@ impl ProcessRunner {
     }
 }
 
+impl ProcessRunner {
+    /// The timeout plus an allowance that grows with the prompt carried in `args`.
+    fn budget_for(&self, args: &[String]) -> Duration {
+        let bytes: usize = args.iter().map(String::len).sum();
+        let extra_kib = bytes
+            .saturating_sub(CLI_TIMEOUT_FREE_PROMPT_BYTES)
+            .div_ceil(1024);
+        let allowance = CLI_TIMEOUT_PER_EXTRA_KIB
+            .saturating_mul(u32::try_from(extra_kib).unwrap_or(u32::MAX))
+            .min(CLI_TIMEOUT_MAX_ALLOWANCE);
+        self.timeout + allowance
+    }
+}
+
 impl CommandRunner for ProcessRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<String> {
         let is_agy = is_program_name(program, "agy");
@@ -742,7 +763,7 @@ impl CommandRunner for ProcessRunner {
             })
         });
 
-        let deadline = Instant::now() + self.timeout;
+        let deadline = Instant::now() + self.budget_for(args);
         if let Some(cli_name) = streaming_cli {
             let (tx, rx) = mpsc::channel();
             let stdout_handle = child.stdout.take().map(|pipe| {
@@ -883,6 +904,17 @@ fn extra_args_set_codex_service_tier(extra_args: &[String]) -> bool {
     })
 }
 
+fn extra_args_set_effort(extra_args: &[String]) -> bool {
+    extra_args
+        .iter()
+        .any(|arg| arg == "--effort" || arg.starts_with("--effort="))
+}
+
+/// Claude CLI effort for background proactive analysis in fast mode. Measured on a 250-block
+/// note with Haiku: default effort spent 5.7k of 7.4k output tokens thinking (~30 s, past the
+/// CLI timeout); `low` took ~19 s with the same answers. Explicit requests keep the default.
+const CLAUDE_FAST_ANALYSIS_EFFORT: &str = "low";
+
 fn extra_args_set_settings(extra_args: &[String]) -> bool {
     extra_args
         .iter()
@@ -909,6 +941,7 @@ fn is_fast_mode_cli_rejection(error: &io::Error) -> bool {
         "not supported",
         "incompatible",
         "unknown option",
+        "--effort",
         "unknown flag",
         "--settings",
         "invalid setting",
@@ -1000,6 +1033,9 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
         let support = cli_fast_mode_support(self.cli, self.model.as_deref());
         let codex_overridden = extra_args_set_codex_service_tier(&self.extra_args);
         let settings_overridden = extra_args_set_settings(&self.extra_args);
+        let reduce_effort = self.cli == DesktopCli::Claude
+            && request.task == TaskCategory::Suggestion
+            && !extra_args_set_effort(&self.extra_args);
         let system_prompt = request.system_with_hint();
         let prompt = format!("{system_prompt}\n\n{}", request.user_prompt);
         let build_args = |fast_override: Option<bool>| {
@@ -1035,6 +1071,9 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
                     }
                     _ => {}
                 }
+                if fast_enabled && reduce_effort {
+                    args.extend(["--effort".into(), CLAUDE_FAST_ANALYSIS_EFFORT.into()]);
+                }
             }
             if let Some(model) = &self.model {
                 args.extend(["--model".into(), model.clone()]);
@@ -1052,12 +1091,13 @@ impl<R: CommandRunner> AiProvider for DesktopCliProvider<R> {
             args
         };
         let injected_fast = self.fast_mode
-            && matches!(support, FastModeSupport::Supported(_))
-            && match self.cli {
-                DesktopCli::Codex => !codex_overridden,
-                DesktopCli::Claude => !settings_overridden,
-                DesktopCli::Agy | DesktopCli::Grok | DesktopCli::OpenCode => false,
-            };
+            && (reduce_effort
+                || matches!(support, FastModeSupport::Supported(_))
+                    && match self.cli {
+                        DesktopCli::Codex => !codex_overridden,
+                        DesktopCli::Claude => !settings_overridden,
+                        DesktopCli::Agy | DesktopCli::Grok | DesktopCli::OpenCode => false,
+                    });
         let invoke = |args: &[String]| -> io::Result<String> {
             let output = self.runner.run(program, args)?;
             match self.cli {
@@ -1095,6 +1135,23 @@ mod tests {
         has_custom_codex_config,
     };
     use crate::DesktopCli;
+
+    #[test]
+    fn timeout_grows_with_the_prompt_up_to_a_cap() {
+        let runner = ProcessRunner::default();
+        let prompt = |kib: usize| vec!["x".repeat(kib * 1024)];
+        assert_eq!(runner.budget_for(&prompt(4)), DEFAULT_CLI_TIMEOUT);
+        assert_eq!(runner.budget_for(&prompt(16)), DEFAULT_CLI_TIMEOUT);
+        // The measured 250-block note: ~31 KiB of prompt.
+        assert_eq!(
+            runner.budget_for(&prompt(31)),
+            DEFAULT_CLI_TIMEOUT + Duration::from_secs(15)
+        );
+        assert_eq!(
+            runner.budget_for(&prompt(4096)),
+            DEFAULT_CLI_TIMEOUT + super::CLI_TIMEOUT_MAX_ALLOWANCE
+        );
+    }
 
     #[test]
     fn opencode_runner_timeout_covers_free_model_latency() {

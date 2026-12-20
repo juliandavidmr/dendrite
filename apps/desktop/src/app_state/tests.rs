@@ -38,7 +38,7 @@ fn note_edits_update_search_and_delete_removes_result() {
 }
 
 #[test]
-fn links_invalidate_dependents_and_cycles_are_reported() {
+fn mutual_links_invalidate_dependents_without_reporting_a_cycle() {
     let mut app = app();
     app.create().unwrap();
     let a = app.note.as_ref().unwrap().id;
@@ -47,8 +47,49 @@ fn links_invalidate_dependents_and_cycles_are_reported() {
     app.edit(format!("[A](dendrite:{})", a.0)).unwrap();
     app.open(a).unwrap();
     app.edit(format!("[B](dendrite:{})", b.0)).unwrap();
-    assert!(app.graph.is_dirty(b));
-    assert!(!app.cycles.is_empty());
+    assert!(
+        app.graph.is_dirty(b),
+        "links still invalidate the linking note"
+    );
+    assert!(
+        app.cycles.is_empty(),
+        "A → B → A links are navigation, not a cycle"
+    );
+    let reloaded = Desktop::new(app.store).unwrap();
+    assert!(reloaded.cycles.is_empty());
+}
+
+#[test]
+fn views_reading_each_other_report_a_cycle_that_survives_reload() {
+    use notes_domain::{Expr, ViewPrimitive};
+    let mut app = app();
+    app.create().unwrap();
+    let a = app.note.clone().unwrap();
+    app.create().unwrap();
+    let b = app.note.clone().unwrap();
+    for (dependent, dependency) in [(&b, a.id), (&a, b.id)] {
+        app.open(dependent.id).unwrap();
+        let CompileOutcome::Compiled(mut spec) = compiler(Default::default())
+            .compile_view_spec(dependent, "table", None, &[])
+            .unwrap()
+        else {
+            panic!()
+        };
+        spec.referenced_notes = vec![dependency];
+        spec.primitive = ViewPrimitive::Metric {
+            label: "Other".into(),
+            unit: None,
+            value: Expr::NoteText(dependency),
+        };
+        app.install(spec).unwrap();
+        app.pin(true).unwrap();
+    }
+    assert!(
+        !app.cycles.is_empty(),
+        "views reading each other's values form a cycle"
+    );
+    let reloaded = Desktop::new(app.store).unwrap();
+    assert!(!reloaded.cycles.is_empty());
 }
 
 #[test]

@@ -389,7 +389,7 @@ fn analyze_note_decodes_equality_projection_and_notice_kinds() {
     let recipe_note = Note {
         id: NoteId::from_u128(10),
         title: "Pancakes".into(),
-        markdown: "Pancakes para 4 personas:\n- 200 g harina\n- 2 huevos\nQuiero hacer para 10 personas.\nTotal costo: 5000 + 3000".into(),
+        markdown: "Pancakes para 4 personas:\n- 200 g harina\n- 2 huevos\nQuiero hacer para 10 personas.\nTotal costo: cinco mil más tres mil".into(),
         document: None,
         folder_id: None,
         parent_note_id: None,
@@ -714,4 +714,68 @@ fn sanitizes_hallucinated_table_columns_and_accepts_live_luna_outputs() {
         .analyze_note(&finance_note, None)
         .unwrap();
     assert_eq!(finance_analysis.suggestions.len(), 1);
+}
+
+#[test]
+fn analyze_note_skips_lines_dendrite_already_calculates() {
+    let note = Note {
+        id: NoteId::from_u128(11),
+        title: "Budget".into(),
+        markdown:
+            "Budget\nrent = 1200\nfood = 300\nTotal: rent + food =\nHow much is left of 2000?"
+                .into(),
+        document: None,
+        folder_id: None,
+        parent_note_id: None,
+        sync: SyncMeta {
+            revision: 1,
+            created_at_ms: 0,
+            modified_at_ms: 0,
+            deleted: false,
+        },
+    };
+    let payload = json!({
+        "inline_calcs": [
+            {"line": 3, "kind": "Equality", "formula": "1200 + 300", "display": "1500", "value": 1500.0},
+            {"line": 4, "kind": "Equality", "formula": "2000 - 1500", "display": "500", "value": 500.0}
+        ],
+        "suggestions": []
+    });
+    struct CapturingProvider {
+        response: String,
+        requests: RefCell<Vec<AiRequest>>,
+    }
+    impl AiProvider for CapturingProvider {
+        fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
+            self.requests.borrow_mut().push(request.clone());
+            Ok(AiResponse {
+                text: self.response.clone(),
+            })
+        }
+    }
+    let provider = CapturingProvider {
+        response: payload.to_string(),
+        requests: RefCell::new(Vec::new()),
+    };
+    let compiler = ViewSpecCompiler::new(&provider);
+    let analysis = compiler.analyze_note(&note, None).unwrap();
+    assert_eq!(
+        analysis
+            .inline_calcs
+            .iter()
+            .map(|c| c.line)
+            .collect::<Vec<_>>(),
+        [4],
+        "the locally calculated line is dropped, the question is kept"
+    );
+    let request = provider.requests.borrow().last().cloned().unwrap();
+    let input: serde_json::Value = serde_json::from_str(&request.user_prompt).unwrap();
+    assert_eq!(input["computed_lines"], json!([1, 2, 3]));
+    assert!(request.json_schema_hint.unwrap().contains("computed_lines"));
+    assert!(
+        input["note"]
+            .get("document")
+            .is_none_or(serde_json::Value::is_null),
+        "the block tree is not sent to the model"
+    );
 }

@@ -53,8 +53,13 @@ pub struct Desktop {
     pub view: Option<ViewSpec>,
     pub pinned: Vec<ViewSpec>,
     pub folders: Vec<Folder>,
+    /// Every note a note depends on (links and view references), for invalidation.
     pub graph: DependencyGraph,
+    /// Cycles among value dependencies only: views that read another note. Plain links
+    /// are navigation, so two notes linking each other (A → B → A) is not a cycle.
     pub cycles: Vec<CycleDiagnostic>,
+    value_graph: DependencyGraph,
+    value_edges: HashMap<NoteId, HashSet<NoteId>>,
     pub settings: AiRoutingConfig,
     pub filters: HashMap<String, String>,
     edges: HashMap<NoteId, HashSet<NoteId>>,
@@ -103,6 +108,8 @@ impl Desktop {
             folders,
             graph: DependencyGraph::default(),
             cycles: vec![],
+            value_graph: DependencyGraph::default(),
+            value_edges: HashMap::new(),
             filters: HashMap::new(),
             edges: HashMap::new(),
             live_edges: HashMap::new(),
@@ -191,7 +198,25 @@ impl Desktop {
             self.graph
                 .replace_dependencies(note, dependencies.iter().copied());
         }
-        self.cycles = self.graph.detect_cycles();
+        // Value dependencies come from pinned views; only notes with edges can have any.
+        self.value_graph = DependencyGraph::default();
+        self.value_edges.clear();
+        let dependents: Vec<NoteId> = self.live_edges.keys().copied().collect();
+        for note in dependents {
+            let reads: HashSet<NoteId> = self
+                .store
+                .list_pinned_views(note)?
+                .iter()
+                .flat_map(|view| view.referenced_notes.iter().copied())
+                .filter(|id| self.headers.iter().any(|row| row.id == *id))
+                .collect();
+            if !reads.is_empty() {
+                self.value_graph
+                    .replace_dependencies(note, reads.iter().copied());
+                self.value_edges.insert(note, reads);
+            }
+        }
+        self.cycles = self.value_graph.detect_cycles();
         Ok(())
     }
 
@@ -756,6 +781,12 @@ Flour per serving: 125
                 persisted.insert(NoteId(uuid));
             }
         }
+        let mut reads: HashSet<NoteId> = self
+            .pinned
+            .iter()
+            .chain(self.view.iter())
+            .flat_map(|view| view.referenced_notes.iter().copied())
+            .collect();
         persisted.extend(
             self.pinned
                 .iter()
@@ -770,6 +801,14 @@ Flour per serving: 125
         let exists = |id: &NoteId| self.headers.iter().any(|row| &row.id == id);
         persisted.retain(exists);
         live.retain(exists);
+        reads.retain(exists);
+        let previous_reads = self.value_edges.entry(note.id).or_default();
+        if *previous_reads != reads {
+            self.value_graph
+                .replace_dependencies(note.id, reads.iter().copied());
+            *previous_reads = reads;
+            self.cycles = self.value_graph.detect_cycles();
+        }
         let previous = self.edges.entry(note.id).or_default();
         let changed = *previous != persisted;
         if changed {
@@ -782,7 +821,6 @@ Flour per serving: 125
             self.graph
                 .replace_dependencies(note.id, live.iter().copied());
             *previous_live = live;
-            self.cycles = self.graph.detect_cycles();
         }
         Ok(())
     }

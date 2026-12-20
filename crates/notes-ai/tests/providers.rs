@@ -1389,3 +1389,71 @@ fn process_runner_resolves_bare_cli_names_on_the_published_search_path() {
 
     assert_eq!(output.unwrap(), search_path);
 }
+
+#[test]
+fn claude_background_analysis_lowers_effort_only_in_fast_mode() {
+    let has_low_effort = |args: &[String]| args.windows(2).any(|p| p == ["--effort", "low"]);
+    let run = |task: TaskCategory, fast: bool, extra: Vec<String>| {
+        let calls = RefCell::new(Vec::<Vec<String>>::new());
+        let runner = |_: &str, args: &[String]| {
+            calls.borrow_mut().push(args.to_vec());
+            Ok("ok".into())
+        };
+        DesktopCliProvider::new(
+            DesktopCli::Claude,
+            Some("claude-haiku-5-5".into()),
+            extra,
+            runner,
+        )
+        .with_fast_mode(fast)
+        .complete(&request(task))
+        .unwrap();
+        calls.into_inner().remove(0)
+    };
+    // Proactive analysis runs in the background on every pause: reduced thinking keeps long
+    // notes inside the CLI timeout, even for models without Claude's fast tier.
+    assert!(has_low_effort(&run(TaskCategory::Suggestion, true, vec![])));
+    // Explicit requests and fast mode off keep the CLI's default effort.
+    assert!(!has_low_effort(&run(
+        TaskCategory::ViewCompilation,
+        true,
+        vec![]
+    )));
+    assert!(!has_low_effort(&run(
+        TaskCategory::Suggestion,
+        false,
+        vec![]
+    )));
+    // A user-chosen effort in extra args wins.
+    let args = run(
+        TaskCategory::Suggestion,
+        true,
+        vec!["--effort".into(), "high".into()],
+    );
+    assert_eq!(args.iter().filter(|a| *a == "--effort").count(), 1);
+    assert!(args.windows(2).any(|p| p == ["--effort", "high"]));
+
+    // A CLI too old to know `--effort` is retried without it.
+    let calls = RefCell::new(Vec::<Vec<String>>::new());
+    let runner = |_: &str, args: &[String]| {
+        let mut log = calls.borrow_mut();
+        log.push(args.to_vec());
+        if log.len() == 1 {
+            Err(std::io::Error::other("error: unknown option '--effort'"))
+        } else {
+            Ok("fallback".into())
+        }
+    };
+    let res = DesktopCliProvider::new(
+        DesktopCli::Claude,
+        Some("claude-haiku-5-5".into()),
+        vec![],
+        runner,
+    )
+    .complete(&request(TaskCategory::Suggestion))
+    .unwrap();
+    assert_eq!(res.text, "fallback");
+    let log = calls.borrow();
+    assert_eq!(log.len(), 2);
+    assert!(has_low_effort(&log[0]) && !has_low_effort(&log[1]));
+}

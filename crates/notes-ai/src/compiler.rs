@@ -87,7 +87,7 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
         let selection_text = selected_text(note, &selection)?;
         let candidate_notes_context = candidate_context_json(candidate_notes, candidate_texts);
         let input = self.with_context_field(json!({
-            "note": note,
+            "note": prompt_note(note),
             "intent": intent,
             "selection_text": selection_text,
             "candidate_notes": candidate_notes,
@@ -165,7 +165,7 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
         selection: Option<Range<usize>>,
     ) -> Result<Vec<Suggestion>, AiError> {
         let input = self.with_context_field(json!({
-            "note": note,
+            "note": prompt_note(note),
             "selection": selection,
             "selection_text": selected_text(note, &selection)?,
             "bindable_inputs": bindable_inputs_json(&note.markdown),
@@ -207,9 +207,17 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
             .map(|(idx, line)| format!("{idx}: {line}"))
             .collect::<Vec<_>>()
             .join("\n");
+        // Lines Dendrite already calculates locally: their pills always win over the model's,
+        // so answering them only spends output tokens (most of a long note's analysis time).
+        let mut computed_lines: Vec<usize> = notes_eval::annotate(&note.markdown)
+            .iter()
+            .map(|annotation| annotation.line)
+            .collect();
+        computed_lines.dedup();
         let input = self.with_context_field(json!({
-            "note": note,
+            "note": prompt_note(note),
             "numbered_lines": numbered_lines,
+            "computed_lines": computed_lines,
             "selection": selection,
             "selection_text": selected_text(note, &selection)?,
             "bindable_inputs": bindable_inputs_json(&note.markdown),
@@ -217,7 +225,7 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
             "candidate_notes_context": candidate_context_json(candidate_notes, candidate_texts),
         }));
         let contract = format!(
-            "Return ONLY a ProactiveAnalysis JSON object: {{\"inline_calcs\":[...],\"suggestions\":[...]}}. Emit a CompiledInlineCalc for any freeform natural-language line that implies a calculation, unit/currency conversion, split, projection, or answer (especially lines ending with \":\", \"?\", \"[ ]\", or prose math), using the exact 0-based line index from numbered_lines, an appropriate kind (\"Equality\", \"Projection\", or \"Notice\"), a clear formula, a formatted display (compute at full precision and round every number shown to the nearest value at the shown precision, never truncate: 579.667 → 579.7), numeric value when applicable, and optional deterministic extraction_rules + expr when expressible. Also emit Suggestion objects for ephemeral Derived Views (simulators, tables, grouped lists, checklists, charts) when useful, with each view.source_note set to the exact input note.id UUID. Return {{\"inline_calcs\":[],\"suggestions\":[]}} when nothing applies.\n\n{VIEW_CONTRACT}"
+            "Return ONLY a ProactiveAnalysis JSON object: {{\"inline_calcs\":[...],\"suggestions\":[...]}}. Emit a CompiledInlineCalc for any freeform natural-language line that implies a calculation, unit/currency conversion, split, projection, or answer (especially lines ending with \":\", \"?\", \"[ ]\", or prose math), using the exact 0-based line index from numbered_lines, an appropriate kind (\"Equality\", \"Projection\", or \"Notice\"), a clear formula, a formatted display (compute at full precision and round every number shown to the nearest value at the shown precision, never truncate: 579.667 → 579.7), numeric value when applicable, and optional deterministic extraction_rules + expr when expressible. Never emit a CompiledInlineCalc for a line listed in computed_lines: Dendrite already calculates those lines itself. Also emit Suggestion objects for ephemeral Derived Views (simulators, tables, grouped lists, checklists, charts) when useful, with each view.source_note set to the exact input note.id UUID. Return {{\"inline_calcs\":[],\"suggestions\":[]}} when nothing applies.\n\n{VIEW_CONTRACT}"
         );
         let response = self.complete(TaskCategory::Suggestion, &contract, &input)?;
         let mut analysis = decode::<ProactiveAnalysis>(&response)
@@ -229,6 +237,9 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
             })
             .ok_or(AiError::InvalidResponse)?;
         analysis.inline_calcs = filter_inline_calcs(analysis.inline_calcs, total_lines);
+        analysis
+            .inline_calcs
+            .retain(|calc| computed_lines.binary_search(&calc.line).is_err());
         validate_suggestions(
             &mut analysis.suggestions,
             note,
@@ -259,7 +270,7 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
             task,
             VIEW_CONTRACT,
             &json!({
-                "note": note,
+                "note": prompt_note(note),
                 "current": current,
                 "intent": instruction,
                 "bindable_inputs": bindable_inputs_json(&note.markdown),
@@ -292,6 +303,16 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
                 json_schema_hint: Some(contract.into()),
             })
             .map(|response| response.text)
+    }
+}
+
+/// The note as the model sees it. The block document repeats the Markdown as a JSON tree
+/// (ids, runs, marks) about eight times its size and nothing in the contract reads it, so it
+/// only made prompts slower: a 250-block note went from 85 KB to 20 KB of input.
+fn prompt_note(note: &Note) -> Note {
+    Note {
+        document: None,
+        ..note.clone()
     }
 }
 
