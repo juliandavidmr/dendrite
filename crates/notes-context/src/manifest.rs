@@ -80,6 +80,8 @@ pub const PURPOSE_PR_REST: &str =
     "Read public pull request state and stack via the GitHub REST API";
 pub const PURPOSE_RELEASE_GH: &str = "Read the latest release of a repository";
 pub const PURPOSE_RELEASE_REST: &str = "Read the latest public release via the GitHub REST API";
+pub const PURPOSE_ISSUE_GH: &str = "Read issue state, assignees and labels";
+pub const PURPOSE_ISSUE_REST: &str = "Read public issue state via the GitHub REST API";
 
 pub const GITHUB_PR_GH: &str = "github_pr";
 pub const GITHUB_PR_REST: &str = "github_rest_curl";

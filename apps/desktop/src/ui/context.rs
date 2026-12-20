@@ -12,11 +12,11 @@ use std::{
 
 use gpui::{ClipboardItem, Context, Task, Window};
 use notes_context::{
-    BlockText, Claim, ClaimPredicate, EntityKind, EntityRef, Exec, Notification,
-    NotificationCenter, NotificationKind, PrFacts, PrPhase, PrRef, PrState, ProviderManifest,
-    ReleaseFacts, ReleaseRef, StackCheck, StackInfo, SystemExec, ToolId, ToolInfo, ToolNeed,
-    ToolRun, ToolStatus, check_stack_order, compute_stacks, detect_claims, detect_tools,
-    fetch_github, infer_default_repo, now_ms, recognize,
+    BlockText, Claim, ClaimPredicate, EntityKind, EntityRef, Exec, IssueFacts, IssueRef,
+    Notification, NotificationCenter, NotificationKind, PrFacts, PrPhase, PrRef, PrState,
+    ProviderManifest, ReleaseFacts, ReleaseRef, StackCheck, StackInfo, SystemExec, ToolId,
+    ToolInfo, ToolNeed, ToolRun, ToolStatus, check_stack_order, compute_stacks, detect_claims,
+    detect_tools, fetch_github, infer_default_repo, now_ms, recognize,
 };
 use notes_domain::{Block, BlockId, BlockKind, NoteId};
 use notes_i18n::{t, tn};
@@ -63,7 +63,17 @@ impl NoteContext {
             .iter()
             .filter_map(|e| match &e.kind {
                 EntityKind::GithubPr(pr) => Some(pr.clone()),
-                EntityKind::GithubRelease(_) => None,
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn issue_refs(&self) -> Vec<IssueRef> {
+        self.entities
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EntityKind::GithubIssue(issue) => Some(issue.clone()),
+                _ => None,
             })
             .collect()
     }
@@ -73,7 +83,7 @@ impl NoteContext {
             .iter()
             .filter_map(|e| match &e.kind {
                 EntityKind::GithubRelease(release) => Some(release.clone()),
-                EntityKind::GithubPr(_) => None,
+                _ => None,
             })
             .collect()
     }
@@ -110,6 +120,8 @@ pub(super) struct ContextState {
     pub facts: HashMap<String, (PrFacts, i64)>,
     /// release entity key → (facts, fetched at ms).
     pub releases: HashMap<String, (ReleaseFacts, i64)>,
+    /// issue entity key → (facts, fetched at ms).
+    pub issues: HashMap<String, (IssueFacts, i64)>,
     pub runs: HashMap<NoteId, Vec<ToolRun>>,
     pub note: Option<NoteContext>,
     fetch_job: Option<Task<()>>,
@@ -337,6 +349,8 @@ pub(super) fn purpose_text(purpose: &str) -> String {
         notes_context::PURPOSE_PR_REST => t!("context.purpose.pr_rest"),
         notes_context::PURPOSE_RELEASE_GH => t!("context.purpose.release_gh"),
         notes_context::PURPOSE_RELEASE_REST => t!("context.purpose.release_rest"),
+        notes_context::PURPOSE_ISSUE_GH => t!("context.purpose.issue_gh"),
+        notes_context::PURPOSE_ISSUE_REST => t!("context.purpose.issue_rest"),
         other => other.to_owned(),
     }
 }
@@ -464,6 +478,9 @@ impl Editor {
             self.context
                 .facts
                 .retain(|_, (f, _)| f.source == notes_context::manifest::GITHUB_PR_GH);
+            self.context
+                .issues
+                .retain(|_, (f, _)| f.source == notes_context::manifest::GITHUB_PR_GH);
             self.context.unresolved.clear();
             self.context.deferred.clear();
             self.schedule_context_fetch(window, cx, true);
@@ -574,6 +591,11 @@ impl Editor {
                 .releases
                 .get(&e.key)
                 .map(|(f, at)| at + self.fact_ttl_ms(&f.source)),
+            EntityKind::GithubIssue(_) => self
+                .context
+                .issues
+                .get(&e.key)
+                .map(|(f, at)| at + self.fact_ttl_ms(&f.source)),
         });
         // Unreadable entities are retried once per TTL of the provider in use.
         let retry = ctx
@@ -681,6 +703,19 @@ impl Editor {
         {
             for (facts, at) in cached {
                 self.context.releases.insert(facts.key(), (facts, at));
+            }
+        }
+        let missing_issues: Vec<String> = entities
+            .iter()
+            .filter(|e| matches!(e.kind, EntityKind::GithubIssue(_)))
+            .map(|e| e.key.clone())
+            .filter(|k| !self.context.issues.contains_key(k))
+            .collect();
+        if !missing_issues.is_empty()
+            && let Ok(cached) = self.state.load_issue_facts(&missing_issues)
+        {
+            for (facts, at) in cached {
+                self.context.issues.insert(facts.key(), (facts, at));
             }
         }
         if !entities.is_empty() {
@@ -808,6 +843,12 @@ impl Editor {
                                 .releases
                                 .get(&e.key)
                                 .map(|(f, _)| f.source.as_str())
+                        })
+                        .or_else(|| {
+                            self.context
+                                .issues
+                                .get(&e.key)
+                                .map(|(f, _)| f.source.as_str())
                         });
                     // Without gh, entities with no facts yet will also go through REST.
                     source.map_or(gh_missing, |s| s == GITHUB_PR_REST)
@@ -876,7 +917,20 @@ impl Editor {
             })
             .filter(|r| force || !self.context.unresolved.contains(&r.key()))
             .collect();
-        if prs.is_empty() && releases.is_empty() {
+        let issues: Vec<IssueRef> = ctx
+            .issue_refs()
+            .into_iter()
+            .filter(|i| {
+                force
+                    || self
+                        .context
+                        .issues
+                        .get(&i.key())
+                        .is_none_or(|(f, at)| stale(&f.source, *at))
+            })
+            .filter(|i| force || !self.context.unresolved.contains(&i.key()))
+            .collect();
+        if prs.is_empty() && releases.is_empty() && issues.is_empty() {
             self.arm_context_refresh(window, cx);
             return;
         }
@@ -890,7 +944,7 @@ impl Editor {
             let result = executor
                 .spawn(async move {
                     let exec: &dyn Exec = exec.as_ref();
-                    fetch_github(exec, &tools, &manifests, &prs, &releases, now_ms())
+                    fetch_github(exec, &tools, &manifests, &prs, &releases, &issues, now_ms())
                 })
                 .await;
             let _ = this.update_in(cx, |editor, window, cx| {
@@ -905,7 +959,7 @@ impl Editor {
         cx.notify();
     }
 
-    fn apply_fetch(&mut self, note_id: NoteId, result: notes_context::FetchResult) {
+    pub(super) fn apply_fetch(&mut self, note_id: NoteId, result: notes_context::FetchResult) {
         let now = now_ms();
         let mut changed_states = Vec::new();
         for facts in &result.facts {
@@ -934,6 +988,17 @@ impl Editor {
                 error = super::error_text::localize(&*error)
             ));
         }
+        for issue in &result.issues {
+            self.context
+                .issues
+                .insert(issue.key(), (issue.clone(), now));
+        }
+        if let Err(error) = self.state.save_issue_facts(&result.issues, now) {
+            self.status.set_error(t!(
+                "context.status.cache_error",
+                error = super::error_text::localize(&*error)
+            ));
+        }
         let runs = self.context.runs.entry(note_id).or_default();
         runs.extend(result.runs);
         if runs.len() > RUNS_PER_NOTE {
@@ -950,6 +1015,7 @@ impl Editor {
             .iter()
             .map(PrFacts::key)
             .chain(result.releases.iter().map(ReleaseFacts::key))
+            .chain(result.issues.iter().map(IssueFacts::key))
         {
             self.context.deferred.remove(&key);
         }
@@ -993,6 +1059,7 @@ impl Editor {
         let missing = ctx.entities.iter().any(|e| {
             !self.context.facts.contains_key(&e.key)
                 && !self.context.releases.contains_key(&e.key)
+                && !self.context.issues.contains_key(&e.key)
                 && !self.context.unresolved.contains(&e.key)
         });
         let deferred = ctx
@@ -1065,10 +1132,21 @@ impl Editor {
                     .map(|(f, _)| (e.key.clone(), f.clone()))
             })
             .collect();
+        let issues: HashMap<String, IssueFacts> = ctx
+            .entities
+            .iter()
+            .filter_map(|e| {
+                self.context
+                    .issues
+                    .get(&e.key)
+                    .map(|(f, _)| (e.key.clone(), f.clone()))
+            })
+            .collect();
         notes_context::sidecar::build_sidecar(
             &ctx.entities,
             &facts,
             &releases,
+            &issues,
             &ctx.stacks,
             &ctx.claims,
             &decisions,
@@ -1432,6 +1510,8 @@ mod tests {
             notes_context::PURPOSE_PR_REST,
             notes_context::PURPOSE_RELEASE_GH,
             notes_context::PURPOSE_RELEASE_REST,
+            notes_context::PURPOSE_ISSUE_GH,
+            notes_context::PURPOSE_ISSUE_REST,
             "Custom purpose from an override",
         ] {
             assert_eq!(purpose_text(purpose), purpose);

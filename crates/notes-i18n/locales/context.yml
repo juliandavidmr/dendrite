@@ -61,6 +61,27 @@ context.release.no_releases:
 context.release.draft:
   en: draft
   es: borrador
+context.issue.completed:
+  en: Completed
+  es: Completada
+context.issue.not_planned:
+  en: Not planned
+  es: No planificada
+context.issue.assigned:
+  en: "Assigned to %{who}"
+  es: "Asignada a %{who}"
+context.issue.unassigned:
+  en: Unassigned
+  es: Sin asignar
+context.issue.labels:
+  en: "Labels: %{labels}"
+  es: "Etiquetas: %{labels}"
+context.hint.install_issue:
+  en: "Install and sign in to %{tool} to see this issue's state"
+  es: "Instala %{tool} e inicia sesión para ver el estado de esta issue"
+context.hint.unreadable_issue:
+  en: "Couldn't read this issue. Private repo? Check that gh is signed in."
+  es: "No se pudo leer esta issue. ¿Repositorio privado? Revisa que gh tenga sesión iniciada."
 context.hint.install_pr:
   en: "Install and sign in to %{tool} to see this PR's state"
   es: "Instala %{tool} e inicia sesión para ver el estado de esta PR"
@@ -271,3 +292,9 @@ context.purpose.release_gh:
 context.purpose.release_rest:
   en: Read the latest public release via the GitHub REST API
   es: Leer la última versión pública con la API REST de GitHub
+context.purpose.issue_gh:
+  en: "Read issue state, assignees and labels"
+  es: "Leer el estado, los responsables y las etiquetas de las issues"
+context.purpose.issue_rest:
+  en: Read public issue state via the GitHub REST API
+  es: Leer el estado de issues públicas con la API REST de GitHub

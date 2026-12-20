@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::{
     claims::Claim,
     entity::EntityRef,
-    github::{PrFacts, ReleaseFacts},
+    github::{IssueFacts, PrFacts, ReleaseFacts},
     redact::redact,
     stack::StackInfo,
 };
@@ -18,6 +18,7 @@ pub fn build_sidecar(
     entities: &[EntityRef],
     facts: &HashMap<String, PrFacts>,
     releases: &HashMap<String, ReleaseFacts>,
+    issues: &HashMap<String, IssueFacts>,
     stacks: &HashMap<String, StackInfo>,
     claims: &[Claim],
     confirmed: &HashMap<String, bool>,
@@ -58,6 +59,16 @@ pub fn build_sidecar(
                     json!({"found": false, "note": "The repository has no published release"})
                 };
             }
+            if let Some(i) = issues.get(&e.key) {
+                v["facts"] = json!({
+                    "title": redact(&i.title),
+                    "state": if i.is_open { "open" } else { "closed" },
+                    "closed_as": i.state_reason,
+                    "assignees": i.assignees,
+                    "labels": i.labels.iter().map(|l| redact(l)).collect::<Vec<_>>(),
+                    "url": i.url,
+                });
+            }
             if let Some(s) = stacks.get(&e.key).filter(|s| s.total > 1) {
                 v["stack"] = json!({"stack": s.stack, "position": s.position, "total": s.total});
             }
@@ -95,6 +106,7 @@ mod tests {
                 &HashMap::new(),
                 &HashMap::new(),
                 &HashMap::new(),
+                &HashMap::new(),
                 &[],
                 &HashMap::new()
             )
@@ -104,6 +116,7 @@ mod tests {
         let entities = recognize(&blocks, None);
         let v = build_sidecar(
             &entities,
+            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),

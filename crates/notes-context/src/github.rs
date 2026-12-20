@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::entity::{PrRef, ReleaseRef, valid_repo, valid_tag};
+use crate::entity::{IssueRef, PrRef, ReleaseRef, valid_repo, valid_tag};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -503,6 +503,170 @@ pub fn parse_release_rest(stdout: &str, release: &ReleaseRef) -> Option<ReleaseF
     ))
 }
 
+/// An issue, as a local tool reported it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IssueFacts {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub is_open: bool,
+    /// Why it was closed: `COMPLETED`, `NOT_PLANNED`, `DUPLICATE`, when known.
+    #[serde(default)]
+    pub state_reason: Option<String>,
+    #[serde(default)]
+    pub assignees: Vec<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    pub source: String,
+}
+
+impl IssueFacts {
+    pub fn key(&self) -> String {
+        IssueRef {
+            repo: self.repo.clone(),
+            number: self.number,
+        }
+        .key()
+    }
+
+    /// Closed without being done (not planned, duplicate).
+    pub fn is_dropped(&self) -> bool {
+        !self.is_open
+            && matches!(
+                self.state_reason.as_deref(),
+                Some("NOT_PLANNED" | "DUPLICATE")
+            )
+    }
+}
+
+const ISSUE_FIELDS: &str = "number title url state stateReason assignees(first:10){nodes{login}} labels(first:10){nodes{name}}";
+
+/// One GraphQL document for many issues, grouped by repository with aliases. Repos are
+/// validated before interpolation; numbers are integers.
+pub fn issue_graphql_query(issues: &[IssueRef]) -> Option<String> {
+    let mut by_repo: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    for issue in issues {
+        if valid_repo(&issue.repo) {
+            by_repo
+                .entry(issue.repo.as_str())
+                .or_default()
+                .push(issue.number);
+        }
+    }
+    if by_repo.is_empty() {
+        return None;
+    }
+    let mut query = String::from("query{");
+    for (r, (repo, numbers)) in by_repo.iter_mut().enumerate() {
+        numbers.sort_unstable();
+        numbers.dedup();
+        let (owner, name) = repo.split_once('/')?;
+        query.push_str(&format!(
+            "r{r}:repository(owner:\"{owner}\",name:\"{name}\"){{"
+        ));
+        for number in numbers {
+            query.push_str(&format!(
+                "i{number}:issue(number:{number}){{{ISSUE_FIELDS}}}"
+            ));
+        }
+        query.push('}');
+    }
+    query.push('}');
+    Some(query)
+}
+
+pub fn gh_issue_args(issues: &[IssueRef]) -> Option<Vec<String>> {
+    Some(vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={}", issue_graphql_query(issues)?),
+    ])
+}
+
+/// Strings under `key` of each object in the array at `pointer`.
+fn names_at(node: &Value, pointer: &str, key: &str) -> Vec<String> {
+    node.pointer(pointer)
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|i| str_field(i, key)).collect())
+        .unwrap_or_default()
+}
+
+/// Parses `gh api graphql` output for [`issue_graphql_query`]. Numbers that are not issues
+/// (null nodes) are skipped.
+pub fn parse_issue_graphql(stdout: &str, issues: &[IssueRef]) -> Vec<IssueFacts> {
+    let Ok(root) = serde_json::from_str::<Value>(stdout) else {
+        return Vec::new();
+    };
+    let Some(data) = root.get("data") else {
+        return Vec::new();
+    };
+    let mut repos: Vec<&str> = issues
+        .iter()
+        .filter(|i| valid_repo(&i.repo))
+        .map(|i| i.repo.as_str())
+        .collect();
+    repos.sort_unstable();
+    repos.dedup();
+    let mut facts = Vec::new();
+    for (r, repo) in repos.iter().enumerate() {
+        let Some(repo_node) = data.get(format!("r{r}")).filter(|v| v.is_object()) else {
+            continue;
+        };
+        for issue in issues.iter().filter(|i| i.repo == *repo) {
+            let Some(node) = repo_node
+                .get(format!("i{}", issue.number))
+                .filter(|v| v.is_object())
+            else {
+                continue;
+            };
+            facts.push(IssueFacts {
+                repo: issue.repo.clone(),
+                number: issue.number,
+                title: str_field(node, "title").unwrap_or_default(),
+                url: str_field(node, "url").unwrap_or_else(|| issue.url()),
+                is_open: node.get("state").and_then(Value::as_str) != Some("CLOSED"),
+                state_reason: str_field(node, "stateReason"),
+                assignees: names_at(node, "/assignees/nodes", "login"),
+                labels: names_at(node, "/labels/nodes", "name"),
+                source: crate::manifest::GITHUB_PR_GH.into(),
+            });
+        }
+    }
+    facts
+}
+
+pub fn curl_issue_args(issue: &IssueRef) -> Option<Vec<String>> {
+    let mut args = curl_rest_args(&PrRef {
+        repo: issue.repo.clone(),
+        number: issue.number,
+    })?;
+    *args.last_mut()? = format!(
+        "https://api.github.com/repos/{}/issues/{}",
+        issue.repo, issue.number
+    );
+    Some(args)
+}
+
+pub fn parse_issue_rest(stdout: &str, issue: &IssueRef) -> Option<IssueFacts> {
+    let node: Value = serde_json::from_str(stdout).ok()?;
+    if node.get("number")?.as_u64()? != issue.number {
+        return None;
+    }
+    Some(IssueFacts {
+        repo: issue.repo.clone(),
+        number: issue.number,
+        title: str_field(&node, "title").unwrap_or_default(),
+        url: str_field(&node, "html_url").unwrap_or_else(|| issue.url()),
+        is_open: node.get("state").and_then(Value::as_str) != Some("closed"),
+        state_reason: str_field(&node, "state_reason").map(|s| s.to_ascii_uppercase()),
+        assignees: names_at(&node, "/assignees", "login"),
+        labels: names_at(&node, "/labels", "name"),
+        source: crate::manifest::GITHUB_PR_REST.into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,6 +716,48 @@ mod tests {
                 .last()
                 .unwrap()
                 .ends_with("/repos/a/b/releases/latest")
+        );
+    }
+
+    #[test]
+    fn issue_query_batches_and_parses_graphql_and_rest() {
+        let refs = [
+            IssueRef {
+                repo: "a/b".into(),
+                number: 3,
+            },
+            IssueRef {
+                repo: "a/b".into(),
+                number: 4,
+            },
+        ];
+        let q = issue_graphql_query(&refs).unwrap();
+        assert!(q.starts_with(
+            "query{r0:repository(owner:\"a\",name:\"b\"){i3:issue(number:3){number title"
+        ));
+        let out = r#"{"data":{"r0":{"i3":{"number":3,"title":"Bug","url":"u","state":"CLOSED",
+            "stateReason":"NOT_PLANNED","assignees":{"nodes":[{"login":"ana"}]},
+            "labels":{"nodes":[{"name":"bug"}]}},"i4":null}}}"#;
+        let facts = parse_issue_graphql(out, &refs);
+        assert_eq!(facts.len(), 1);
+        assert!(!facts[0].is_open && facts[0].is_dropped());
+        assert_eq!(facts[0].assignees, ["ana"]);
+        assert_eq!(facts[0].key(), "gh-issue:a/b#3");
+
+        let rest = parse_issue_rest(
+            r#"{"number":3,"title":"Bug","html_url":"h","state":"open","state_reason":null,
+                "assignees":[{"login":"ana"},{"login":"leo"}],"labels":[{"name":"bug"}]}"#,
+            &refs[0],
+        )
+        .unwrap();
+        assert!(rest.is_open && rest.assignees.len() == 2 && rest.labels == ["bug"]);
+        assert!(parse_issue_rest(r#"{"message":"Not Found"}"#, &refs[0]).is_none());
+        assert!(
+            curl_issue_args(&refs[0])
+                .unwrap()
+                .last()
+                .unwrap()
+                .ends_with("/repos/a/b/issues/3")
         );
     }
 

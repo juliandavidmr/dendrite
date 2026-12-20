@@ -1204,3 +1204,41 @@ fn focusing_an_offscreen_block_scrolls_it_into_view(cx: &mut TestAppContext) {
         "yParagraph 349 with enough words to wrap a little"
     );
 }
+
+#[gpui::test]
+fn an_issue_link_becomes_an_entity_with_facts_for_the_pill_and_the_ai(cx: &mut TestAppContext) {
+    let (editor, cx, _) = setup(
+        cx,
+        &["# Tickets\nTickets pendientes por owner:\nhttps://github.com/acme/api/issues/3"],
+    );
+    editor.update_in(cx, |editor, window, cx| {
+        editor.context.note = None;
+        editor.sync_context(window, cx);
+        let ctx = editor.context.note.as_ref().unwrap();
+        let entity = ctx.entities[0].clone();
+        assert_eq!(entity.key, "gh-issue:acme/api#3");
+        assert!(editor.has_context_pills(ctx.block_ids[entity.block]));
+        assert!(ctx.pr_refs().is_empty() && ctx.issue_refs().len() == 1);
+
+        let note_id = ctx.note_id;
+        let result = notes_context::FetchResult {
+            issues: vec![notes_context::IssueFacts {
+                repo: "acme/api".into(),
+                number: 3,
+                title: "Login fails".into(),
+                url: "https://github.com/acme/api/issues/3".into(),
+                is_open: true,
+                state_reason: None,
+                assignees: vec!["ana".into()],
+                labels: vec![],
+                source: notes_context::manifest::GITHUB_PR_GH.into(),
+            }],
+            ..Default::default()
+        };
+        editor.apply_fetch(note_id, result);
+        assert!(editor.next_refresh_in_ms().is_some(), "issues stay fresh");
+        let sidecar = editor.context_sidecar().unwrap();
+        assert_eq!(sidecar["entities"][0]["facts"]["state"], "open");
+        assert_eq!(sidecar["entities"][0]["facts"]["assignees"][0], "ana");
+    });
+}

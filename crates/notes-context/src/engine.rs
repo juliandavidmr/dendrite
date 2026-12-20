@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 use crate::{
-    entity::{PrRef, ReleaseRef},
+    entity::{IssueRef, PrRef, ReleaseRef},
     exec::{Exec, display_command},
-    github::{self, PrFacts, ReleaseFacts},
+    github::{self, IssueFacts, PrFacts, ReleaseFacts},
     manifest::{self, ProviderManifest},
     redact::redact,
     tools::{ToolId, ToolInfo},
@@ -21,6 +21,7 @@ pub const REST_LIMIT: usize = 12;
 pub struct FetchResult {
     pub facts: Vec<PrFacts>,
     pub releases: Vec<ReleaseFacts>,
+    pub issues: Vec<IssueFacts>,
     pub runs: Vec<ToolRun>,
     /// The preferred tool for these entities, when it was not ready (drives `?` pills and
     /// install suggestions).
@@ -96,13 +97,14 @@ pub fn fetch_pull_requests(
     result
 }
 
-/// Pull requests and releases in one pass; both go through the GitHub provider chain.
+/// Pull requests, releases and issues in one pass; all go through the GitHub provider chain.
 pub fn fetch_github(
     exec: &dyn Exec,
     tools: &[ToolInfo],
     manifests: &[ProviderManifest],
     prs: &[PrRef],
     releases: &[ReleaseRef],
+    issues: &[IssueRef],
     now_ms: i64,
 ) -> FetchResult {
     let mut result = if prs.is_empty() {
@@ -118,6 +120,134 @@ pub fn fetch_github(
         result.deferred.extend(more.deferred);
         result.unavailable = result.unavailable.or(more.unavailable);
     }
+    if !issues.is_empty() {
+        let more = fetch_issues(exec, tools, manifests, issues, now_ms);
+        result.issues = more.issues;
+        result.runs.extend(more.runs);
+        result.unresolved.extend(more.unresolved);
+        result.deferred.extend(more.deferred);
+        result.unavailable = result.unavailable.or(more.unavailable);
+    }
+    result
+}
+
+/// Issues through the same chain as pull requests: `gh` GraphQL, then the public REST API
+/// through `curl`.
+pub fn fetch_issues(
+    exec: &dyn Exec,
+    tools: &[ToolInfo],
+    manifests: &[ProviderManifest],
+    issues: &[IssueRef],
+    now_ms: i64,
+) -> FetchResult {
+    let mut result = FetchResult::default();
+    let mut pending: Vec<IssueRef> = Vec::new();
+    for issue in issues {
+        if !pending.contains(issue) {
+            pending.push(issue.clone());
+        }
+    }
+    let chain = manifest::chain_for(manifests, "github_pr");
+    if let Some(primary) = chain.first()
+        && ready(tools, primary.tool).is_none()
+    {
+        result.unavailable = Some(primary.tool);
+    }
+    for provider in chain {
+        if pending.is_empty() {
+            break;
+        }
+        let Some(path) = ready(tools, provider.tool).and_then(|t| t.path.as_deref()) else {
+            continue;
+        };
+        let runs_before = result.runs.len();
+        let rest = provider.id == manifest::GITHUB_PR_REST;
+        if rest {
+            result.deferred = pending.iter().skip(REST_LIMIT).map(IssueRef::key).collect();
+        }
+        // (issues asked for, argv, what came back) per command.
+        let mut resolved = Vec::new();
+        let batches: Vec<&[IssueRef]> = match provider.id.as_str() {
+            manifest::GITHUB_PR_GH => pending.chunks(GRAPHQL_BATCH).collect(),
+            manifest::GITHUB_PR_REST
+                if provider.allow_hosts.iter().any(|h| h == "api.github.com") =>
+            {
+                pending.chunks(1).take(REST_LIMIT).collect()
+            }
+            _ => Vec::new(),
+        };
+        for batch in batches {
+            let args = if rest {
+                github::curl_issue_args(&batch[0])
+            } else {
+                github::gh_issue_args(batch)
+            };
+            let Some(args) = args else {
+                continue;
+            };
+            let timeout = Duration::from_secs(if rest { 10 } else { 20 });
+            let (parsed, error) = match exec.run(path, &args, timeout) {
+                Ok(out) => {
+                    let parsed: Vec<IssueFacts> = if rest {
+                        github::parse_issue_rest(&out.stdout, &batch[0])
+                            .into_iter()
+                            .collect()
+                    } else {
+                        github::parse_issue_graphql(&out.stdout, batch)
+                    };
+                    let error = if out.timed_out {
+                        Some("timed out".to_owned())
+                    } else if parsed.is_empty() {
+                        Some(
+                            first_line(&out.stderr)
+                                .or_else(|| first_line(&out.stdout).filter(|_| rest))
+                                .unwrap_or("no data returned")
+                                .to_owned(),
+                        )
+                    } else {
+                        None
+                    };
+                    (parsed, error)
+                }
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            };
+            result.runs.push(ToolRun {
+                tool: provider.tool,
+                provider_id: provider.id.clone(),
+                purpose: if rest {
+                    crate::manifest::PURPOSE_ISSUE_REST.into()
+                } else {
+                    crate::manifest::PURPOSE_ISSUE_GH.into()
+                },
+                command: if rest {
+                    display_command("curl", &args)
+                } else {
+                    format!(
+                        "{} ({} issue{})",
+                        display_command("gh", &args),
+                        batch.len(),
+                        if batch.len() == 1 { "" } else { "s" }
+                    )
+                },
+                entity_keys: batch.iter().map(IssueRef::key).collect(),
+                at_ms: now_ms,
+                ok: error.is_none(),
+                error: error.map(|e| redact(&e)),
+            });
+            resolved.extend(parsed);
+        }
+        pending.retain(|i| !resolved.iter().any(|f| f.key() == i.key()));
+        let answered = !resolved.is_empty() || result.runs[runs_before..].iter().any(|r| r.ok);
+        result.issues.extend(resolved);
+        if answered {
+            break;
+        }
+    }
+    result.unresolved = pending
+        .iter()
+        .map(IssueRef::key)
+        .filter(|k| !result.deferred.contains(k))
+        .collect();
     result
 }
 
@@ -525,6 +655,7 @@ mod tests {
             &builtin_providers(),
             &[],
             &releases,
+            &[],
             7,
         );
         assert_eq!(gh.releases.len(), 1);
@@ -538,11 +669,41 @@ mod tests {
             &builtin_providers(),
             &[],
             &releases,
+            &[],
             7,
         );
         assert_eq!(curl.unavailable, Some(ToolId::Gh));
         assert_eq!(curl.releases[0].source, manifest::GITHUB_PR_REST);
         assert_eq!(curl.releases[0].url, "h");
+    }
+
+    #[test]
+    fn fetches_issues_with_gh_and_falls_back_to_curl() {
+        let issues = [IssueRef {
+            repo: "a/b".into(),
+            number: 3,
+        }];
+        let mut exec = FakeExec::default();
+        exec.responses.insert(
+            "gh api graphql -f query=query{r0:repository(owner:\"a\",name:\"b\"){i3:issue".into(),
+            FakeExec::ok(
+                r#"{"data":{"r0":{"i3":{"number":3,"title":"Bug","url":"u","state":"OPEN","assignees":{"nodes":[{"login":"ana"}]}}}}}"#,
+            ),
+        );
+        exec.responses.insert(
+            "curl -sS --fail-with-body --max-time 8 --proto =https -H Accept: application/vnd.github+json -H User-Agent: dendrite-notes https://api.github.com/repos/a/b/issues/3".into(),
+            FakeExec::ok(r#"{"number":3,"state":"closed","html_url":"h"}"#),
+        );
+        let tools = [ready(ToolId::Gh), ready(ToolId::Curl)];
+        let gh = fetch_github(&exec, &tools, &builtin_providers(), &[], &[], &issues, 7);
+        assert_eq!(gh.issues.len(), 1);
+        assert!(gh.issues[0].is_open && gh.issues[0].assignees == ["ana"]);
+        assert!(gh.unresolved.is_empty() && gh.runs[0].command.ends_with("(1 issue)"));
+
+        let tools = [tool(ToolId::Gh, ToolStatus::Missing), ready(ToolId::Curl)];
+        let curl = fetch_github(&exec, &tools, &builtin_providers(), &[], &[], &issues, 7);
+        assert_eq!(curl.unavailable, Some(ToolId::Gh));
+        assert!(!curl.issues[0].is_open && curl.issues[0].url == "h");
     }
 
     #[test]

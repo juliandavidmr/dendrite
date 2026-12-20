@@ -19,15 +19,15 @@ pub mod tools;
 pub mod usage;
 
 pub use claims::{Claim, ClaimPredicate, ListItem, detect_claims};
-pub use engine::{FetchResult, fetch_github, fetch_pull_requests, fetch_releases};
+pub use engine::{FetchResult, fetch_github, fetch_issues, fetch_pull_requests, fetch_releases};
 pub use entity::{
-    BlockText, EntityKind, EntityRef, PrRef, ReleaseRef, infer_default_repo, recognize,
+    BlockText, EntityKind, EntityRef, IssueRef, PrRef, ReleaseRef, infer_default_repo, recognize,
 };
 pub use exec::{CmdOutput, Exec, SystemExec};
-pub use github::{CheckState, PrFacts, PrPhase, PrState, ReleaseFacts};
+pub use github::{CheckState, IssueFacts, PrFacts, PrPhase, PrState, ReleaseFacts};
 pub use manifest::{
-    PURPOSE_PR_GH, PURPOSE_PR_REST, PURPOSE_RELEASE_GH, PURPOSE_RELEASE_REST, ProviderManifest,
-    Tier, builtin_providers, merge_overrides,
+    PURPOSE_ISSUE_GH, PURPOSE_ISSUE_REST, PURPOSE_PR_GH, PURPOSE_PR_REST, PURPOSE_RELEASE_GH,
+    PURPOSE_RELEASE_REST, ProviderManifest, Tier, builtin_providers, merge_overrides,
 };
 pub use notify::{Notification, NotificationCenter, NotificationKind, ToolNeed};
 pub use stack::{StackCheck, StackDirection, StackInfo, check_stack_order, compute_stacks};

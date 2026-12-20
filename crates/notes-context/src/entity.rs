@@ -25,6 +25,27 @@ impl PrRef {
     }
 }
 
+/// An issue reference, normalized to `owner/repo` + number.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct IssueRef {
+    pub repo: String,
+    pub number: u64,
+}
+
+impl IssueRef {
+    pub fn key(&self) -> String {
+        format!(
+            "gh-issue:{}#{}",
+            self.repo.to_ascii_lowercase(),
+            self.number
+        )
+    }
+
+    pub fn url(&self) -> String {
+        format!("https://github.com/{}/issues/{}", self.repo, self.number)
+    }
+}
+
 /// A repository's releases: the latest one, or a specific tag.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct ReleaseRef {
@@ -56,6 +77,7 @@ impl ReleaseRef {
 pub enum EntityKind {
     GithubPr(PrRef),
     GithubRelease(ReleaseRef),
+    GithubIssue(IssueRef),
 }
 
 impl EntityKind {
@@ -63,6 +85,7 @@ impl EntityKind {
         match self {
             Self::GithubPr(_) => "github_pr",
             Self::GithubRelease(_) => "github_release",
+            Self::GithubIssue(_) => "github_issue",
         }
     }
 
@@ -70,6 +93,7 @@ impl EntityKind {
         match self {
             Self::GithubPr(pr) => &pr.repo,
             Self::GithubRelease(release) => &release.repo,
+            Self::GithubIssue(issue) => &issue.repo,
         }
     }
 }
@@ -194,19 +218,20 @@ fn release_refs(text: &str, out: &mut Vec<ReleaseRef>) {
     }
 }
 
-/// `github.com/owner/repo/pull/123` anywhere in `text`.
-fn url_refs(text: &str, out: &mut Vec<PrRef>) {
+/// `github.com/owner/repo/<kind>/123` anywhere in `text`, as `(owner/repo, number)`.
+fn numbered_url_refs(text: &str, kind: &str) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
     let mut rest = text;
     while let Some(at) = rest.find("github.com/") {
         let tail = &rest[at + "github.com/".len()..];
         rest = tail;
         let mut parts = tail.splitn(4, '/');
-        let (Some(owner), Some(name), Some(kind), Some(num)) =
+        let (Some(owner), Some(name), Some(found), Some(num)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
-        if kind != "pull" {
+        if found != kind {
             continue;
         }
         let repo = format!("{owner}/{name}");
@@ -217,9 +242,19 @@ fn url_refs(text: &str, out: &mut Vec<PrRef>) {
         if let Ok(number) = num[..digits].parse::<u64>()
             && number > 0
         {
-            out.push(PrRef { repo, number });
+            out.push((repo, number));
         }
     }
+    out
+}
+
+/// `github.com/owner/repo/pull/123` anywhere in `text`.
+fn url_refs(text: &str, out: &mut Vec<PrRef>) {
+    out.extend(
+        numbered_url_refs(text, "pull")
+            .into_iter()
+            .map(|(repo, number)| PrRef { repo, number }),
+    );
 }
 
 /// `owner/repo#123` and, when a default repo is known, bare `#123`.
@@ -268,6 +303,12 @@ pub fn recognize(blocks: &[BlockText], default_repo: Option<&str>) -> Vec<Entity
                 releases
                     .into_iter()
                     .map(|r| (r.key(), EntityKind::GithubRelease(r))),
+            )
+            .chain(
+                numbered_url_refs(&block.text, "issues")
+                    .into_iter()
+                    .map(|(repo, number)| IssueRef { repo, number })
+                    .map(|i| (i.key(), EntityKind::GithubIssue(i))),
             );
         let mut seen = Vec::new();
         for (key, kind) in kinds {
@@ -352,7 +393,7 @@ mod tests {
     fn ignores_non_references() {
         assert!(prs("# Heading", Some("a/b")).is_empty());
         assert!(prs("color #ff0000 and #12abc", Some("a/b")).is_empty());
-        assert!(prs("https://github.com/a/b/issues/3", None).is_empty());
+        assert!(prs("https://github.com/a/b/issuesx/3", None).is_empty());
         // Quotes end a token: only the valid `repo/x` tail is taken.
         assert_eq!(prs("bad\"repo/x#3", None), ["gh-pr:repo/x#3"]);
     }
@@ -405,6 +446,17 @@ mod tests {
         assert!(keys("https://github.com/acme/api/releasesx").is_empty());
         // Release links never count towards the default repo for bare `#N`.
         let blocks = [BlockText::new("https://github.com/a/b/releases #3")];
+        assert!(infer_default_repo(&blocks).is_none());
+    }
+
+    #[test]
+    fn recognizes_issue_urls_apart_from_pull_requests() {
+        assert_eq!(
+            prs("https://github.com/Acme/Api/issues/3#issuecomment-1", None),
+            ["gh-issue:acme/api#3"]
+        );
+        // Issue links never count towards the default repo for bare `#N`.
+        let blocks = [BlockText::new("https://github.com/a/b/issues/3 #4")];
         assert!(infer_default_repo(&blocks).is_none());
     }
 
