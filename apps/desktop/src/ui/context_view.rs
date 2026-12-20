@@ -161,6 +161,21 @@ impl Editor {
         }
     }
 
+    /// Whether `block_id` may show context pills (entity, claim or stack warning).
+    pub(super) fn has_context_pills(&self, block_id: BlockId) -> bool {
+        let Some(ctx) = self.context.note.as_ref() else {
+            return false;
+        };
+        let Some(index) = ctx.block_index(block_id) else {
+            return false;
+        };
+        ctx.entity_for_block(index).is_some()
+            || ctx.claims.iter().any(|c| {
+                c.source_block == index
+                    || c.items.first().and_then(|i| i.blocks.first()) == Some(&index)
+            })
+    }
+
     pub(super) fn render_context_pills(
         &self,
         block_id: BlockId,
@@ -411,16 +426,35 @@ impl Editor {
             }
         }
 
+        let widths = self.blocks.context_pill_widths.clone();
+        let editor = cx.entity().downgrade();
+        // Records the rendered width so the next layout knows whether the pills still fit
+        // after the line's last character.
+        let probe = gpui::canvas(
+            move |bounds, _, cx| {
+                if widths.borrow_mut().insert(block_id, bounds.size.width)
+                    != Some(bounds.size.width)
+                {
+                    let editor = editor.clone();
+                    cx.defer(move |cx| {
+                        editor.update(cx, |_, cx| cx.notify()).ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
         (!pills.is_empty()).then(|| {
             div()
+                .relative()
                 .flex_shrink_0()
-                .max_w(px(320.))
-                .pt(px(3.))
                 .flex()
-                .flex_wrap()
-                .justify_end()
                 .items_center()
                 .gap_1()
+                .child(probe)
                 .children(pills)
                 .into_any_element()
         })

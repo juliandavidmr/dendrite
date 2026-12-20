@@ -502,6 +502,8 @@ pub(super) struct BlockEditorState {
     pub active_input_settle: std::rc::Rc<Cell<u8>>,
     /// Width of each unfocused annotated block from the last frame (same purpose).
     pub annotated_widths: std::rc::Rc<RefCell<std::collections::HashMap<BlockId, Pixels>>>,
+    /// Rendered width of each block's context pills last frame, to place them after text.
+    pub context_pill_widths: std::rc::Rc<RefCell<std::collections::HashMap<BlockId, Pixels>>>,
     /// Placeholder currently set on the shared input (it depends on the block type).
     pub input_placeholder: &'static str,
     /// Decoded image handles by asset hash (`None` = missing or unreadable asset).
@@ -555,6 +557,7 @@ impl BlockEditorState {
             active_input_width: std::rc::Rc::new(Cell::new(px(0.))),
             active_input_settle: std::rc::Rc::default(),
             annotated_widths: std::rc::Rc::default(),
+            context_pill_widths: std::rc::Rc::default(),
             input_placeholder: "",
             images: std::collections::HashMap::new(),
             image_resize: None,
@@ -659,6 +662,26 @@ fn record_block_typing(
 }
 
 type BlockAnnotation = (usize, AnnotationRow);
+
+/// Width assumed for a block's context pills before their first layout.
+const CONTEXT_PILLS_DEFAULT_WIDTH: f32 = 90.0;
+
+/// The annotation slot that renders `block_id`'s context pills on source line `line`.
+fn context_slot(line: usize, block_id: BlockId) -> AnnotationRow {
+    AnnotationRow {
+        line,
+        anchor_byte: 0,
+        kind: notes_domain::InlineCalcKind::Notice,
+        expression: String::new(),
+        display: String::new(),
+        is_error: false,
+        ends_with_equals: false,
+        is_ai: false,
+        is_section_total: false,
+        is_loading: false,
+        context_block: Some(block_id),
+    }
+}
 
 /// Converts a slice of `TextRun`s into a GPUI `StyledText` with native highlights
 /// for bold, italic, underline, strikethrough, inline code, links, and colors.
@@ -3082,8 +3105,8 @@ impl Editor {
             let compact =
                 is_list_block(block) && index > 0 && is_list_block(&blocks_snapshot[index - 1]);
 
-            let block_annotations: Vec<_> = projection
-                .span_for_block(block.id)
+            let span = projection.span_for_block(block.id);
+            let mut block_annotations: Vec<_> = span
                 .map(|span| {
                     annotations
                         .iter()
@@ -3092,6 +3115,13 @@ impl Editor {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            if self.has_context_pills(block.id) {
+                // Context pills ride on the block's last line, after any calculation pill.
+                let (global, local) = span
+                    .filter(|span| !span.lines.is_empty())
+                    .map_or((0, 0), |span| (span.lines.end - 1, span.lines.len() - 1));
+                block_annotations.push((local, context_slot(global, block.id)));
+            }
 
             let row_el = self.render_block_row(
                 index,
@@ -3711,7 +3741,6 @@ impl Editor {
             window,
             cx,
         );
-        let context_pills = self.render_context_pills(block_id, cx);
         let remaining_pills = (!block.is_text_block() && !annotations.is_empty()).then(|| {
             div().flex().flex_wrap().gap_1().children(
                 annotations
@@ -3782,8 +3811,7 @@ impl Editor {
                             .gap_1()
                             .child(content)
                             .when_some(remaining_pills, |column, pills| column.child(pills)),
-                    )
-                    .when_some(context_pills, |row, pills| row.child(pills)),
+                    ),
             )
             .into_any_element()
     }
@@ -3832,6 +3860,20 @@ impl Editor {
         };
         let mut total = px(0.);
         for (index, row) in rows.iter().enumerate() {
+            if index > 0 {
+                total += px(4.);
+            }
+            if let Some(block_id) = row.context_block {
+                // Measured last frame; a typical single pill until then.
+                total += self
+                    .blocks
+                    .context_pill_widths
+                    .borrow()
+                    .get(&block_id)
+                    .copied()
+                    .unwrap_or(px(CONTEXT_PILLS_DEFAULT_WIDTH));
+                continue;
+            }
             let parts = self.pill_parts(row);
             // px_2 on both sides plus the 1px border.
             total += px(18.) + measure(parts.label.into(), FontWeight::MEDIUM, window);
@@ -3840,14 +3882,16 @@ impl Editor {
                     .min(px(CALC_PILL_EXPRESSION_MAX))
                     + px(4.);
             }
-            if index > 0 {
-                total += px(4.);
-            }
         }
         total
     }
 
     fn render_calculation_pill(&self, row: &AnnotationRow, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(block_id) = row.context_block {
+            return self
+                .render_context_pills(block_id, cx)
+                .unwrap_or_else(|| div().into_any_element());
+        }
         let line = row.line;
         let PillParts { label, expression } = self.pill_parts(row);
         let tooltip = SharedString::from(row.expression.clone());

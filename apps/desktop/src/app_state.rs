@@ -1321,6 +1321,9 @@ pub struct AnnotationRow {
     /// "Σ 170" there, since "Monitoreo: 35 = 170" would claim the addend is the total.
     pub is_section_total: bool,
     pub is_loading: bool,
+    /// Not a calculation: a slot for the context engine's pills (PR state, release…) on the
+    /// block's last line, so they follow its text like calculation pills do.
+    pub context_block: Option<notes_domain::BlockId>,
 }
 
 fn line_ends_with_prompt(line_text: &str) -> bool {
@@ -1357,6 +1360,7 @@ pub fn annotations(text: &str) -> Vec<AnnotationRow> {
                 is_ai: false,
                 is_section_total: false,
                 is_loading: false,
+                context_block: None,
             })
         })
         .collect()
@@ -1569,6 +1573,7 @@ fn merge_ai_annotations(
             is_ai: true,
             is_section_total,
             is_loading,
+            context_block: None,
         });
     }
     rows.sort_by_key(|row| row.line);
