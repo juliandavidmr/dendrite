@@ -151,6 +151,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let state = app_state::Desktop::new(SqliteNoteStore::open(&db_path)?)?;
 
+    // Finder/Dock launches inherit a minimal PATH, so AI CLIs (claude, codex, …) would not
+    // be found. Publish the common locations now and refine with the login-shell PATH.
+    notes_ai::set_cli_search_path(notes_context::SystemExec::quick().search_path());
+    std::thread::spawn(|| {
+        notes_ai::set_cli_search_path(notes_context::SystemExec::discover().search_path());
+    });
+
     Application::new()
         .with_assets(ui::icons::Assets)
         .run(move |cx| {

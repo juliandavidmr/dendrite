@@ -3,7 +3,7 @@ use std::{
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    sync::mpsc,
+    sync::{RwLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -24,6 +24,47 @@ const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(30);
 const OPENCODE_CLI_TIMEOUT: Duration = Duration::from_secs(300);
 const CLI_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MINIMAL_CODEX_INSTRUCTIONS: &str = "You are Dendrite's reactive view compiler. Never call tools, shell commands, or MCP servers. Output ONLY valid JSON.\n";
+
+/// Search path for desktop CLI binaries. Apps launched from Finder/Dock inherit a minimal
+/// PATH (`/usr/bin:/bin:/usr/sbin:/sbin`), so a bare `claude` spawn fails even when the
+/// CLI is installed; the desktop app publishes the login-shell PATH here.
+static CLI_SEARCH_PATH: RwLock<Option<String>> = RwLock::new(None);
+
+/// Sets the PATH used to locate and run desktop CLIs (and the tools they spawn, e.g. `node`).
+pub fn set_cli_search_path(path: impl Into<String>) {
+    let path = path.into();
+    if let Ok(mut slot) = CLI_SEARCH_PATH.write() {
+        *slot = (!path.is_empty()).then_some(path);
+    }
+}
+
+fn cli_search_path() -> Option<String> {
+    CLI_SEARCH_PATH.read().ok().and_then(|slot| slot.clone())
+}
+
+/// Absolute path of a bare `program` name on `search_path`, if an executable exists there.
+fn resolve_program(program: &str, search_path: &str) -> Option<PathBuf> {
+    if program.contains(std::path::MAIN_SEPARATOR) {
+        return None;
+    }
+    std::env::split_paths(search_path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(program))
+        .find(|candidate| is_executable(candidate))
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
 
 enum StdoutDone {
     Early(Vec<u8>),
@@ -628,7 +669,17 @@ impl CommandRunner for ProcessRunner {
         let is_claude = is_program_name(program, "claude");
         let is_opencode = is_program_name(program, "opencode");
         let is_grok = is_program_name(program, "grok");
-        let mut command = Command::new(program);
+        let search_path = cli_search_path();
+        let resolved = search_path
+            .as_deref()
+            .and_then(|path| resolve_program(program, path));
+        let mut command = match &resolved {
+            Some(path) => Command::new(path),
+            None => Command::new(program),
+        };
+        if let Some(path) = &search_path {
+            command.env("PATH", path);
+        }
         if is_opencode {
             command.env("OPENCODE_PERMISSION", r#""deny""#);
             command.env("OPENCODE_DISABLE_CLAUDE_CODE", "1");

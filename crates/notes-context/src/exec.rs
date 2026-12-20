@@ -49,6 +49,14 @@ impl SystemExec {
         Self::with_path(build_search_path(&[&login, &inherited], home.as_deref()))
     }
 
+    /// Inherited PATH plus the common tool locations, without spawning the login shell.
+    /// Instant, so it is safe on the UI thread; [`Self::discover`] is more complete.
+    pub fn quick() -> Self {
+        let home = env::var_os("HOME").map(PathBuf::from);
+        let inherited = env::var("PATH").unwrap_or_default();
+        Self::with_path(build_search_path(&[&inherited], home.as_deref()))
+    }
+
     pub fn with_path(search_path: String) -> Self {
         Self { search_path }
     }

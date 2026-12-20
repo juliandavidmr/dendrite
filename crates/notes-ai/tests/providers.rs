@@ -1367,3 +1367,25 @@ fn agy_user_settings_replace_lockdown_settings() {
     let request = request(TaskCategory::ViewCompilation);
     assert_eq!(provider.complete(&request).unwrap().text, "answer");
 }
+
+/// Finder-launched apps inherit a PATH without `~/.local/bin` & co.: a bare CLI name must
+/// resolve through the published search path, which the child also receives as PATH.
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[test]
+fn process_runner_resolves_bare_cli_names_on_the_published_search_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("dendrite-cli-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("dendrite-fake-cli");
+    std::fs::write(&bin, "#!/bin/sh\nprintf '%s' \"$PATH\"\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // System dirs stay on the path so concurrent tests that spawn `sh` are unaffected.
+    let search_path = format!("{}:/usr/bin:/bin", dir.display());
+    notes_ai::set_cli_search_path(search_path.clone());
+    let output = ProcessRunner::default().run("dendrite-fake-cli", &[]);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert_eq!(output.unwrap(), search_path);
+}

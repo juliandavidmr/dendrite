@@ -12,7 +12,7 @@ mod http;
 mod mock;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use cli::{CommandRunner, DesktopCliProvider, ProcessRunner};
+pub use cli::{CommandRunner, DesktopCliProvider, ProcessRunner, set_cli_search_path};
 pub use compiler::{CompileOutcome, ViewSpecCompiler};
 pub use fast_mode::{
     FastModeMechanism, FastModeSupport, cli_fast_mode_support, cloud_fast_mode_support,

@@ -703,7 +703,12 @@ impl Editor {
         self.settings.cli_detect_job = Some(cx.spawn_in(window, async move |this, cx| {
             let (exec, detected) = executor
                 .spawn(async move {
-                    let exec = existing.unwrap_or_else(|| Arc::new(SystemExec::discover()));
+                    let exec = existing.unwrap_or_else(|| {
+                        let exec = Arc::new(SystemExec::discover());
+                        // A re-check may follow a fresh install: keep CLI spawns in sync.
+                        notes_ai::set_cli_search_path(exec.search_path());
+                        exec
+                    });
                     let clis: Vec<DesktopCli> = PROVIDERS
                         .iter()
                         .filter_map(|(kind, _)| match kind {
