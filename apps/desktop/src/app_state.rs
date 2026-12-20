@@ -1289,7 +1289,13 @@ Flour per serving: 125
                 self.headers
                     .iter()
                     .find(|header| header.id == *source)
-                    .map(|header| (header.id, display_title(&header.title), header.modified_at_ms))
+                    .map(|header| {
+                        (
+                            header.id,
+                            display_title(&header.title),
+                            header.modified_at_ms,
+                        )
+                    })
             })
             .collect();
         out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));

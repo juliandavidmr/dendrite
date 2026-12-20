@@ -24,12 +24,12 @@ pub use entity::{
     BlockText, EntityKind, EntityRef, PrRef, ReleaseRef, infer_default_repo, recognize,
 };
 pub use exec::{CmdOutput, Exec, SystemExec};
-pub use github::{CheckState, PrFacts, PrState, ReleaseFacts};
+pub use github::{CheckState, PrFacts, PrPhase, PrState, ReleaseFacts};
 pub use manifest::{
     PURPOSE_PR_GH, PURPOSE_PR_REST, PURPOSE_RELEASE_GH, PURPOSE_RELEASE_REST, ProviderManifest,
     Tier, builtin_providers, merge_overrides,
 };
-pub use notify::{Notification, NotificationCenter, NotificationKind};
+pub use notify::{Notification, NotificationCenter, NotificationKind, ToolNeed};
 pub use stack::{StackCheck, StackDirection, StackInfo, check_stack_order, compute_stacks};
 pub use tools::{ToolId, ToolInfo, ToolStatus, Version, detect_tools};
 pub use usage::{Purpose, ToolRun, ToolUsage, aggregate_usage};

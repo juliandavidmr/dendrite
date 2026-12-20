@@ -15,6 +15,16 @@ pub enum PrState {
     Merged,
 }
 
+/// What a reader sees a PR as: drafts are open PRs shown apart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrPhase {
+    Open,
+    Draft,
+    Merged,
+    Closed,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckState {
@@ -53,6 +63,15 @@ pub struct PrFacts {
 }
 
 impl PrFacts {
+    pub fn phase(&self) -> PrPhase {
+        match (self.state, self.is_draft) {
+            (PrState::Merged, _) => PrPhase::Merged,
+            (PrState::Closed, _) => PrPhase::Closed,
+            (PrState::Open, true) => PrPhase::Draft,
+            (PrState::Open, false) => PrPhase::Open,
+        }
+    }
+
     pub fn key(&self) -> String {
         PrRef {
             repo: self.repo.clone(),

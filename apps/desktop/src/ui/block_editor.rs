@@ -1767,10 +1767,7 @@ impl Editor {
             }
             SlashAction::InsertTable if block_id == menu.block_id && !remaining.is_empty() => {
                 let table = Block::table(
-                    vec![
-                        t!("editor.table_item"),
-                        t!("editor.table_value"),
-                    ],
+                    vec![t!("editor.table_item"), t!("editor.table_value")],
                     vec![vec!["".into(), "".into()]],
                 );
                 let table_id = self.blocks.doc.insert_block_after(Some(block_id), table);
@@ -1794,10 +1791,7 @@ impl Editor {
             SlashAction::InsertTable => {
                 if let Some(block) = self.blocks.doc.get_mut(block_id) {
                     block.kind = BlockKind::Table {
-                        headers: vec![
-                            t!("editor.table_item"),
-                            t!("editor.table_value"),
-                        ],
+                        headers: vec![t!("editor.table_item"), t!("editor.table_value")],
                         rows: vec![vec!["".into(), "".into()]],
                     };
                 }
@@ -3276,12 +3270,11 @@ impl Editor {
                     .push((local, context_slot(global, block.id)));
             }
         }
-        let strip_lenses = self
-            .state
-            .view
-            .is_none()
-            .then(|| super::lens_origin::strip_lenses(self.collected_suggestions()))
-            .unwrap_or_default();
+        let strip_lenses = if self.state.view.is_none() {
+            super::lens_origin::strip_lenses(self.collected_suggestions())
+        } else {
+            Vec::new()
+        };
         self.lens_marks = super::lens_origin::plan_lens_marks(
             &projection,
             &strip_lenses,

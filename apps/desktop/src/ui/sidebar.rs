@@ -218,7 +218,9 @@ pub(super) fn build_sidebar_rows(
                 let expanded = expanded_notes.contains(&id);
                 rows.push(SidebarRow::Note {
                     id,
-                    title: crate::app_state::plain_inline(&crate::app_state::display_title(&note.title)),
+                    title: crate::app_state::plain_inline(&crate::app_state::display_title(
+                        &note.title,
+                    )),
                     preview: preview_for(id),
                     depth,
                     expanded,

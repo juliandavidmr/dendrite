@@ -1006,6 +1006,7 @@ impl Editor {
                         })),
                 );
             }
+            let (title, body) = super::context::notification_text(n);
             list.push(
                 div()
                     .px_3()
@@ -1028,7 +1029,7 @@ impl Editor {
                                     .text_size(px(13.))
                                     .font_medium()
                                     .text_color(theme::ink())
-                                    .child(n.title.clone()),
+                                    .child(title),
                             )
                             .child(
                                 div()
@@ -1042,7 +1043,7 @@ impl Editor {
                         div()
                             .text_size(px(12.))
                             .text_color(theme::ink_muted())
-                            .child(n.body.clone()),
+                            .child(body),
                     )
                     .child(actions)
                     .into_any_element(),

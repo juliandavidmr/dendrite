@@ -13,10 +13,10 @@ use std::{
 use gpui::{ClipboardItem, Context, Task, Window};
 use notes_context::{
     BlockText, Claim, ClaimPredicate, EntityKind, EntityRef, Exec, Notification,
-    NotificationCenter, NotificationKind, PrFacts, PrRef, PrState, ProviderManifest, ReleaseFacts,
-    ReleaseRef, StackCheck, StackInfo, SystemExec, ToolId, ToolInfo, ToolRun, ToolStatus,
-    check_stack_order, compute_stacks, detect_claims, detect_tools, fetch_github,
-    infer_default_repo, now_ms, recognize,
+    NotificationCenter, NotificationKind, PrFacts, PrPhase, PrRef, PrState, ProviderManifest,
+    ReleaseFacts, ReleaseRef, StackCheck, StackInfo, SystemExec, ToolId, ToolInfo, ToolNeed,
+    ToolRun, ToolStatus, check_stack_order, compute_stacks, detect_claims, detect_tools,
+    fetch_github, infer_default_repo, now_ms, recognize,
 };
 use notes_domain::{Block, BlockId, BlockKind, NoteId};
 use notes_i18n::{t, tn};
@@ -200,31 +200,31 @@ fn tool_status_notification(
     manifests: &[ProviderManifest],
     now: i64,
 ) -> Option<Notification> {
-    let purposes: Vec<String> = manifests
-        .iter()
-        .filter(|m| m.tool == tool.id && m.enabled)
-        .map(|m| purpose_text(&m.purpose))
-        .collect();
-    let used = match needed_by.len() {
-        0 => return None,
-        1 => t!("context.notify.used_in_title", title = needed_by[0]),
-        n => tn!("context.notify.used_in", count = n),
+    if needed_by.is_empty() {
+        return None;
+    }
+    let need = ToolNeed {
+        notes: needed_by.to_vec(),
+        purpose: manifests
+            .iter()
+            .find(|m| m.tool == tool.id && m.enabled)
+            .map(|m| m.purpose.clone()),
     };
-    let purpose = purposes
-        .first()
-        .map(|p| t!("context.notify.purpose", purpose = lowercase_first(p)))
-        .unwrap_or_default();
-    let (id, kind, title) = match &tool.status {
+    let (id, kind) = match &tool.status {
         ToolStatus::Ready { .. } => return None,
         ToolStatus::Missing => (
             format!("tool-missing:{}", tool.id),
-            NotificationKind::ToolMissing { tool: tool.id },
-            t!("context.notify.tool_missing_title", tool = tool.id.label()),
+            NotificationKind::ToolMissing {
+                tool: tool.id,
+                need,
+            },
         ),
         ToolStatus::NeedsAuth { .. } => (
             format!("tool-auth:{}", tool.id),
-            NotificationKind::ToolNeedsAuth { tool: tool.id },
-            t!("context.notify.tool_auth_title", tool = tool.id.label()),
+            NotificationKind::ToolNeedsAuth {
+                tool: tool.id,
+                need,
+            },
         ),
         ToolStatus::Outdated { found, min } => (
             format!("tool-outdated:{}", tool.id),
@@ -232,22 +232,92 @@ fn tool_status_notification(
                 tool: tool.id,
                 found: found.clone(),
                 min: min.clone(),
+                need,
             },
+        ),
+    };
+    Some(Notification::new(id, kind, now))
+}
+
+/// Title and body of a bell notification in the current interface language, worded from
+/// its stored data so a language switch rewords old notifications too.
+pub(super) fn notification_text(notification: &Notification) -> (String, String) {
+    let need_body = |need: &ToolNeed| {
+        let used = match need.notes.as_slice() {
+            [] => String::new(),
+            [title] => t!(
+                "context.notify.used_in_title",
+                title = crate::app_state::display_title(title)
+            ),
+            notes => tn!("context.notify.used_in", count = notes.len()),
+        };
+        let purpose = need
+            .purpose
+            .as_deref()
+            .map(|p| {
+                t!(
+                    "context.notify.purpose",
+                    purpose = lowercase_first(&purpose_text(p))
+                )
+            })
+            .unwrap_or_default();
+        format!("{used}{purpose}.")
+    };
+    match &notification.kind {
+        NotificationKind::ToolMissing { tool, need } => (
+            t!("context.notify.tool_missing_title", tool = tool.label()),
+            need_body(need),
+        ),
+        NotificationKind::ToolNeedsAuth { tool, need } => (
+            t!("context.notify.tool_auth_title", tool = tool.label()),
+            need_body(need),
+        ),
+        NotificationKind::ToolOutdated {
+            tool,
+            found,
+            min,
+            need,
+        } => (
             t!(
                 "context.notify.tool_outdated_title",
-                tool = tool.id.label(),
+                tool = tool.label(),
                 found = found,
                 min = min
             ),
+            need_body(need),
         ),
-    };
-    Some(Notification::new(
-        id,
-        kind,
-        title,
-        format!("{used}{purpose}."),
-        now,
-    ))
+        NotificationKind::StackOutOfOrder { note_title, .. } => (
+            t!("context.notify.stack_title"),
+            t!(
+                "context.notify.stack_body",
+                title = crate::app_state::display_title(note_title)
+            ),
+        ),
+        NotificationKind::PrStateChanged {
+            entity_key,
+            pr_title,
+            from,
+            to,
+            ..
+        } => {
+            let from = phase_text(*from).to_lowercase();
+            let title = t!(
+                "context.notify.pr_state_title",
+                key = entity_key.trim_start_matches("gh-pr:"),
+                state = phase_text(*to).to_lowercase()
+            );
+            let body = if pr_title.is_empty() {
+                t!("context.notify.pr_state_from", from = from)
+            } else {
+                t!(
+                    "context.notify.pr_state_body",
+                    title = pr_title,
+                    from = from
+                )
+            };
+            (title, body)
+        }
+    }
 }
 
 /// "3 min ago" / "hace 3 min" for a timestamp, in the interface language.
@@ -289,17 +359,16 @@ fn tool_notification_ids(tool: ToolId) -> [String; 3] {
 
 /// Capitalized PR state word ("Merged", "Draft") in the current language.
 pub(super) fn pr_state_text(f: &PrFacts) -> String {
-    match (f.state, f.is_draft) {
-        (PrState::Merged, _) => t!("context.state.merged"),
-        (PrState::Closed, _) => t!("context.state.closed"),
-        (_, true) => t!("context.state.draft"),
-        _ => t!("context.state.open"),
-    }
+    phase_text(f.phase())
 }
 
-/// The state word inside notification text ("was merged").
-fn state_label(f: &PrFacts) -> String {
-    pr_state_text(f).to_lowercase()
+fn phase_text(phase: PrPhase) -> String {
+    match phase {
+        PrPhase::Merged => t!("context.state.merged"),
+        PrPhase::Closed => t!("context.state.closed"),
+        PrPhase::Draft => t!("context.state.draft"),
+        PrPhase::Open => t!("context.state.open"),
+    }
 }
 
 /// Status line shown under a tool's name. Versions come from the tool and stay as they are.
@@ -690,15 +759,12 @@ impl Editor {
                 .as_ref()
                 .map(|n| n.title.clone())
                 .unwrap_or_default();
-            let shown = crate::app_state::display_title(&title);
             let mut n = Notification::new(
                 format!("stack-order:{}", note_id.0),
                 NotificationKind::StackOutOfOrder {
                     note_id: note_id.0.to_string(),
-                    note_title: title.clone(),
+                    note_title: title,
                 },
-                t!("context.notify.stack_title"),
-                t!("context.notify.stack_body", title = shown),
                 now_ms(),
             );
             n.note_id = Some(note_id.0.to_string());
@@ -847,12 +913,7 @@ impl Editor {
             if let Some((old, _)) = self.context.facts.get(&key)
                 && old.state != facts.state
             {
-                changed_states.push((
-                    key.clone(),
-                    state_label(old),
-                    state_label(facts),
-                    facts.title.clone(),
-                ));
+                changed_states.push((key.clone(), old.phase(), facts.phase(), facts.title.clone()));
             }
             self.context.facts.insert(key, (facts.clone(), now));
         }
@@ -893,27 +954,16 @@ impl Editor {
             self.context.deferred.remove(&key);
         }
         self.context.deferred.extend(result.deferred);
-        for (key, from, to, title) in changed_states {
-            let headline = t!(
-                "context.notify.pr_state_title",
-                key = key.trim_start_matches("gh-pr:"),
-                state = to
-            );
-            let detail = if title.is_empty() {
-                t!("context.notify.pr_state_from", from = from)
-            } else {
-                t!("context.notify.pr_state_body", title = title, from = from)
-            };
+        for (key, from, to, pr_title) in changed_states {
             let mut n = Notification::new(
                 format!("pr-state:{key}"),
                 NotificationKind::PrStateChanged {
                     note_id: note_id.0.to_string(),
                     entity_key: key.clone(),
+                    pr_title,
                     from,
                     to,
                 },
-                headline,
-                detail,
                 now,
             );
             n.note_id = Some(note_id.0.to_string());
@@ -1420,11 +1470,9 @@ mod tests {
         let n =
             tool_status_notification(&gh, &["Sprint".into(), "Q3".into()], &manifests, 1).unwrap();
         assert_eq!(n.id, "tool-missing:gh");
-        assert_eq!(n.title, "GitHub CLI (gh) is not installed");
-        assert!(
-            n.body
-                .starts_with("Would be used in 2 notes to read pull request state")
-        );
+        let (title, body) = notification_text(&n);
+        assert_eq!(title, "GitHub CLI (gh) is not installed");
+        assert!(body.starts_with("Would be used in 2 notes to read pull request state"));
         let ready = ToolInfo {
             status: ToolStatus::Ready {
                 version: "2.6".into(),

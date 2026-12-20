@@ -234,6 +234,9 @@ impl Editor {
             .absolute()
             .top(px(-TAG_LIFT))
             .right_0()
+            // The tag overlaps the row above; without blocking, that row still counts as
+            // hovered under it and shows its add/drag controls. Wheel scrolling passes through.
+            .block_mouse_except_scroll()
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 this.lens_tag_hovered = *hovered;
                 if *hovered {

@@ -1,24 +1,41 @@
 //! Persistent notifications (the bell). One per dedupe key; muted keys never come back.
+//!
+//! Notifications store what happened ([`NotificationKind`] and its data), never display
+//! text: apps word them in the current interface language each time they are shown.
 
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::github::PrPhase;
 use crate::tools::ToolId;
+
+/// Why an unavailable tool matters: the notes that would use it and what for.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ToolNeed {
+    /// Titles of the notes whose content needs the tool (may be empty strings for
+    /// untitled notes).
+    pub notes: Vec<String>,
+    /// Purpose line of the first enabled provider using the tool (built-in or override).
+    pub purpose: Option<String>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NotificationKind {
     ToolMissing {
         tool: ToolId,
+        need: ToolNeed,
     },
     ToolNeedsAuth {
         tool: ToolId,
+        need: ToolNeed,
     },
     ToolOutdated {
         tool: ToolId,
         found: String,
         min: String,
+        need: ToolNeed,
     },
     /// A confirmed "ordered by stack" claim stopped holding after facts changed.
     StackOutOfOrder {
@@ -29,16 +46,17 @@ pub enum NotificationKind {
     PrStateChanged {
         note_id: String,
         entity_key: String,
-        from: String,
-        to: String,
+        pr_title: String,
+        from: PrPhase,
+        to: PrPhase,
     },
 }
 
 impl NotificationKind {
     pub fn tool(&self) -> Option<ToolId> {
         match self {
-            Self::ToolMissing { tool }
-            | Self::ToolNeedsAuth { tool }
+            Self::ToolMissing { tool, .. }
+            | Self::ToolNeedsAuth { tool, .. }
             | Self::ToolOutdated { tool, .. } => Some(*tool),
             _ => None,
         }
@@ -50,8 +68,6 @@ pub struct Notification {
     /// Dedupe key, e.g. `tool-missing:gh`.
     pub id: String,
     pub kind: NotificationKind,
-    pub title: String,
-    pub body: String,
     #[serde(default)]
     pub note_id: Option<String>,
     pub created_at_ms: i64,
@@ -65,18 +81,10 @@ pub struct Notification {
 }
 
 impl Notification {
-    pub fn new(
-        id: impl Into<String>,
-        kind: NotificationKind,
-        title: impl Into<String>,
-        body: impl Into<String>,
-        now_ms: i64,
-    ) -> Self {
+    pub fn new(id: impl Into<String>, kind: NotificationKind, now_ms: i64) -> Self {
         Self {
             id: id.into(),
             kind,
-            title: title.into(),
-            body: body.into(),
             note_id: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -115,7 +123,7 @@ impl NotificationCenter {
     }
 
     /// Inserts or refreshes. A resolved notification whose condition returns is reopened as
-    /// unread; an existing visible one keeps its read state but takes the new text.
+    /// unread; an existing visible one keeps its read state but takes the new data.
     /// Returns the stored notification when something changed (to persist it).
     pub fn upsert(&mut self, incoming: Notification) -> Option<Notification> {
         if self.muted.contains(&incoming.id) {
@@ -123,16 +131,11 @@ impl NotificationCenter {
         }
         if let Some(existing) = self.items.iter_mut().find(|n| n.id == incoming.id) {
             let reopened = existing.resolved;
-            let changed = reopened
-                || existing.title != incoming.title
-                || existing.body != incoming.body
-                || existing.kind != incoming.kind;
+            let changed = reopened || existing.kind != incoming.kind;
             if !changed {
                 return None;
             }
             existing.kind = incoming.kind;
-            existing.title = incoming.title;
-            existing.body = incoming.body;
             existing.note_id = incoming.note_id;
             existing.updated_at_ms = incoming.updated_at_ms;
             if reopened {
@@ -200,9 +203,13 @@ mod tests {
     fn missing(now: i64) -> Notification {
         Notification::new(
             "tool-missing:gh",
-            NotificationKind::ToolMissing { tool: ToolId::Gh },
-            "gh is not installed",
-            "Used in 1 note",
+            NotificationKind::ToolMissing {
+                tool: ToolId::Gh,
+                need: ToolNeed {
+                    notes: vec!["Sprint".into()],
+                    purpose: None,
+                },
+            },
             now,
         )
     }
@@ -225,6 +232,24 @@ mod tests {
         center.mute("tool-missing:gh");
         assert!(center.upsert(missing(6)).is_none());
         assert!(center.visible(7).is_empty());
+    }
+
+    #[test]
+    fn stores_data_not_text_and_round_trips_through_json() {
+        let n = Notification::new(
+            "pr-state:gh-pr:a/b#5",
+            NotificationKind::PrStateChanged {
+                note_id: "n".into(),
+                entity_key: "gh-pr:a/b#5".into(),
+                pr_title: "Fix auth".into(),
+                from: PrPhase::Open,
+                to: PrPhase::Merged,
+            },
+            1,
+        );
+        let json = serde_json::to_string(&n).unwrap();
+        assert!(!json.contains("\"title\"") && !json.contains("\"body\""));
+        assert_eq!(serde_json::from_str::<Notification>(&json).unwrap(), n);
     }
 
     #[test]
