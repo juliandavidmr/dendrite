@@ -203,7 +203,11 @@ impl Editor {
             .into_iter()
             .filter_map(|id| {
                 let header = headers.iter().find(|h| h.id == id)?;
-                Some((id, header.title.clone(), self.state.note_path(id)))
+                Some((
+                    id,
+                    crate::app_state::display_title(&header.title),
+                    self.state.note_path(id),
+                ))
             })
             .collect()
     }

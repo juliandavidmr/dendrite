@@ -1691,12 +1691,7 @@ impl Editor {
         }
         // Insert the page title as a link run (like Notion's page mention) followed by a plain
         // space so typing continues outside the link.
-        let title = candidate.title.trim().to_owned();
-        let title = if title.is_empty() {
-            t!("editor.untitled")
-        } else {
-            title
-        };
+        let title = crate::app_state::display_title(&candidate.title);
         let replacement = format!("{title} ");
         self.push_block_undo();
         self.blocks.active_input.update(cx, |input, cx| {
@@ -1895,6 +1890,7 @@ impl Editor {
                 .state
                 .note_headers()
                 .iter()
+                .filter(|h| !h.title.trim().is_empty())
                 .map(|h| (h.title.to_lowercase(), format!("dendrite:{}", h.id.0)))
                 .collect();
             self.blocks.doc.link_wikilinks(&|title| {
@@ -3339,8 +3335,7 @@ impl Editor {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .pt_4()
-                .pb(px(96.)),
+                .pt_4(),
             )
             .when_some(block_selection_toolbar, |root, bar| root.child(bar))
             .when_some(block_menu_popover, |root, menu| root.child(menu))
@@ -3396,6 +3391,11 @@ impl Editor {
         div()
             .w_full()
             .px(px(self.content_pad_x))
+            // The room below the note belongs to this last row, not the list's padding: the
+            // list paints a focused row scrolled out of view right after its last visible row,
+            // so empty padding there would show it (the title under the footer). Inside the
+            // footer, that row always lands below the viewport and is clipped.
+            .pb(px(96.))
             .flex()
             .flex_col()
             .child(add_bottom_btn)

@@ -131,7 +131,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             let store = SqliteNoteStore::open(db_path)?;
             let id = store.first_note_id()?.ok_or("No saved note to export")?;
-            let markdown = store.markdown(id)?.ok_or("Note not found")?;
+            let markdown = store.get(id)?.ok_or("Note not found")?.markdown;
             OpenOptions::new()
                 .write(true)
                 .create_new(true)

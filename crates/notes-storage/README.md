@@ -1,6 +1,6 @@
 # Notes storage
 
-The native SQLite store upgrades Phase 0 databases in one transaction. It preserves note UUIDs, source text, revisions, modification times, and pinned View Specs. Phase 0 had no creation timestamp, so migration uses the stored modification time. If duplicate legacy rows share a View Spec UUID, the newest row wins.
+The native SQLite store creates its schema on first open. During the beta there are no schema migrations: a database from another schema version is rejected and must be recreated.
 
 `create_note` assigns a UUID and initial revision. `upsert_note` stores a new note at revision 1 or updates a live note only when its input revision matches the stored revision. Use the returned Note for the next edit. `get_note` can read tombstones; search, the picker, and Markdown export exclude them. Settings and database backups are local and unencrypted; prefer environment-variable references over storing API keys.
 

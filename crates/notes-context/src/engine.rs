@@ -218,7 +218,7 @@ fn release_graphql(
         runs.push(ToolRun {
             tool: provider.tool,
             provider_id: provider.id.clone(),
-            purpose: "Read the latest release of a repository".into(),
+            purpose: crate::manifest::PURPOSE_RELEASE_GH.into(),
             command: format!(
                 "{} ({} release{})",
                 display_command("gh", &args),
@@ -264,7 +264,7 @@ fn release_rest(
         runs.push(ToolRun {
             tool: provider.tool,
             provider_id: provider.id.clone(),
-            purpose: "Read the latest public release via the GitHub REST API".into(),
+            purpose: crate::manifest::PURPOSE_RELEASE_REST.into(),
             command: display_command("curl", &args),
             entity_keys: vec![release.key()],
             at_ms: now_ms,

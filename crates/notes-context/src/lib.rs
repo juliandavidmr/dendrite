@@ -25,7 +25,10 @@ pub use entity::{
 };
 pub use exec::{CmdOutput, Exec, SystemExec};
 pub use github::{CheckState, PrFacts, PrState, ReleaseFacts};
-pub use manifest::{ProviderManifest, Tier, builtin_providers, merge_overrides};
+pub use manifest::{
+    PURPOSE_PR_GH, PURPOSE_PR_REST, PURPOSE_RELEASE_GH, PURPOSE_RELEASE_REST, ProviderManifest,
+    Tier, builtin_providers, merge_overrides,
+};
 pub use notify::{Notification, NotificationCenter, NotificationKind};
 pub use stack::{StackCheck, StackDirection, StackInfo, check_stack_order, compute_stacks};
 pub use tools::{ToolId, ToolInfo, ToolStatus, Version, detect_tools};
@@ -39,13 +42,49 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Short human age such as "just now", "3 min ago", "2 h ago".
+/// How long ago something happened, rounded for display. Apps turn it into text in their
+/// own language; [`format_age`] is the English form.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Age {
+    JustNow,
+    Minutes(i64),
+    Hours(i64),
+    Days(i64),
+}
+
+impl Age {
+    pub fn between(then_ms: i64, now_ms: i64) -> Self {
+        let secs = (now_ms - then_ms).max(0) / 1000;
+        match secs {
+            0..=44 => Self::JustNow,
+            45..=3599 => Self::Minutes((secs / 60).max(1)),
+            3600..=86_399 => Self::Hours(secs / 3600),
+            _ => Self::Days(secs / 86_400),
+        }
+    }
+}
+
+/// Short English age such as "just now", "3 min ago", "2 h ago".
 pub fn format_age(then_ms: i64, now_ms: i64) -> String {
-    let secs = (now_ms - then_ms).max(0) / 1000;
-    match secs {
-        0..=44 => "just now".into(),
-        45..=3599 => format!("{} min ago", (secs / 60).max(1)),
-        3600..=86_399 => format!("{} h ago", secs / 3600),
-        _ => format!("{} d ago", secs / 86_400),
+    match Age::between(then_ms, now_ms) {
+        Age::JustNow => "just now".into(),
+        Age::Minutes(n) => format!("{n} min ago"),
+        Age::Hours(n) => format!("{n} h ago"),
+        Age::Days(n) => format!("{n} d ago"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ages_round_to_the_largest_unit() {
+        assert_eq!(Age::between(0, 10_000), Age::JustNow);
+        assert_eq!(Age::between(0, 45_000), Age::Minutes(1));
+        assert_eq!(Age::between(0, 7_200_000), Age::Hours(2));
+        assert_eq!(Age::between(0, 3 * 86_400_000), Age::Days(3));
+        assert_eq!(Age::between(10, 0), Age::JustNow);
+        assert_eq!(format_age(0, 180_000), "3 min ago");
     }
 }

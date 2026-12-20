@@ -64,12 +64,8 @@ fn domain_routes_prefer_the_task_provider_then_the_default() {
 }
 
 #[test]
-fn fast_mode_defaults_to_true_for_new_and_legacy_configs() {
+fn fast_mode_defaults_to_true_and_round_trips() {
     assert!(AiRoutingConfig::default().fast_mode);
-
-    let legacy: AiRoutingConfig =
-        serde_json::from_str(r#"{"routes":{},"default_provider":null}"#).unwrap();
-    assert!(legacy.fast_mode);
 
     let disabled: AiRoutingConfig =
         serde_json::from_str(r#"{"routes":{},"default_provider":null,"fast_mode":false}"#).unwrap();

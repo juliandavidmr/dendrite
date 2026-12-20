@@ -442,16 +442,11 @@ pub enum DesktopCli {
     OpenCode,
 }
 
-const fn default_fast_mode() -> bool {
-    true
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AiRoutingConfig {
     #[serde(default)]
     pub routes: BTreeMap<TaskCategory, ProviderConfig>,
     pub default_provider: Option<ProviderConfig>,
-    #[serde(default = "default_fast_mode")]
     pub fast_mode: bool,
 }
 

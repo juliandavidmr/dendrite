@@ -306,7 +306,7 @@ impl Desktop {
             let Some(header) = self.headers.iter().find(|h| h.id == note_id) else {
                 break;
             };
-            notes.push((Crumb::Note(note_id), header.title.clone()));
+            notes.push((Crumb::Note(note_id), display_title(&header.title)));
             folder = header.folder_id;
             current = header.parent_note_id;
         }
@@ -369,7 +369,7 @@ impl Desktop {
                 let Some(parent) = note_map.get(&pid) else {
                     break;
                 };
-                ancestor_titles.push(parent.title.as_str());
+                ancestor_titles.push(display_title(&parent.title));
                 current = parent.parent_note_id;
             }
             ancestor_titles.reverse();
@@ -380,7 +380,7 @@ impl Desktop {
             {
                 parts.push(fpath.as_str());
             }
-            parts.extend(ancestor_titles);
+            parts.extend(ancestor_titles.iter().map(String::as_str));
             self.path_cache.insert(header.id, parts.join(" / "));
         }
         self.hierarchy_version = self.hierarchy_version.wrapping_add(1);
@@ -505,7 +505,7 @@ impl Desktop {
         folder_id: Option<FolderId>,
         parent_note_id: Option<NoteId>,
     ) -> Result<NoteId> {
-        self.create_with_content("Untitled", "", folder_id, parent_note_id)
+        self.create_with_content("", "", folder_id, parent_note_id)
     }
 
     pub fn create_recipe_example(&mut self) -> Result<NoteId> {
@@ -643,7 +643,9 @@ Flour per serving: 125
     /// Creates a note whose first line is `# title`, so the derived title sticks.
     pub fn create_titled(&mut self, title: &str) -> Result<NoteId> {
         let title = title.trim();
-        let title = if title.is_empty() { "Untitled" } else { title };
+        if title.is_empty() {
+            return self.create_with_content("", "", None, None);
+        }
         self.create_with_content(title, &format!("# {title}"), None, None)
     }
 
@@ -654,7 +656,7 @@ Flour per serving: 125
             .store
             .get(id)?
             .ok_or_else(|| t!("state.note_missing"))?;
-        let title = format!("{} (copy)", source.title);
+        let title = t!("state.copy_title", title = display_title(&source.title));
         let markdown = match source.markdown.split_once('\n') {
             Some((first, rest)) if first.trim_start_matches('#').trim() == source.title => {
                 format!("# {title}\n{rest}")
@@ -933,7 +935,7 @@ Flour per serving: 125
         let prose = format!("{} {intent}", note.markdown).to_lowercase();
         for (id, title) in self.notes("")? {
             if id != note.id
-                && title != "Untitled"
+                && !is_untitled(&title)
                 && !seen.contains(&id)
                 && prose.contains(&title.to_lowercase())
             {
@@ -1270,7 +1272,7 @@ Flour per serving: 125
         let titles: HashMap<String, String> = self
             .headers
             .iter()
-            .map(|header| (header.id.0.to_string(), header.title.clone()))
+            .map(|header| (header.id.0.to_string(), display_title(&header.title)))
             .collect();
         Ok(note
             .resolved_document()
@@ -1287,7 +1289,7 @@ Flour per serving: 125
                 self.headers
                     .iter()
                     .find(|header| header.id == *source)
-                    .map(|header| (header.id, header.title.clone(), header.modified_at_ms))
+                    .map(|header| (header.id, display_title(&header.title), header.modified_at_ms))
             })
             .collect();
         out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
@@ -1297,6 +1299,9 @@ Flour per serving: 125
     /// Note id for a `[[wikilink]]` title (case-insensitive, most recently edited wins).
     pub fn note_by_title(&self, title: &str) -> Option<NoteId> {
         let title = title.trim();
+        if title.is_empty() {
+            return None;
+        }
         self.headers
             .iter()
             .find(|header| header.title.eq_ignore_ascii_case(title))
@@ -1763,15 +1768,29 @@ pub(crate) fn plain_inline(text: &str) -> String {
     notes_domain::runs_plain_text(&notes_domain::parse_inline_markdown(text))
 }
 
+/// Title stored for a note: its first non-empty line, or empty when it has none. Empty
+/// titles are shown through [`display_title`] so the placeholder follows the UI language.
 fn title_from_markdown(markdown: &str) -> String {
     markdown
         .lines()
         .map(|line| plain_inline(line.trim().trim_start_matches('#').trim()))
         .find(|title| !title.trim().is_empty())
-        .map_or_else(
-            || "Untitled".to_owned(),
-            |title| title.trim().chars().take(100).collect(),
-        )
+        .map(|title| title.trim().chars().take(100).collect())
+        .unwrap_or_default()
+}
+
+/// Whether a stored title means "no title".
+pub(crate) fn is_untitled(title: &str) -> bool {
+    title.trim().is_empty()
+}
+
+/// A note title ready to show: untitled notes read "Untitled" / "Sin título".
+pub(crate) fn display_title(title: &str) -> String {
+    if is_untitled(title) {
+        t!("state.untitled")
+    } else {
+        title.to_owned()
+    }
 }
 
 pub(crate) fn preview_from_markdown(markdown: &str) -> String {

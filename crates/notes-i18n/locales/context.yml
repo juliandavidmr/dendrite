@@ -211,9 +211,6 @@ context.notify.pr_state_body:
 context.notify.pr_state_from:
   en: "Was %{from}."
   es: "Antes: %{from}."
-context.untitled:
-  en: Untitled
-  es: Sin título
 context.status.ready_refreshing:
   en: "%{tools} ready · refreshing context"
   es: "%{tools} listo · actualizando el contexto"
@@ -250,3 +247,27 @@ context.status.copied:
 context.status.cache_error:
   en: "Context cache: %{error}"
   es: "Caché de contexto: %{error}"
+context.age.just_now:
+  en: just now
+  es: justo ahora
+context.age.minutes:
+  en: "%{count} min ago"
+  es: "hace %{count} min"
+context.age.hours:
+  en: "%{count} h ago"
+  es: "hace %{count} h"
+context.age.days:
+  en: "%{count} d ago"
+  es: "hace %{count} d"
+context.purpose.pr_gh:
+  en: "Read pull request state, CI and stack (base → head)"
+  es: "Leer el estado, la CI y el stack de las pull requests (base → head)"
+context.purpose.pr_rest:
+  en: Read public pull request state and stack via the GitHub REST API
+  es: Leer el estado y el stack de pull requests públicas con la API REST de GitHub
+context.purpose.release_gh:
+  en: Read the latest release of a repository
+  es: Leer la última versión publicada de un repositorio
+context.purpose.release_rest:
+  en: Read the latest public release via the GitHub REST API
+  es: Leer la última versión pública con la API REST de GitHub

@@ -119,7 +119,7 @@ pub(super) fn build_sidebar_rows(
             .filter(|h| matched_ids.is_none_or(|ids| ids.contains(&h.id)))
             .map(|h| SidebarRow::Note {
                 id: h.id,
-                title: crate::app_state::plain_inline(&h.title),
+                title: crate::app_state::plain_inline(&crate::app_state::display_title(&h.title)),
                 preview: preview_for(h.id),
                 depth: 0,
                 expanded: false,
@@ -218,7 +218,7 @@ pub(super) fn build_sidebar_rows(
                 let expanded = expanded_notes.contains(&id);
                 rows.push(SidebarRow::Note {
                     id,
-                    title: crate::app_state::plain_inline(&note.title),
+                    title: crate::app_state::plain_inline(&crate::app_state::display_title(&note.title)),
                     preview: preview_for(id),
                     depth,
                     expanded,

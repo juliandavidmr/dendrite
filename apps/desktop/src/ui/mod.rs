@@ -140,6 +140,8 @@ pub struct Editor {
     hovered_lens: Option<String>,
     /// The origin block under the pointer, which shows its lens tag.
     hovered_lens_row: Option<usize>,
+    /// The pointer is over that block's tag, which sits above the block, outside its row.
+    lens_tag_hovered: bool,
     /// The pointer is over the Live lenses strip: every origin shows its rail.
     lens_strip_hovered: bool,
     syncing_split: bool,
@@ -330,6 +332,7 @@ impl Editor {
             lens_marks: Vec::new(),
             hovered_lens: None,
             hovered_lens_row: None,
+            lens_tag_hovered: false,
             lens_strip_hovered: false,
             syncing_split: false,
             suppress_ai_reset: false,
@@ -910,7 +913,7 @@ impl Editor {
                             .note_headers()
                             .iter()
                             .find(|h| h.id == id)
-                            .map(|h| h.title.clone())
+                            .map(|h| crate::app_state::display_title(&h.title))
                             .unwrap_or_default();
                         (id, title)
                     })

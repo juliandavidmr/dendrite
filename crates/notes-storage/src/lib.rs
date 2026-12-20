@@ -1,6 +1,6 @@
 mod assets;
 mod context;
-mod migrate;
+mod schema;
 mod portability;
 mod replication;
 mod search;
@@ -190,28 +190,15 @@ pub trait NoteStore {
         let title = path
             .file_stem()
             .and_then(|stem| stem.to_str())
-            .unwrap_or("Untitled");
+            .unwrap_or("");
         self.create_note(title, &markdown)
     }
     fn backup_database(&self, dest_path: &Path) -> Result<(), StoreError>;
 
-    // Phase 0 editor compatibility.
+
+    /// A live (not trashed) note.
     fn get(&self, id: NoteId) -> Result<Option<Note>, StoreError> {
         Ok(self.get_note(id)?.filter(|note| !note.sync.deleted))
-    }
-    fn save(&mut self, note: &Note) -> Result<(), StoreError>;
-    fn search(&self, query: &str) -> Result<Vec<NoteId>, StoreError> {
-        Ok(self
-            .search_notes(query, usize::MAX)?
-            .into_iter()
-            .map(|hit| hit.id)
-            .collect())
-    }
-    fn markdown(&self, id: NoteId) -> Result<Option<String>, StoreError> {
-        Ok(self.get(id)?.map(|note| note.markdown))
-    }
-    fn pinned_views(&self, id: NoteId) -> Result<Vec<ViewSpec>, StoreError> {
-        self.list_pinned_views(id)
     }
 }
 
@@ -221,7 +208,7 @@ impl SqliteNoteStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let mut connection = Connection::open(path)?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        migrate::initialize(&mut connection)?;
+        schema::initialize(&mut connection)?;
         Ok(Self(connection))
     }
 
@@ -894,34 +881,6 @@ impl NoteStore for SqliteNoteStore {
         Ok(statement
             .query_map([], read_note)?
             .collect::<Result<_, _>>()?)
-    }
-
-    fn save(&mut self, note: &Note) -> Result<(), StoreError> {
-        let blocks_json = serialize_blocks(note.document.as_ref())?;
-        let changed = self.0.execute(
-            &format!("{INSERT_NOTE}
-             ON CONFLICT(id) DO UPDATE SET title = excluded.title, markdown = excluded.markdown,
-                 blocks_json = excluded.blocks_json,
-                 folder_id = excluded.folder_id, parent_note_id = excluded.parent_note_id,
-                 revision = excluded.revision, modified_at_ms = excluded.modified_at_ms, deleted = excluded.deleted
-             WHERE excluded.revision > notes.revision AND notes.deleted = 0"),
-            params![
-                note.id.0.to_string(),
-                note.title,
-                note.markdown,
-                blocks_json,
-                note.folder_id.map(|f| f.0.to_string()),
-                note.parent_note_id.map(|p| p.0.to_string()),
-                note.sync.revision,
-                note.sync.created_at_ms,
-                note.sync.modified_at_ms,
-                note.sync.deleted
-            ],
-        )?;
-        if changed == 0 {
-            return Err(StoreError::StaleRevision);
-        }
-        Ok(())
     }
 
     fn search_notes(&self, query: &str, limit: usize) -> Result<Vec<NoteSearchHit>, StoreError> {

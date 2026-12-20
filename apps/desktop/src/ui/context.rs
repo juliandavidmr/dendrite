@@ -200,10 +200,10 @@ fn tool_status_notification(
     manifests: &[ProviderManifest],
     now: i64,
 ) -> Option<Notification> {
-    let purposes: Vec<&str> = manifests
+    let purposes: Vec<String> = manifests
         .iter()
         .filter(|m| m.tool == tool.id && m.enabled)
-        .map(|m| m.purpose.as_str())
+        .map(|m| purpose_text(&m.purpose))
         .collect();
     let used = match needed_by.len() {
         0 => return None,
@@ -248,6 +248,27 @@ fn tool_status_notification(
         format!("{used}{purpose}."),
         now,
     ))
+}
+
+/// "3 min ago" / "hace 3 min" for a timestamp, in the interface language.
+pub(super) fn age_text(then_ms: i64, now_ms: i64) -> String {
+    match notes_context::Age::between(then_ms, now_ms) {
+        notes_context::Age::JustNow => t!("context.age.just_now"),
+        notes_context::Age::Minutes(count) => t!("context.age.minutes", count = count),
+        notes_context::Age::Hours(count) => t!("context.age.hours", count = count),
+        notes_context::Age::Days(count) => t!("context.age.days", count = count),
+    }
+}
+
+/// A provider's purpose line: built-in ones are translated, user overrides shown as written.
+pub(super) fn purpose_text(purpose: &str) -> String {
+    match purpose {
+        notes_context::PURPOSE_PR_GH => t!("context.purpose.pr_gh"),
+        notes_context::PURPOSE_PR_REST => t!("context.purpose.pr_rest"),
+        notes_context::PURPOSE_RELEASE_GH => t!("context.purpose.release_gh"),
+        notes_context::PURPOSE_RELEASE_REST => t!("context.purpose.release_rest"),
+        other => other.to_owned(),
+    }
 }
 
 fn lowercase_first(text: &str) -> String {
@@ -393,11 +414,7 @@ impl Editor {
             let blocks = markdown_blocks(&markdown);
             let default_repo = infer_default_repo(&blocks);
             if !recognize(&blocks, default_repo.as_deref()).is_empty() {
-                titles.push(if title.trim().is_empty() {
-                    t!("context.untitled")
-                } else {
-                    title
-                });
+                titles.push(crate::app_state::display_title(&title));
             }
         }
         self.record_need(&titles);
@@ -602,9 +619,8 @@ impl Editor {
                 .state
                 .note
                 .as_ref()
-                .map(|n| n.title.clone())
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| t!("context.untitled"));
+                .map(|n| crate::app_state::display_title(&n.title))
+                .unwrap_or_else(|| t!("state.untitled"));
             let before = self.context.needed_by.values().map(Vec::len).sum::<usize>();
             self.record_need(&[title]);
             if self.context.needed_by.values().map(Vec::len).sum::<usize>() != before {
@@ -674,11 +690,7 @@ impl Editor {
                 .as_ref()
                 .map(|n| n.title.clone())
                 .unwrap_or_default();
-            let shown = if title.is_empty() {
-                t!("context.untitled")
-            } else {
-                title.clone()
-            };
+            let shown = crate::app_state::display_title(&title);
             let mut n = Notification::new(
                 format!("stack-order:{}", note_id.0),
                 NotificationKind::StackOutOfOrder {
@@ -1358,6 +1370,23 @@ pub(super) fn claim_label(predicate: ClaimPredicate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests run in English: the translated helpers must match notes-context's own texts.
+    #[test]
+    fn ages_and_builtin_purposes_match_notes_context_in_english() {
+        for (then, now) in [(0, 1_000), (0, 120_000), (0, 7_200_000), (0, 400_000_000)] {
+            assert_eq!(age_text(then, now), notes_context::format_age(then, now));
+        }
+        for purpose in [
+            notes_context::PURPOSE_PR_GH,
+            notes_context::PURPOSE_PR_REST,
+            notes_context::PURPOSE_RELEASE_GH,
+            notes_context::PURPOSE_RELEASE_REST,
+            "Custom purpose from an override",
+        ] {
+            assert_eq!(purpose_text(purpose), purpose);
+        }
+    }
 
     #[test]
     fn block_text_includes_link_targets_and_list_shape() {

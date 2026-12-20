@@ -145,7 +145,7 @@ impl Editor {
                                 .note_headers()
                                 .iter()
                                 .find(|h| h.id == id)
-                                .map(|h| h.title.clone())
+                                .map(|h| crate::app_state::display_title(&h.title))
                                 .unwrap_or_default();
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!(
                                 "[{title}](dendrite:{})",

@@ -1,26 +1,12 @@
-use notes_domain::{Expr, Note, NoteId, SyncMeta, ViewPrimitive, ViewSpec, ViewSpecId};
+use notes_domain::{Expr, NoteId, ViewPrimitive, ViewSpec, ViewSpecId};
 use notes_storage::{NoteStore, SqliteNoteStore, StoreError};
 
 #[test]
 fn saves_searches_and_exports_source_separately_from_pinned_views() {
     let mut store = SqliteNoteStore::open(":memory:").unwrap();
-    let id = NoteId::from_u128(1);
-    let mut note = Note {
-        id,
-        title: String::new(),
-        markdown: "# Notebook\n\n2 + 3 =\n".into(),
-        document: None,
-        folder_id: None,
-        parent_note_id: None,
-        sync: SyncMeta {
-            revision: 1,
-            modified_at_ms: 1,
-            created_at_ms: 0,
-            deleted: false,
-        },
-    };
-    store.save(&note).unwrap();
-    assert_eq!(store.search("Note*").unwrap(), vec![id]);
+    let note = store.create_note("", "# Notebook\n\n2 + 3 =\n").unwrap();
+    let id = note.id;
+    assert_eq!(search(&store, "Note*"), vec![id]);
     let view = ViewSpec {
         id: ViewSpecId::from_u128(2),
         source_note: id,
@@ -40,16 +26,30 @@ fn saves_searches_and_exports_source_separately_from_pinned_views() {
     };
     store.save_pinned_view(&view).unwrap();
     assert_eq!(store.list_pinned_views(id).unwrap(), vec![view]);
-    assert_eq!(store.markdown(id).unwrap().unwrap(), note.markdown);
     assert_eq!(store.get(id).unwrap().unwrap(), note);
 
-    note.markdown = "Revised source".into();
-    assert!(matches!(store.save(&note), Err(StoreError::StaleRevision)));
-    assert_eq!(store.search("Note*").unwrap(), vec![id]);
-    note.sync.revision += 1;
-    store.save(&note).unwrap();
-    assert!(store.search("Notebook").unwrap().is_empty());
-    assert_eq!(store.search("\"revised source\"").unwrap(), vec![id]);
+    let mut stale = note.clone();
+    stale.markdown = "Revised source".into();
+    stale.sync.revision += 1;
+    assert!(matches!(
+        store.upsert_note(&stale),
+        Err(StoreError::StaleRevision)
+    ));
+    assert_eq!(search(&store, "Note*"), vec![id]);
+    let mut edited = note;
+    edited.markdown = "Revised source".into();
+    store.upsert_note(&edited).unwrap();
+    assert!(search(&store, "Notebook").is_empty());
+    assert_eq!(search(&store, "\"revised source\""), vec![id]);
+}
+
+fn search(store: &SqliteNoteStore, query: &str) -> Vec<NoteId> {
+    store
+        .search_notes(query, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|hit| hit.id)
+        .collect()
 }
 
 #[test]
@@ -162,69 +162,6 @@ fn sample_view(source_note: NoteId) -> ViewSpec {
             unit: None,
         },
     }
-}
-
-#[test]
-fn migrates_phase_zero_and_reopens_without_changing_note_identity() {
-    let scratch = Scratch::new();
-    let path = scratch.0.join("phase0.sqlite");
-    let id = NoteId::from_u128(0xdeadbeef_1111_4222_8333_123456789abc);
-    let view = sample_view(id);
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(include_str!("phase0.sql")).unwrap();
-    db.execute(
-        "INSERT INTO notes (id, markdown, revision, modified_at_ms) VALUES (?1, '# Phase zero', 7, 123)",
-        [id.0.as_bytes()],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO pinned_views (note_id, spec) VALUES (?1, ?2)",
-        rusqlite::params![id.0.as_bytes(), serde_json::to_string(&view).unwrap()],
-    )
-    .unwrap();
-    drop(db);
-
-    for _ in 0..2 {
-        let store = SqliteNoteStore::open(&path).unwrap();
-        let note = store.get_note(id).unwrap().unwrap();
-        assert_eq!(note.markdown, "# Phase zero");
-        assert_eq!(note.sync.revision, 7);
-        assert_eq!(note.sync.created_at_ms, 123);
-        assert_eq!(note.sync.modified_at_ms, 123);
-        assert_eq!(store.first_note_id().unwrap(), Some(id));
-        assert_eq!(store.search_notes("phase", 10).unwrap()[0].id, id);
-        assert_eq!(store.list_pinned_views(id).unwrap(), vec![view.clone()]);
-    }
-}
-
-#[test]
-fn malformed_legacy_view_rolls_back_the_migration() {
-    let scratch = Scratch::new();
-    let path = scratch.0.join("phase0.sqlite");
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(include_str!("phase0.sql")).unwrap();
-    db.execute_batch(
-        "INSERT INTO notes (id, markdown, revision, modified_at_ms)
-             VALUES (zeroblob(16), 'Original markdown', 1, 42);
-         INSERT INTO pinned_views (note_id, spec) VALUES (zeroblob(16), 'invalid');",
-    )
-    .unwrap();
-    assert!(matches!(
-        SqliteNoteStore::open(&path),
-        Err(StoreError::Json(_))
-    ));
-    let spec: String = db
-        .query_row("SELECT spec FROM pinned_views", [], |row| row.get(0))
-        .unwrap();
-    let markdown: String = db
-        .query_row(
-            "SELECT markdown FROM notes_fts WHERE notes_fts MATCH 'markdown'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(spec, "invalid");
-    assert_eq!(markdown, "Original markdown");
 }
 
 #[test]
@@ -474,37 +411,6 @@ fn ai_cache_persists_across_reopen_invalidates_on_edit_and_keeps_markdown_export
 }
 
 #[test]
-fn migrates_existing_v1_database_without_note_ai_cache_table() {
-    use notes_domain::ProactiveAnalysis;
-
-    let scratch = Scratch::new();
-    let path = scratch.0.join("v1-legacy.sqlite");
-    let mut store = SqliteNoteStore::open(&path).unwrap();
-    let note = store.create_note("Existing", "Hello world").unwrap();
-    drop(store);
-
-    // Simulate an older v1 DB created before note_ai_cache existed.
-    {
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch("DROP TABLE note_ai_cache;").unwrap();
-    }
-
-    let mut migrated = SqliteNoteStore::open(&path).unwrap();
-    assert_eq!(
-        migrated.load_ai_cache(note.id, "Hello world").unwrap(),
-        None
-    );
-    let empty = ProactiveAnalysis::default();
-    migrated
-        .save_ai_cache(note.id, "Hello world", &empty)
-        .unwrap();
-    assert_eq!(
-        migrated.load_ai_cache(note.id, "Hello world").unwrap(),
-        Some(empty)
-    );
-}
-
-#[test]
 fn folders_enforce_200_depth_limit_cycles_and_safe_reparenting() {
     use notes_domain::MAX_FOLDER_DEPTH;
 
@@ -650,76 +556,6 @@ fn note_hierarchy_supports_200_levels_folder_propagation_and_delete_promotion() 
 }
 
 #[test]
-fn migrates_v1_database_to_v2_preserving_notes_and_adding_hierarchy_columns() {
-    let scratch = Scratch::new();
-    let path = scratch.0.join("v1-to-v2.sqlite");
-    let id = NoteId::from_u128(0x11111111_2222_4333_8444_555555555555);
-    {
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch(
-            "CREATE TABLE notes (
-                id TEXT PRIMARY KEY NOT NULL,
-                title TEXT NOT NULL,
-                markdown TEXT NOT NULL,
-                revision INTEGER NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                modified_at_ms INTEGER NOT NULL,
-                deleted INTEGER NOT NULL,
-                fts_id INTEGER NOT NULL UNIQUE
-            );
-            CREATE TABLE pinned_views (
-                id TEXT PRIMARY KEY NOT NULL,
-                source_note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-                label TEXT NOT NULL,
-                spec_json TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                modified_at_ms INTEGER NOT NULL
-            );
-            CREATE TABLE note_edges (
-                dependent_id TEXT NOT NULL REFERENCES notes(id),
-                dependency_id TEXT NOT NULL REFERENCES notes(id),
-                PRIMARY KEY (dependent_id, dependency_id)
-            );
-            CREATE TABLE app_settings (
-                key TEXT PRIMARY KEY NOT NULL,
-                value_json TEXT NOT NULL
-            );
-            CREATE VIRTUAL TABLE notes_fts USING fts5(title, markdown);
-            CREATE TRIGGER notes_insert AFTER INSERT ON notes WHEN new.deleted = 0 BEGIN
-                INSERT INTO notes_fts(rowid, title, markdown) VALUES (new.fts_id, new.title, new.markdown);
-            END;
-            CREATE TRIGGER notes_delete AFTER DELETE ON notes WHEN old.deleted = 0 BEGIN
-                DELETE FROM notes_fts WHERE rowid = old.fts_id;
-            END;
-            CREATE TRIGGER notes_update AFTER UPDATE OF title, markdown, deleted ON notes
-            WHEN old.title <> new.title OR old.markdown <> new.markdown OR old.deleted <> new.deleted BEGIN
-                DELETE FROM notes_fts WHERE rowid = old.fts_id AND old.deleted = 0;
-                INSERT INTO notes_fts(rowid, title, markdown)
-                    SELECT new.fts_id, new.title, new.markdown WHERE new.deleted = 0;
-            END;
-            PRAGMA user_version = 1;",
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO notes (id, title, markdown, revision, created_at_ms, modified_at_ms, deleted, fts_id)
-             VALUES (?1, 'Legacy V1', '# Legacy V1\n\nBody', 3, 100, 200, 0, 1)",
-            [id.0.to_string()],
-        )
-        .unwrap();
-    }
-
-    let mut store = SqliteNoteStore::open(&path).unwrap();
-    let note = store.get(id).unwrap().unwrap();
-    assert_eq!(note.title, "Legacy V1");
-    assert_eq!(note.folder_id, None);
-    assert_eq!(note.parent_note_id, None);
-    let folder = store.create_folder("Migrated", None).unwrap();
-    let moved = store.move_note(id, Some(folder.id), None).unwrap();
-    assert_eq!(moved.folder_id, Some(folder.id));
-    assert_eq!(store.list_folders().unwrap(), vec![folder]);
-}
-
-#[test]
 fn persists_block_document_marks_colors_and_pinned_views_while_stripping_ephemeral_views() {
     use notes_domain::{BlockDocument, MarkAction, TextColor};
 
@@ -750,7 +586,7 @@ fn persists_block_document_marks_colors_and_pinned_views_while_stripping_ephemer
     assert!(doc.blocks[1].runs().unwrap()[0].marks.underline);
     assert!(doc.view_block_id(pinned_view_id).is_some());
     assert!(doc.view_block_id(ephemeral_view_id).is_none());
-    assert_eq!(store.search("Servings").unwrap(), vec![note_id]);
+    assert_eq!(search(&store, "Servings"), vec![note_id]);
 }
 
 #[test]
@@ -788,7 +624,7 @@ fn trash_restores_notes_in_place_and_purge_erases_content() {
     assert_eq!(restored.folder_id, Some(folder.id));
     assert_eq!(restored.parent_note_id, Some(parent.id));
     assert_eq!(restored.markdown, "# Child\nsecret plan");
-    assert_eq!(store.search("secret").unwrap(), vec![child.id]);
+    assert_eq!(search(&store, "secret"), vec![child.id]);
     assert!(store.list_trashed_notes().unwrap().is_empty());
     assert!(matches!(
         store.restore_note(child.id),

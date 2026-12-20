@@ -42,7 +42,7 @@ impl Editor {
                         .truncate()
                         .text_size(px(theme::TEXT_UI))
                         .text_color(theme::ink())
-                        .child(note.title.clone()),
+                        .child(crate::app_state::display_title(&note.title)),
                 )
                 .child(
                     Button::new(gpui::ElementId::Name(format!("restore-{}", id.0).into()))

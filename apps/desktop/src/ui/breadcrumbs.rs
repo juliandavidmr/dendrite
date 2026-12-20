@@ -1,7 +1,7 @@
 //! Header navigation: back/forward arrows and a clickable breadcrumb (Notion's page path).
 
 use gpui::{Context, MouseButton, SharedString, div, prelude::*, px};
-use notes_i18n::{t, tn};
+use notes_i18n::tn;
 
 use super::{Editor, theme, theme::SingleLine as _};
 use crate::app_state::Crumb;
@@ -63,11 +63,7 @@ impl Editor {
                             .into_iter()
                             .enumerate()
                             .map(|(index, (crumb, label))| {
-                                let label: SharedString = if label.trim().is_empty() {
-                                    t!("breadcrumbs.untitled").into()
-                                } else {
-                                    label.into()
-                                };
+                                let label: SharedString = label.into();
                                 let current = index == last;
                                 div()
                                     .flex()

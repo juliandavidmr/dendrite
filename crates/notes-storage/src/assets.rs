@@ -10,18 +10,6 @@ use crate::{SqliteNoteStore, StoreError, now_ms};
 /// Largest image accepted, to keep the database and exports manageable.
 pub const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
 
-pub(crate) const ASSETS_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS assets (
-    hash TEXT PRIMARY KEY NOT NULL CHECK (length(hash) = 64),
-    format TEXT NOT NULL,
-    width INTEGER NOT NULL,
-    height INTEGER NOT NULL,
-    byte_len INTEGER NOT NULL,
-    bytes BLOB NOT NULL,
-    created_at_ms INTEGER NOT NULL
-);
-";
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssetMeta {
     /// Lowercase hex SHA-256 of the original bytes.

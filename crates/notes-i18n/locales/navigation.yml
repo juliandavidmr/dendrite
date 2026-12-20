@@ -63,9 +63,6 @@ trash.deleted_permanently:
 trash.empty:
   en: "Trash is empty. Deleted notes appear here."
   es: "La papelera está vacía. Las notas eliminadas aparecen aquí."
-breadcrumbs.untitled:
-  en: "Untitled"
-  es: "Sin título"
 breadcrumbs.linked_mentions.one:
   en: "%{count} linked mention"
   es: "%{count} mención enlazada"

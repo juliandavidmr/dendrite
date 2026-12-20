@@ -18,6 +18,9 @@ use super::{Editor, icons, theme};
 const TEXT_INSET: f32 = 44.0;
 /// The rail and tint start just left of the text so they frame it without touching it.
 const MARK_INSET: f32 = TEXT_INSET - 4.0;
+/// How far the tag rises above its block: its whole height bar a sliver that overlaps the
+/// block, so the pointer crosses from the block into the tag without a gap.
+const TAG_LIFT: f32 = 20.0;
 
 /// A lens in the strip with the palette tone of its origin marks; `tone` is `None` when the
 /// lens reads the note as a whole and has nothing to mark.
@@ -170,6 +173,10 @@ impl Editor {
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 let next = if *hovered {
                     Some(index)
+                } else if this.lens_tag_hovered {
+                    // Moving onto the tag above the block: hover listeners bubble child
+                    // first, so the tag has already claimed the pointer. Keep it open.
+                    this.hovered_lens_row
                 } else {
                     this.hovered_lens_row.filter(|row| *row != index)
                 };
@@ -223,9 +230,21 @@ impl Editor {
     ) -> AnyElement {
         let chip = theme::chip_button(false, cx);
         div()
+            .id(("lens-tag", index))
             .absolute()
-            .top_0()
+            .top(px(-TAG_LIFT))
             .right_0()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.lens_tag_hovered = *hovered;
+                if *hovered {
+                    this.hovered_lens_row = Some(index);
+                } else if this.hovered_lens_row == Some(index) {
+                    // Leaving the tag: back onto the block re-enters its row (handled after
+                    // this listener), anywhere else closes the tag.
+                    this.hovered_lens_row = None;
+                }
+                cx.notify();
+            }))
             .flex()
             .items_center()
             .gap_1()
@@ -285,6 +304,7 @@ impl Editor {
         self.cancel_job();
         self.hovered_lens = None;
         self.hovered_lens_row = None;
+        self.lens_tag_hovered = false;
         self.lens_strip_hovered = false;
         if super::report(
             &mut self.status,

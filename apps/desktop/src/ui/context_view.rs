@@ -11,7 +11,7 @@ use gpui_component::{
 };
 use notes_context::{
     CheckState, EntityKind, NotificationKind, PrFacts, PrState, ReleaseFacts, ToolId, ToolStatus,
-    ToolUsage, aggregate_usage, format_age, now_ms,
+    ToolUsage, aggregate_usage, now_ms,
 };
 use notes_domain::{BlockId, TextColor};
 use notes_i18n::t;
@@ -94,7 +94,7 @@ fn release_tooltip(r: &ReleaseFacts, age: &str) -> String {
         if let Some(published) = r.published_ms() {
             lines.push(t!(
                 "context.release.published",
-                when = format_age(published, now_ms())
+                when = super::context::age_text(published, now_ms())
             ));
         } else if r.is_draft {
             lines.push(t!("context.release.draft_not_published"));
@@ -119,7 +119,7 @@ fn release_pill(r: &ReleaseFacts, now: i64) -> (String, (Hsla, Hsla)) {
     }
     let when = r
         .published_ms()
-        .map(|at| format_age(at, now))
+        .map(|at| super::context::age_text(at, now))
         .unwrap_or_else(|| t!("context.release.draft"));
     let label = format!("{} · {when}", r.tag_name);
     let colors = if r.is_prerelease || r.is_draft {
@@ -312,7 +312,7 @@ impl Editor {
             let is_release = matches!(entity.kind, EntityKind::GithubRelease(_));
             match self.context.releases.get(&key).filter(|_| is_release) {
                 Some((release, at)) => {
-                    let tip = release_tooltip(release, &format_age(*at, now));
+                    let tip = release_tooltip(release, &super::context::age_text(*at, now));
                     let (label, (fg, bg)) = release_pill(release, now);
                     pills.push(
                         pill(("ctx-release", index), label, fg, bg)
@@ -327,7 +327,7 @@ impl Editor {
             }
             match self.context.facts.get(&key).filter(|_| !is_release) {
                 Some((facts, at)) => {
-                    let age = format_age(*at, now);
+                    let age = super::context::age_text(*at, now);
                     let tip = facts_tooltip(facts, &age);
                     if let Some(stack) = ctx.stacks.get(&key).filter(|s| s.total > 1) {
                         let multi = ctx
@@ -659,14 +659,14 @@ impl Editor {
                                         .min_w_0()
                                         .text_size(px(12.5))
                                         .text_color(theme::ink())
-                                        .child(purpose.text.clone()),
+                                        .child(super::context::purpose_text(&purpose.text)),
                                 )
                                 .child(
                                     div()
                                         .flex_shrink_0()
                                         .text_size(px(11.))
                                         .text_color(theme::ink_subtle())
-                                        .child(format_age(purpose.last_run_ms, now)),
+                                        .child(super::context::age_text(purpose.last_run_ms, now)),
                                 ),
                         )
                         .child(
@@ -1035,7 +1035,7 @@ impl Editor {
                                     .flex_shrink_0()
                                     .text_size(px(11.))
                                     .text_color(theme::ink_subtle())
-                                    .child(format_age(n.updated_at_ms, now)),
+                                    .child(super::context::age_text(n.updated_at_ms, now)),
                             ),
                     )
                     .child(

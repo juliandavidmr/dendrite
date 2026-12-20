@@ -49,7 +49,7 @@ CREATE TABLE app_settings (
     value_json TEXT NOT NULL CHECK (json_valid(value_json))
 );
 
-CREATE TABLE IF NOT EXISTS note_ai_cache (
+CREATE TABLE note_ai_cache (
     note_id TEXT PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
     source_markdown TEXT NOT NULL,
     analysis_json TEXT NOT NULL,
@@ -72,3 +72,27 @@ WHEN old.title <> new.title OR old.markdown <> new.markdown OR old.deleted <> ne
     INSERT INTO notes_fts(rowid, title, markdown)
         SELECT new.fts_id, new.title, new.markdown WHERE new.deleted = 0;
 END;
+
+CREATE TABLE assets (
+    hash TEXT PRIMARY KEY NOT NULL CHECK (length(hash) = 64),
+    format TEXT NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    byte_len INTEGER NOT NULL,
+    bytes BLOB NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+-- Context engine caches.
+CREATE TABLE entity_facts (
+    entity_key TEXT PRIMARY KEY NOT NULL,
+    provider TEXT NOT NULL,
+    facts_json TEXT NOT NULL,
+    fetched_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE notifications (
+    id TEXT PRIMARY KEY NOT NULL,
+    json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);

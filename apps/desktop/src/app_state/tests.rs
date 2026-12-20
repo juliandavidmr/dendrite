@@ -146,21 +146,14 @@ fn routing_is_persisted_and_inline_credentials_are_rejected() {
 }
 
 #[test]
-fn fast_mode_defaults_on_for_new_and_legacy_stores_and_persists_when_disabled() {
-    let app = app();
+fn fast_mode_defaults_on_and_persists_when_disabled() {
+    let mut app = app();
     assert!(app.settings.fast_mode);
 
-    let mut legacy_store = SqliteNoteStore::open(":memory:").unwrap();
-    legacy_store
-        .save_setting(AI_SETTINGS, r#"{"routes":{},"default_provider":null}"#)
-        .unwrap();
-    let mut legacy_app = Desktop::new(legacy_store).unwrap();
-    assert!(legacy_app.settings.fast_mode);
-
-    let mut updated = legacy_app.settings.clone();
+    let mut updated = app.settings.clone();
     updated.fast_mode = false;
-    legacy_app.save_settings(updated).unwrap();
-    assert!(!Desktop::new(legacy_app.store).unwrap().settings.fast_mode);
+    app.save_settings(updated).unwrap();
+    assert!(!Desktop::new(app.store).unwrap().settings.fast_mode);
 }
 
 #[test]
@@ -855,6 +848,21 @@ fn ai_section_sum_moves_from_the_label_to_its_last_addend() {
 }
 
 #[test]
+fn untitled_notes_store_an_empty_title_and_show_a_placeholder() {
+    let mut app = app();
+    let id = app.create_in(None, None).unwrap();
+    let header = app.note_headers().iter().find(|h| h.id == id).unwrap();
+    assert_eq!(header.title, "");
+    assert!(is_untitled(""));
+    assert!(!is_untitled("Untitled"));
+    assert!(!is_untitled("Untitled ideas"));
+    assert_eq!(display_title("Plan"), "Plan");
+    // Tests run with the default English locale.
+    assert_eq!(display_title(""), "Untitled");
+    assert_eq!(app.note_by_title(""), None);
+}
+
+#[test]
 fn titles_and_previews_drop_inline_markdown_marks() {
     assert_eq!(
         title_from_markdown("~~Checklist~~ de lectura\n"),
@@ -862,7 +870,7 @@ fn titles_and_previews_drop_inline_markdown_marks() {
     );
     assert_eq!(title_from_markdown("# **Plan** `v2`"), "Plan v2");
     assert_eq!(title_from_markdown("\n~~~~\n"), "~~~~");
-    assert_eq!(title_from_markdown("  \n"), "Untitled");
+    assert_eq!(title_from_markdown("  \n"), "");
     assert_eq!(
         preview_from_markdown("T\n- **uno** y [dos](x)"),
         "uno y dos"

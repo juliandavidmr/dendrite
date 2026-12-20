@@ -73,6 +73,14 @@ fn enabled() -> bool {
     true
 }
 
+/// Built-in purpose lines (English). Apps may show a translation when a purpose equals one
+/// of these; overridden purposes are user text and are shown as written.
+pub const PURPOSE_PR_GH: &str = "Read pull request state, CI and stack (base → head)";
+pub const PURPOSE_PR_REST: &str =
+    "Read public pull request state and stack via the GitHub REST API";
+pub const PURPOSE_RELEASE_GH: &str = "Read the latest release of a repository";
+pub const PURPOSE_RELEASE_REST: &str = "Read the latest public release via the GitHub REST API";
+
 pub const GITHUB_PR_GH: &str = "github_pr";
 pub const GITHUB_PR_REST: &str = "github_rest_curl";
 
@@ -81,7 +89,7 @@ pub fn builtin_providers() -> Vec<ProviderManifest> {
         ProviderManifest {
             id: GITHUB_PR_GH.into(),
             tool: ToolId::Gh,
-            purpose: "Read pull request state, CI and stack (base → head)".into(),
+            purpose: PURPOSE_PR_GH.into(),
             matches: "github_pr".into(),
             tier: Tier::Read,
             ttl_secs: 300,
@@ -102,7 +110,7 @@ pub fn builtin_providers() -> Vec<ProviderManifest> {
         ProviderManifest {
             id: GITHUB_PR_REST.into(),
             tool: ToolId::Curl,
-            purpose: "Read public pull request state and stack via the GitHub REST API".into(),
+            purpose: PURPOSE_PR_REST.into(),
             matches: "github_pr".into(),
             tier: Tier::Network,
             ttl_secs: 600,

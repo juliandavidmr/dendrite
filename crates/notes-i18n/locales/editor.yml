@@ -240,9 +240,6 @@ editor.table_item:
 editor.table_value:
   en: "Value"
   es: "Valor"
-editor.untitled:
-  en: "Untitled"
-  es: "Sin título"
 editor.ephemeral_view:
   en: "Ephemeral view block — pin to keep in this note"
   es: "Bloque de vista efímera — fíjalo para conservarlo en esta nota"

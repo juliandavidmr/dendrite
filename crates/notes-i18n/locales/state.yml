@@ -64,3 +64,9 @@ image.resize_tooltip:
 layout.save_failed:
   en: "Could not save layout: %{error}"
   es: "No se pudo guardar el diseño: %{error}"
+state.untitled:
+  en: Untitled
+  es: Sin título
+state.copy_title:
+  en: "%{title} (copy)"
+  es: "%{title} (copia)"
