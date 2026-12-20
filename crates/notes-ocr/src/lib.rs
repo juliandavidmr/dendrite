@@ -7,16 +7,19 @@
 //! Engines, best first:
 //! - macOS: Apple's Vision framework (built in, no setup).
 //! - Any platform: the Tesseract command-line tool when it is installed.
+//! - Fallback everywhere: `ocrs` (pure Rust; downloads its ~12 MB models on first use).
 
 use std::{fmt, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod ocrs;
 mod tesseract;
 #[cfg(target_os = "macos")]
 mod vision;
 
+pub use ocrs::{MODELS_DIR_ENV, OcrsEngine};
 pub use tesseract::{TesseractEngine, parse_tsv};
 #[cfg(target_os = "macos")]
 pub use vision::VisionEngine;
@@ -138,15 +141,45 @@ pub trait OcrEngine: Send + Sync {
     fn recognize(&self, image: &[u8]) -> Result<ImageText, OcrError>;
 }
 
-/// The best engine available on this machine, if any.
+/// The engines available on this machine, best first, tried in order until one succeeds.
+/// `ocrs` closes the chain, so there is always an engine (it only needs its models).
 pub fn system_engine() -> Option<Arc<dyn OcrEngine>> {
+    let mut engines: Vec<Arc<dyn OcrEngine>> = Vec::new();
     #[cfg(target_os = "macos")]
-    {
-        Some(Arc::new(VisionEngine))
+    engines.push(Arc::new(VisionEngine));
+    if let Some(tesseract) = TesseractEngine::detect() {
+        engines.push(Arc::new(tesseract));
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        TesseractEngine::detect().map(|engine| Arc::new(engine) as Arc<dyn OcrEngine>)
+    engines.push(Arc::new(OcrsEngine::default()));
+    Some(Arc::new(FallbackEngine::new(engines)))
+}
+
+/// Tries each engine in order and returns the first success; the result's `engine` names the
+/// one that answered. An empty result is a success: the image has no text.
+pub struct FallbackEngine {
+    engines: Vec<Arc<dyn OcrEngine>>,
+}
+
+impl FallbackEngine {
+    pub fn new(engines: Vec<Arc<dyn OcrEngine>>) -> Self {
+        Self { engines }
+    }
+}
+
+impl OcrEngine for FallbackEngine {
+    fn id(&self) -> &'static str {
+        "fallback"
+    }
+
+    fn recognize(&self, image: &[u8]) -> Result<ImageText, OcrError> {
+        let mut last = OcrError::Failed("no text recognition engine".into());
+        for engine in &self.engines {
+            match engine.recognize(image) {
+                Ok(text) => return Ok(text),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
     }
 }
 
@@ -161,6 +194,55 @@ pub(crate) fn is_svg(image: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Scripted(&'static str, Result<&'static str, OcrError>);
+
+    impl OcrEngine for Scripted {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+
+        fn recognize(&self, _: &[u8]) -> Result<ImageText, OcrError> {
+            self.1.clone().map(|text| {
+                let regions = (!text.is_empty())
+                    .then(|| region(text, 0.0, 0.0))
+                    .into_iter()
+                    .collect();
+                ImageText::new(self.0, regions)
+            })
+        }
+    }
+
+    #[test]
+    fn fallback_uses_the_first_engine_that_succeeds() {
+        let chain = |engines: Vec<Scripted>| {
+            FallbackEngine::new(
+                engines
+                    .into_iter()
+                    .map(|e| Arc::new(e) as Arc<dyn OcrEngine>)
+                    .collect(),
+            )
+        };
+        let failing = || Scripted("vision", Err(OcrError::Failed("x".into())));
+        let text = chain(vec![failing(), Scripted("ocrs", Ok("hola"))])
+            .recognize(b"")
+            .unwrap();
+        assert_eq!(
+            (text.engine.as_str(), text.plain_text().as_str()),
+            ("ocrs", "hola")
+        );
+        // No text is an answer, not a failure: later engines are not asked.
+        let text = chain(vec![
+            Scripted("vision", Ok("")),
+            Scripted("ocrs", Ok("ruido")),
+        ])
+        .recognize(b"")
+        .unwrap();
+        assert_eq!(text.engine, "vision");
+        assert!(text.is_empty());
+        let unsupported = chain(vec![Scripted("ocrs", Err(OcrError::UnsupportedImage))]);
+        assert_eq!(unsupported.recognize(b""), Err(OcrError::UnsupportedImage));
+    }
 
     fn region(text: &str, x: f32, y: f32) -> TextRegion {
         TextRegion {

@@ -25,6 +25,37 @@ pub(crate) fn write_markdown(
     })
 }
 
+/// Puts `title` on the first line of `markdown` unless its first non-empty line already reads
+/// as that title (ignoring heading and inline marks). The line is escaped so it stays plain text.
+pub(crate) fn with_title_line(title: &str, markdown: String) -> String {
+    if title.is_empty() {
+        return markdown;
+    }
+    let plain = |line: &str| {
+        notes_domain::runs_plain_text(&notes_domain::parse_inline_markdown(
+            line.trim().trim_start_matches('#').trim(),
+        ))
+    };
+    let first = markdown
+        .lines()
+        .map(plain)
+        .find(|line| !line.trim().is_empty());
+    if first.is_some_and(|first| first.trim() == title) {
+        return markdown;
+    }
+    let newline = if markdown.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let line = notes_domain::escape_line_start(notes_domain::escape_markdown_text(title));
+    if markdown.is_empty() {
+        line
+    } else {
+        format!("{line}{newline}{markdown}")
+    }
+}
+
 pub(crate) fn export_all(dir: &Path, notes: Vec<Note>) -> Result<Vec<PathBuf>, StoreError> {
     fs::create_dir_all(dir)?;
     let mut paths = Vec::with_capacity(notes.len());

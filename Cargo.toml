@@ -21,3 +21,17 @@ notes-ocr = { path = "crates/notes-ocr" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = "=1.23.0"
+
+# The OCR fallback's neural networks are unusably slow unoptimized; build them fast in dev too.
+[profile.dev.package.rten]
+opt-level = 3
+[profile.dev.package.rten-tensor]
+opt-level = 3
+[profile.dev.package.rten-vecmath]
+opt-level = 3
+[profile.dev.package.rten-simd]
+opt-level = 3
+[profile.dev.package.rten-imageproc]
+opt-level = 3
+[profile.dev.package.ocrs]
+opt-level = 3

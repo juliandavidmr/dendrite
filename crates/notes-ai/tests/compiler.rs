@@ -366,6 +366,54 @@ fn analyze_note_filters_out_of_bounds_and_invalid_inline_calcs() {
 }
 
 #[test]
+fn analyze_note_drops_malformed_items_instead_of_failing_the_whole_analysis() {
+    let suggestion = |id: &str, view: Value| json!({"id": id, "label": id, "description": "", "source_selection": null, "view": view});
+    let mut foreign = spec();
+    *foreign.pointer_mut("/source_note").unwrap() = json!(NoteId::from_u128(9));
+    let mut scripted = spec();
+    *scripted.pointer_mut("/primitive").unwrap() =
+        json!({"Metric": {"label": "Total", "value": {"Number": 70}, "script": "alert(1)"}});
+    let payload = json!({
+        "inline_calcs": [
+            {"line": 0, "formula": "30", "display": "$30", "value": 30.0},
+            {"line": 1, "formula": "40", "display": "$40", "value": 40.0, "confidence": 0.9},
+            {"line": 1, "kind": "Guess", "formula": "40", "display": "$40"}
+        ],
+        "suggestions": [
+            suggestion("kept", spec()),
+            suggestion("kept", spec()),
+            suggestion("foreign-note", foreign),
+            suggestion("unknown-field", scripted),
+            {"id": "no-view", "label": "No view"}
+        ]
+    });
+    let compiler = ViewSpecCompiler::new(MockProvider(format!(
+        "Here it is:\n\x60\x60\x60json\n{payload}\n\x60\x60\x60"
+    )));
+    let analysis = compiler.analyze_note(&note(), None).unwrap();
+    assert_eq!(analysis.inline_calcs.len(), 1);
+    assert_eq!(analysis.inline_calcs[0].display, "$30");
+    let ids: Vec<_> = analysis.suggestions.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["kept"]);
+}
+
+#[test]
+fn analyze_note_still_rejects_responses_that_are_not_an_analysis() {
+    for response in [
+        "not json at all".to_string(),
+        json!({"wrapper": {"inline_calcs": [], "suggestions": []}}).to_string(),
+        json!({"inline_calcs": [], "suggestions": [], "extra": true}).to_string(),
+        json!({"inline_calcs": "none"}).to_string(),
+    ] {
+        assert_eq!(
+            ViewSpecCompiler::new(MockProvider(response.clone())).analyze_note(&note(), None),
+            Err(AiError::InvalidResponse),
+            "{response}"
+        );
+    }
+}
+
+#[test]
 fn analyze_note_falls_back_from_bare_suggestion_array() {
     let bare_array = json!([
         {

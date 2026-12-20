@@ -235,18 +235,13 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
                     suggestions,
                 })
             })
+            .or_else(|| decode_analysis_items(&response))
             .ok_or(AiError::InvalidResponse)?;
         analysis.inline_calcs = filter_inline_calcs(analysis.inline_calcs, total_lines);
         analysis
             .inline_calcs
             .retain(|calc| computed_lines.binary_search(&calc.line).is_err());
-        validate_suggestions(
-            &mut analysis.suggestions,
-            note,
-            &selection,
-            candidate_notes,
-            candidate_texts,
-        )?;
+        retain_valid_suggestions(&mut analysis.suggestions, note, &selection, candidate_notes);
         for s in &mut analysis.suggestions {
             sanitize_table_columns(&mut s.view);
         }
@@ -302,41 +297,8 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
                 user_prompt: input.to_string(),
                 json_schema_hint: Some(contract.into()),
             })
-            .map(|response| {
-                trace_exchange(task, input, &response.text);
-                response.text
-            })
+            .map(|response| response.text)
     }
-}
-
-/// TEMP instrumentation: `DENDRITE_AI_TRACE=<dir>` dumps every prompt/response pair.
-fn trace_exchange(task: TaskCategory, input: &Value, response: &str) {
-    let Ok(dir) = std::env::var("DENDRITE_AI_TRACE") else {
-        return;
-    };
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or_default();
-    let base = std::path::Path::new(&dir).join(format!("{stamp}-{task:?}"));
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(base.with_extension("in.json"), input.to_string());
-    let _ = std::fs::write(base.with_extension("out.txt"), response);
-    let verdict = match serde_json::from_str::<Value>(response.trim()) {
-        Err(error) => format!("raw response is not JSON: {error}\n"),
-        Ok(value) => {
-            let typed = serde_json::from_value::<ProactiveAnalysis>(value.clone());
-            let shape = typed
-                .as_ref()
-                .ok()
-                .map(|typed| shape_mismatch(&value, &serde_json::to_value(typed).unwrap_or_default(), "$".into()));
-            format!(
-                "JSON ok; as ProactiveAnalysis: {:?}; known_shape: {shape:?}\n",
-                typed.err()
-            )
-        }
-    };
-    let _ = std::fs::write(base.with_extension("verdict.txt"), verdict);
 }
 
 /// The note as the model sees it. The block document repeats the Markdown as a JSON tree
@@ -391,6 +353,48 @@ fn deserialize_strict<T: DeserializeOwned + Serialize>(candidate: &str) -> Optio
     let canonical = serde_json::to_value(&typed).ok()?;
     // The shared domain types ignore unknown fields by default. Reject them at the AI boundary.
     known_shape(&incoming, &canonical).then_some(typed)
+}
+
+/// Salvages a ProactiveAnalysis item by item when the whole object fails strict decoding.
+/// Long notes get many calcs and suggestions, so one malformed item (an unknown field, a
+/// wrong enum tag) used to discard every answer with "Invalid AI response". Each item still
+/// goes through the strict decoder, so nothing unknown gets through; it is only dropped.
+fn decode_analysis_items(response: &str) -> Option<ProactiveAnalysis> {
+    let trimmed = response.trim();
+    let candidates = std::iter::once(trimmed)
+        .chain(fenced_json_blocks(trimmed))
+        .chain(top_level_json_slices(trimmed));
+    candidates
+        .filter_map(|candidate| serde_json::from_str::<Value>(candidate.trim()).ok())
+        .find_map(|value| {
+            let object = value.as_object()?;
+            if object.is_empty()
+                || !object
+                    .keys()
+                    .all(|key| key == "inline_calcs" || key == "suggestions")
+            {
+                return None;
+            }
+            let items = |key: &str| -> Option<Vec<Value>> {
+                match object.get(key) {
+                    None | Some(Value::Null) => Some(Vec::new()),
+                    Some(Value::Array(items)) => Some(items.clone()),
+                    Some(_) => None,
+                }
+            };
+            let inline_calcs = items("inline_calcs")?;
+            let suggestions = items("suggestions")?;
+            Some(ProactiveAnalysis {
+                inline_calcs: inline_calcs
+                    .iter()
+                    .filter_map(|item| deserialize_strict(&item.to_string()))
+                    .collect(),
+                suggestions: suggestions
+                    .iter()
+                    .filter_map(|item| deserialize_strict(&item.to_string()))
+                    .collect(),
+            })
+        })
 }
 
 fn fenced_json_blocks(text: &str) -> Vec<&str> {
@@ -464,24 +468,6 @@ fn top_level_json_slices(text: &str) -> Vec<&str> {
         i += 1;
     }
     slices
-}
-
-fn shape_mismatch(incoming: &Value, canonical: &Value, path: String) -> Option<String> {
-    match (incoming, canonical) {
-        (Value::Object(a), Value::Object(b)) => a.iter().find_map(|(key, value)| match b.get(key) {
-            None => Some(format!("{path}.{key} (unknown field, value {value})")),
-            Some(expected) => shape_mismatch(value, expected, format!("{path}.{key}")),
-        }),
-        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => a
-            .iter()
-            .zip(b)
-            .enumerate()
-            .find_map(|(i, (a, b))| shape_mismatch(a, b, format!("{path}[{i}]"))),
-        (Value::Object(_) | Value::Array(_), other) => {
-            Some(format!("{path}: {incoming} vs canonical {other}"))
-        }
-        _ => None,
-    }
 }
 
 fn known_shape(incoming: &Value, canonical: &Value) -> bool {
@@ -661,6 +647,40 @@ fn validate_suggestions(
         suggestion.view.pinned = false;
     }
     Ok(())
+}
+
+/// Proactive analysis keeps the suggestions that pass validation instead of failing whole:
+/// they are optional extras, and a long note's analysis also carries its inline answers.
+fn retain_valid_suggestions(
+    suggestions: &mut Vec<Suggestion>,
+    note: &Note,
+    selection: &Option<Range<usize>>,
+    candidate_notes: &[(NoteId, String)],
+) {
+    let total_lines = note.markdown.lines().count();
+    let mut ids = HashSet::new();
+    suggestions.retain_mut(|suggestion| {
+        if suggestion.id.trim().is_empty()
+            || suggestion.label.trim().is_empty()
+            || !ids.insert(suggestion.id.clone())
+        {
+            return false;
+        }
+        clamp_anchor_line(&mut suggestion.view, total_lines);
+        if validate(&suggestion.view, note.id, |id| {
+            candidate_notes.iter().any(|candidate| candidate.0 == id)
+        })
+        .is_err()
+        {
+            return false;
+        }
+        suggestion.source_selection = selection.clone();
+        suggestion.origin_lines.retain(|line| *line < total_lines);
+        suggestion.origin_lines.sort_unstable();
+        suggestion.origin_lines.dedup();
+        suggestion.view.pinned = false;
+        true
+    });
 }
 
 fn filter_inline_calcs(

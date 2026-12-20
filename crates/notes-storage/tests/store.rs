@@ -227,6 +227,32 @@ fn replaces_edges_and_restores_views_settings_and_search_from_backup() {
 }
 
 #[test]
+fn imported_file_names_become_a_plain_first_line() {
+    use notes_domain::{BlockDocument, BlockKind};
+    use std::fs;
+    let scratch = Scratch::new();
+    let mut store = SqliteNoteStore::open(":memory:").unwrap();
+    let titled = scratch.0.join("Résumé.md");
+    fs::write(&titled, "# Résumé\n\ntext").unwrap();
+    assert_eq!(
+        store.import_markdown_file(&titled).unwrap().markdown,
+        "# Résumé\n\ntext"
+    );
+    let marked = scratch.0.join("# 1. a_b *x*.md");
+    fs::write(&marked, "body").unwrap();
+    let imported = store.import_markdown_file(&marked).unwrap();
+    assert_eq!(imported.title, "# 1. a_b *x*");
+    let first = &BlockDocument::from_markdown(&imported.markdown).blocks[0];
+    assert!(matches!(first.kind, BlockKind::Paragraph { .. }));
+    assert_eq!(first.plain_text(), imported.title);
+    fs::write(&marked, &imported.markdown).unwrap();
+    assert_eq!(
+        store.import_markdown_file(&marked).unwrap().markdown,
+        imported.markdown
+    );
+}
+
+#[test]
 fn markdown_files_preserve_source_and_never_clobber_without_permission() {
     use std::fs;
     let scratch = Scratch::new();
@@ -253,7 +279,8 @@ fn markdown_files_preserve_source_and_never_clobber_without_permission() {
     let imported = store.import_markdown_file(&single).unwrap();
     assert_eq!(imported.title, "single");
     assert_ne!(imported.id, first.id);
-    assert_eq!(imported.markdown, body);
+    // The file name is the title, so it becomes the first line, as plain text.
+    assert_eq!(imported.markdown, format!("single\r\n{body}"));
 
     let dir = scratch.0.join("export");
     fs::create_dir(&dir).unwrap();
@@ -270,7 +297,10 @@ fn markdown_files_preserve_source_and_never_clobber_without_permission() {
         .map(|path| fs::read_to_string(path).unwrap())
         .collect();
     output.sort();
-    assert_eq!(output, vec![body, body, second.markdown.as_str()]);
+    assert_eq!(
+        output,
+        vec![body, second.markdown.as_str(), imported.markdown.as_str()]
+    );
     assert!(dir.join("note-CON-2.md").is_file());
     assert!(dir.join("note-CON-3.md").is_file());
 }

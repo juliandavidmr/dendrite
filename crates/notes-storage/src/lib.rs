@@ -185,12 +185,16 @@ pub trait NoteStore {
     fn export_all_markdown(&self, dir: &Path) -> Result<Vec<std::path::PathBuf>, StoreError> {
         portability::export_all(dir, self.list_notes()?)
     }
+    /// Imports a Markdown file. A note's title is its first line, so the file name becomes
+    /// that line (as plain text, not a heading) unless the file already starts with it.
     fn import_markdown_file(&mut self, path: &Path) -> Result<Note, StoreError> {
         let markdown = std::fs::read_to_string(path)?;
         let title = path
             .file_stem()
             .and_then(|stem| stem.to_str())
-            .unwrap_or("");
+            .unwrap_or("")
+            .trim();
+        let markdown = portability::with_title_line(title, markdown);
         self.create_note(title, &markdown)
     }
     fn backup_database(&self, dest_path: &Path) -> Result<(), StoreError>;

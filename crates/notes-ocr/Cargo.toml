@@ -8,6 +8,11 @@ description = "On-device text recognition for images, used as extra context for 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# Fallback engine: pure Rust OCR, models in ONNX format.
+ocrs = { version = "0.14", default-features = false, features = ["onnx"] }
+rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+sha2 = "0.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.2"

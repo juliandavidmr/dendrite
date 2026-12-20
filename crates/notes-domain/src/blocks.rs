@@ -2257,7 +2257,7 @@ pub fn escape_markdown_text(text: &str) -> String {
 }
 
 /// Escapes characters that would turn the start of a paragraph into another block.
-fn escape_line_start(line: String) -> String {
+pub fn escape_line_start(line: String) -> String {
     let trimmed = line.trim_start();
     let indent = line.len() - trimmed.len();
     let needs_escape = trimmed.starts_with('#')
