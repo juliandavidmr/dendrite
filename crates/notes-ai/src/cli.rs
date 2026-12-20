@@ -9,8 +9,8 @@ use std::{
 };
 
 use crate::{
-    AiError, AiProvider, AiRequest, AiResponse, DesktopCli, FastModeSupport, TaskCategory,
-    cli_fast_mode_support, http::completion,
+    AiError, AiProvider, AiRequest, AiResponse, CancelToken, DesktopCli, FastModeSupport,
+    TaskCategory, cli_fast_mode_support, http::completion,
 };
 
 const MAX_STDERR_EXCERPT_CHARS: usize = 160;
@@ -638,22 +638,38 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ProcessRunner {
     timeout: Duration,
+    cancel: Option<CancelToken>,
 }
 
 impl Default for ProcessRunner {
     fn default() -> Self {
         Self {
             timeout: DEFAULT_CLI_TIMEOUT,
+            cancel: None,
         }
     }
 }
 
 impl ProcessRunner {
     pub const fn with_timeout(timeout: Duration) -> Self {
-        Self { timeout }
+        Self {
+            timeout,
+            cancel: None,
+        }
+    }
+
+    /// Kills the running CLI as soon as `cancel` is set; the run fails with
+    /// [`io::ErrorKind::Interrupted`].
+    pub fn with_cancel(mut self, cancel: Option<CancelToken>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
     }
 
     /// Runner with the per-CLI timeout budget: OpenCode gets
@@ -665,6 +681,7 @@ impl ProcessRunner {
                 DesktopCli::OpenCode => OPENCODE_CLI_TIMEOUT,
                 _ => DEFAULT_CLI_TIMEOUT,
             },
+            cancel: None,
         }
     }
 }
@@ -685,6 +702,12 @@ impl ProcessRunner {
 
 impl CommandRunner for ProcessRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<String> {
+        if self.cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "AI CLI cancelled",
+            ));
+        }
         let is_agy = is_program_name(program, "agy");
         let is_codex = is_program_name(program, "codex");
         let is_claude = is_program_name(program, "claude");
@@ -811,6 +834,14 @@ impl CommandRunner for ProcessRunner {
                 }
                 match child.try_wait()? {
                     Some(status) => break status,
+                    None if self.cancelled() => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "AI CLI cancelled",
+                        ));
+                    }
                     None if Instant::now() >= deadline => {
                         let _ = child.kill();
                         let _ = child.wait();
@@ -863,6 +894,14 @@ impl CommandRunner for ProcessRunner {
         let status = loop {
             match child.try_wait()? {
                 Some(status) => break status,
+                None if self.cancelled() => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "AI CLI cancelled",
+                    ));
+                }
                 None if Instant::now() >= deadline => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -924,7 +963,7 @@ fn extra_args_set_settings(extra_args: &[String]) -> bool {
 fn is_fast_mode_cli_rejection(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::TimedOut
+        io::ErrorKind::NotFound | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
     ) {
         return false;
     }

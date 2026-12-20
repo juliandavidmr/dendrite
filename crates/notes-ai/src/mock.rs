@@ -61,6 +61,7 @@ impl AiProvider for MockAiProvider {
                     label: view.label.clone(),
                     description: "Create a live view of this note.".into(),
                     source_selection: None,
+                    origin_lines: Vec::new(),
                     view,
                 }])
             }

@@ -76,6 +76,14 @@ pub fn compiler(config: AiRoutingConfig) -> ViewSpecCompiler<AiRouter> {
     ViewSpecCompiler::new(AiRouter::new(config, CurlTransport))
 }
 
+/// A compiler whose desktop CLI runs are killed once `cancel` is set.
+pub fn cancellable_compiler(
+    config: AiRoutingConfig,
+    cancel: notes_ai::CancelToken,
+) -> ViewSpecCompiler<AiRouter> {
+    ViewSpecCompiler::new(AiRouter::new(config, CurlTransport).with_cancel(cancel))
+}
+
 impl Desktop {
     pub fn new(store: SqliteNoteStore) -> Result<Self> {
         let settings = store

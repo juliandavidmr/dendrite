@@ -118,6 +118,11 @@ pub(super) fn rebase_analysis(
                 .source_selection
                 .as_ref()
                 .and_then(|range| relocate_range(old, new, range.clone()));
+            suggestion.origin_lines = suggestion
+                .origin_lines
+                .iter()
+                .filter_map(|line| line_map.get(line).copied())
+                .collect();
             suggestion
         })
         .collect();

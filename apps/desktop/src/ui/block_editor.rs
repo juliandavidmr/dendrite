@@ -3195,6 +3195,21 @@ impl Editor {
                     .push((local, context_slot(global, block.id)));
             }
         }
+        let strip_lenses = self
+            .state
+            .view
+            .is_none()
+            .then(|| super::lens_origin::strip_lenses(self.collected_suggestions()))
+            .unwrap_or_default();
+        self.lens_marks = super::lens_origin::plan_lens_marks(
+            &projection,
+            &strip_lenses,
+            self.blocks.doc.blocks.len(),
+        );
+        if strip_lenses.is_empty() {
+            self.hovered_lens = None;
+            self.lens_strip_hovered = false;
+        }
         self.sync_block_list(cx);
 
         let collapsed_or_floating = match self.effective_lens_mode() {
@@ -3210,7 +3225,7 @@ impl Editor {
         // Fill the pane edge to edge with padding that scales with its width, so blocks never
         // touch the borders on narrow windows and don't float in empty space on wide ones.
         self.content_pad_x = content_pad_x(editor_width);
-        let suggestion_strip = self.render_suggestion_strip(cx);
+        let suggestion_strip = self.render_suggestion_strip(strip_lenses, cx);
 
         div()
             .id("block-editor-root")
@@ -3324,6 +3339,7 @@ impl Editor {
             window,
             cx,
         );
+        let row = self.decorate_lens_row(ix, row, cx);
         div()
             .w_full()
             .min_w_0()

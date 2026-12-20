@@ -72,3 +72,20 @@ fn generates_deterministic_table_and_simulator_suggestions_that_evaluate() {
     assert!(evaluate_view(&fin_suggs[0].view, &fin_ctx).is_ok());
     assert!(evaluate_view(&fin_suggs[1].view, &fin_ctx).is_ok());
 }
+
+#[test]
+fn suggestions_report_the_note_lines_they_come_from() {
+    let note = NoteId::from_u128(2);
+    let checklist = "# Meds\n\nIntro\n- [ ] One\n- [x] Two\n- [ ] Three\n";
+    let found = detect_suggestion_opportunities(note, checklist, None);
+    assert_eq!(found[0].origin_lines, [3, 4, 5]);
+
+    // A selection is scanned on its own; its lines are reported in note coordinates.
+    let start = "# Meds\n\nIntro\n".len();
+    let found = detect_suggestion_opportunities(note, checklist, Some(start..checklist.len()));
+    assert_eq!(found[0].origin_lines, [3, 4, 5]);
+
+    let table = "# Q3\n\n| Área | Monto |\n| --- | --- |\n| Infra | 4500 |\n| QA | 1900 |\n\nfin\n";
+    let found = detect_suggestion_opportunities(note, table, None);
+    assert_eq!(found[0].origin_lines, [2, 3, 4, 5]);
+}

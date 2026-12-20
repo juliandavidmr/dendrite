@@ -230,6 +230,35 @@ pub fn claude_warm() -> Hsla {
     pick(CLAUDE_WARM_HEX, 0xE0825F)
 }
 
+/// Distinct, quiet tones that tell overlapping Live lens origins apart in the editor.
+const LENS_TONES: [((u8, u8, u8), (u8, u8, u8)); 5] = [
+    ((198, 97, 63), (224, 130, 95)),
+    ((59, 118, 214), (110, 168, 254)),
+    ((46, 140, 92), (123, 201, 154)),
+    ((137, 90, 204), (180, 146, 240)),
+    ((176, 130, 24), (226, 186, 92)),
+];
+
+pub const LENS_TONE_COUNT: usize = LENS_TONES.len();
+
+/// The rail and dot color of a lens; `tone` wraps around the palette.
+pub fn lens_tone(tone: usize) -> Hsla {
+    let (light, dark) = LENS_TONES[tone % LENS_TONES.len()];
+    pick_rgba(
+        (light.0, light.1, light.2, 1.0),
+        (dark.0, dark.1, dark.2, 1.0),
+    )
+}
+
+/// The faint background laid over a lens's origin blocks while it is highlighted.
+pub fn lens_tint(tone: usize) -> Hsla {
+    let (light, dark) = LENS_TONES[tone % LENS_TONES.len()];
+    pick_rgba(
+        (light.0, light.1, light.2, 0.08),
+        (dark.0, dark.1, dark.2, 0.10),
+    )
+}
+
 pub fn tint_warm() -> Hsla {
     pick_rgba((198, 97, 63, 0.10), (224, 130, 95, 0.22))
 }

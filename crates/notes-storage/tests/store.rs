@@ -415,6 +415,7 @@ fn ai_cache_persists_across_reopen_invalidates_on_edit_and_keeps_markdown_export
             label: "Trip Summary".into(),
             description: "Track expenses".into(),
             source_selection: Some(0..10),
+            origin_lines: vec![0, 1],
             view: sample_view(note.id),
         }],
     };

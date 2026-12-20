@@ -105,6 +105,10 @@ pub struct Suggestion {
     pub description: String,
     /// UTF-8 byte offsets in the source note.
     pub source_selection: Option<Range<usize>>,
+    /// Zero-based lines of the source note the suggestion was derived from, sorted, so the
+    /// editor can mark where it came from. Empty when it reads the note as a whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origin_lines: Vec<usize>,
     pub view: ViewSpec,
 }
 

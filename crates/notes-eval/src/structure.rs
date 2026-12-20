@@ -138,6 +138,56 @@ pub fn detect_suggestion_opportunities(
     markdown: &str,
     selection: Option<Range<usize>>,
 ) -> Vec<Suggestion> {
+    // Origin lines are found within the scanned text; shift them back into note lines.
+    let base = selection
+        .as_ref()
+        .and_then(|range| markdown.get(..range.start))
+        .map_or(0, |before| before.matches('\n').count());
+    let mut suggestions = detect_in(note_id, markdown, selection);
+    for suggestion in &mut suggestions {
+        for line in &mut suggestion.origin_lines {
+            *line += base;
+        }
+    }
+    suggestions
+}
+
+/// Prose lines of `text` that parse as list rows of `kind`.
+fn kind_lines(text: &str, kind: &str) -> Vec<usize> {
+    prose_lines(text)
+        .filter(|(_, _, line)| row(line).is_some_and(|(found, _)| found == kind))
+        .map(|(line, _, _)| line)
+        .collect()
+}
+
+fn sorted_lines(lines: impl Iterator<Item = usize>) -> Vec<usize> {
+    let mut lines: Vec<usize> = lines.collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines
+}
+
+/// The whole table around its cells, header and separator rows included.
+fn table_lines(text: &str, cells: impl Iterator<Item = usize>) -> Vec<usize> {
+    let cells = sorted_lines(cells);
+    let (Some(&first), Some(&last)) = (cells.first(), cells.last()) else {
+        return cells;
+    };
+    let rows: Vec<&str> = text.lines().collect();
+    let piped = |line: usize| rows.get(line).is_some_and(|row| row.contains('|'));
+    let start = (0..first)
+        .rev()
+        .take_while(|&line| piped(line))
+        .last()
+        .unwrap_or(first);
+    let end = (last + 1..rows.len())
+        .take_while(|&line| piped(line))
+        .last()
+        .unwrap_or(last);
+    (start..=end).collect()
+}
+
+fn detect_in(note_id: NoteId, markdown: &str, selection: Option<Range<usize>>) -> Vec<Suggestion> {
     let text = match &selection {
         Some(range) => match markdown.get(range.clone()) {
             Some(text) => text,
@@ -160,6 +210,7 @@ pub fn detect_suggestion_opportunities(
             label: "Show checklist".into(),
             description: "Preview a derived view without changing the note.".into(),
             source_selection: selection,
+            origin_lines: kind_lines(text, "checklist"),
             view: ViewSpec {
                 id: fnv_view_id(&id),
                 source_note: note_id,
@@ -197,6 +248,7 @@ pub fn detect_suggestion_opportunities(
             label: "Order pull requests".into(),
             description: "Preview a derived view without changing the note.".into(),
             source_selection: selection,
+            origin_lines: kind_lines(text, "pull-request"),
             view: ViewSpec {
                 id: fnv_view_id(&id),
                 source_note: note_id,
@@ -292,6 +344,7 @@ pub fn detect_suggestion_opportunities(
                 label: label.into(),
                 description: "Filter and visualize this table without changing the note.".into(),
                 source_selection: selection,
+                origin_lines: table_lines(text, model.table_cells.iter().map(|c| c.line)),
                 view: ViewSpec {
                     id: fnv_view_id(&id),
                     source_note: note_id,
@@ -368,6 +421,7 @@ pub fn detect_suggestion_opportunities(
             description: "Adjust numeric inputs interactively with live bindings to the note."
                 .into(),
             source_selection: selection.clone(),
+            origin_lines: sorted_lines(selected_inputs.iter().map(|i| i.line)),
             view: ViewSpec {
                 id: fnv_view_id(&sim_id),
                 source_note: note_id,
@@ -397,6 +451,7 @@ pub fn detect_suggestion_opportunities(
                 label: chart_label.into(),
                 description: "Compare the numeric entries in this note as a bar chart.".into(),
                 source_selection: selection,
+                origin_lines: sorted_lines(model.inputs.iter().map(|i| i.line)),
                 view: ViewSpec {
                     id: fnv_view_id(&chart_id),
                     source_note: note_id,
@@ -431,6 +486,7 @@ pub fn detect_suggestion_opportunities(
             label: "Show items in a table".into(),
             description: "Preview a derived view without changing the note.".into(),
             source_selection: selection,
+            origin_lines: kind_lines(text, "list"),
             view: ViewSpec {
                 id: fnv_view_id(&id),
                 source_note: note_id,

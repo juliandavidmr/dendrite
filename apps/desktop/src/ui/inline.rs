@@ -6,7 +6,9 @@ use gpui_component::{
 
 use notes_domain::{ExtractionRule, SourceBinding, ViewPrimitive, ViewSpec};
 
-use super::{EDITOR_PAD_X, EDITOR_PAD_Y, Editor, derived, icons, live, theme};
+use super::{
+    EDITOR_PAD_X, EDITOR_PAD_Y, Editor, derived, icons, lens_origin::StripLens, live, theme,
+};
 use crate::bindings::DocumentModel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,11 +324,14 @@ impl Editor {
             )
     }
 
-    pub(super) fn render_suggestion_strip(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_suggestion_strip(
+        &mut self,
+        suggestions: Vec<StripLens>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if self.state.view.is_some() {
             return None;
         }
-        let suggestions = self.collected_suggestions();
         let pinned = self.state.pinned.clone();
         if suggestions.is_empty() && pinned.is_empty() {
             return None;
@@ -345,6 +350,13 @@ impl Editor {
                 .border_1()
                 .border_color(theme::border_subtle())
                 .bg(theme::surface_subtle())
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.lens_strip_hovered = *hovered;
+                    if !*hovered {
+                        this.hovered_lens = None;
+                    }
+                    cx.notify();
+                }))
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -385,30 +397,40 @@ impl Editor {
                             cx.notify();
                         }))
                 }))
-                .children(suggestions.into_iter().map(|suggestion| {
+                .children(suggestions.into_iter().map(|lens| {
+                    let suggestion = lens.suggestion.clone();
                     let id = SharedString::from(format!("canvas-sugg-{}", suggestion.id));
+                    let label = div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .when_some(lens.tone, |label, tone| {
+                            label
+                                .child(div().size(px(6.)).rounded_full().bg(theme::lens_tone(tone)))
+                        })
+                        .child(suggestion.label.clone());
                     let mut button = Button::new(id)
-                        .label(suggestion.label)
+                        .child(label)
                         .custom(chip)
                         .shadow(theme::shadow_chip())
                         .rounded(px(theme::RADIUS_MD))
                         .xsmall()
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.cancel_job();
-                            if super::report(
-                                &mut this.status,
-                                this.state.install(suggestion.view.clone()),
-                                "",
-                            )
-                            .is_some()
-                            {
-                                this.activate_view_ui();
-                            }
-                            cx.notify();
-                        }));
+                        .when(lens.tone.is_some(), |button| {
+                            button.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                this.hover_strip_lens(&lens, *hovered);
+                                cx.notify();
+                            }))
+                        })
+                        .on_click({
+                            let suggestion = suggestion.clone();
+                            cx.listener(move |this, _, _, cx| {
+                                this.install_suggestion(&suggestion);
+                                cx.notify();
+                            })
+                        });
                     if !suggestion.description.trim().is_empty() {
-                        button = button.tooltip(suggestion.description);
+                        button = button.tooltip(suggestion.description.clone());
                     }
                     button
                 }))

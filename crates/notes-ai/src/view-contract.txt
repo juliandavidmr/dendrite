@@ -24,8 +24,10 @@ Suggestion shape (for suggestion tasks, return a JSON array of these objects, or
   "label": "Short pill label",
   "description": "One-sentence explanation of what this view computes or lets you explore",
   "source_selection": null,
+  "origin_lines": [3, 4, 5],
   "view": { ...ViewSpec... }
 }
+"origin_lines": the 0-based line indexes (as in numbered_lines) of the note lines the view is derived from, so the editor can highlight them, e.g. every row of the list or table it reads. Use [] when the view reads the note as a whole rather than specific lines.
 
 CompiledInlineCalc shape (an inline calculation anchored to a 0-based line from numbered_lines):
 {

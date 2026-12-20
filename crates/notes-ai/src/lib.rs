@@ -100,9 +100,41 @@ impl AiProvider for MockProvider {
     }
 }
 
+/// Cooperative cancellation for an AI request: a desktop CLI run polls it and kills the
+/// child process once it is set, instead of running to completion for a discarded result.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl CancelToken {
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A guard that cancels the token when dropped. Keep it in the async task that owns the
+    /// request: dropping the task (how callers cancel work) then stops the request too.
+    pub fn cancel_on_drop(&self) -> CancelOnDrop {
+        CancelOnDrop(self.clone())
+    }
+}
+
+/// Cancels its token when dropped; see [`CancelToken::cancel_on_drop`].
+#[derive(Debug)]
+pub struct CancelOnDrop(CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 pub struct AiRouter<T = CurlTransport> {
     config: AiRoutingConfig,
     transport: T,
+    cancel: Option<CancelToken>,
 }
 
 impl Default for AiRouter {
@@ -113,7 +145,18 @@ impl Default for AiRouter {
 
 impl<T: HttpTransport> AiRouter<T> {
     pub fn new(config: AiRoutingConfig, transport: T) -> Self {
-        Self { config, transport }
+        Self {
+            config,
+            transport,
+            cancel: None,
+        }
+    }
+
+    /// Desktop CLI runs started by this router stop (and kill their process) once `cancel`
+    /// is set.
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     pub fn route(&self, category: TaskCategory) -> Option<&ProviderConfig> {
@@ -163,7 +206,7 @@ impl<T: HttpTransport> AiProvider for AiRouter<T> {
                 *cli,
                 model.clone(),
                 extra_args.clone(),
-                ProcessRunner::for_cli(*cli),
+                ProcessRunner::for_cli(*cli).with_cancel(self.cancel.clone()),
             )
             .with_fast_mode(self.config.fast_mode)
             .complete(request),

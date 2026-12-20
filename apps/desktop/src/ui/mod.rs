@@ -12,6 +12,7 @@ mod editor_tests;
 pub mod icons;
 mod image_block;
 mod inline;
+mod lens_origin;
 mod live;
 mod navigation;
 mod number_format;
@@ -52,8 +53,8 @@ use notes_storage::NoteCandidate;
 use theme::SingleLine as _;
 
 use crate::app_state::{
-    AnnotationRow, Desktop, InlineCalcSnapshot, Result, block_annotations, capture_line_snapshots,
-    compiler,
+    AnnotationRow, Desktop, InlineCalcSnapshot, Result, block_annotations, cancellable_compiler,
+    capture_line_snapshots, compiler,
 };
 use context_menu::{ContextMenuState, ContextMenuTarget};
 use sidebar::FolderDraftMode;
@@ -131,6 +132,14 @@ pub struct Editor {
     live: live::LiveState,
     lens_mode: Option<inline::LensMode>,
     last_open_lens: inline::LensMode,
+    /// Origin marks of the strip's lenses per block, rebuilt with the row plans.
+    lens_marks: Vec<Vec<lens_origin::LensMark>>,
+    /// The lens whose origin is highlighted, from hovering its chip or a block's tag.
+    hovered_lens: Option<String>,
+    /// The origin block under the pointer, which shows its lens tag.
+    hovered_lens_row: Option<usize>,
+    /// The pointer is over the Live lenses strip: every origin shows its rail.
+    lens_strip_hovered: bool,
     syncing_split: bool,
     suppress_ai_reset: bool,
     syncing_controls: bool,
@@ -311,6 +320,10 @@ impl Editor {
             live: Default::default(),
             lens_mode: None,
             last_open_lens: inline::LensMode::Embedded,
+            lens_marks: Vec::new(),
+            hovered_lens: None,
+            hovered_lens_row: None,
+            lens_strip_hovered: false,
             syncing_split: false,
             suppress_ai_reset: false,
             syncing_controls: false,
@@ -623,6 +636,9 @@ impl Editor {
         let settings = self.state.settings.clone();
         let executor = cx.background_executor().clone();
         self.suggest_job = Some(cx.spawn_in(window, async move |this, cx| {
+            // Dropping this task (a newer edit, another note, Cancel) kills the CLI run.
+            let cancel = notes_ai::CancelToken::default();
+            let _cancel_on_drop = cancel.cancel_on_drop();
             let debounce_ms = if settings.fast_mode { 1200 } else { 2000 };
             executor.timer(Duration::from_millis(debounce_ms)).await;
             let still_current = this
@@ -661,6 +677,7 @@ impl Editor {
                         linked_candidates,
                         linked_texts,
                         note_context,
+                        Some(cancel),
                     )
                 })
                 .await;
@@ -893,6 +910,9 @@ impl Editor {
         let executor = cx.background_executor().clone();
         let note_context = self.context_sidecar();
         self.job = Some(cx.spawn_in(window, async move |this, cx| {
+            // Dropping this task (Cancel, a newer request, another note) kills the CLI run.
+            let cancel = notes_ai::CancelToken::default();
+            let _cancel_on_drop = cancel.cancel_on_drop();
             if matches!(job, Job::Revise { debounce: true, .. }) {
                 executor.timer(Duration::from_millis(600)).await;
             }
@@ -906,6 +926,7 @@ impl Editor {
                         extra_candidates,
                         extra_texts,
                         note_context,
+                        Some(cancel),
                     )
                 })
                 .await;
@@ -1709,7 +1730,7 @@ fn run_job(
     note: &notes_domain::Note,
     job: Job,
 ) -> std::result::Result<JobResult, AiError> {
-    run_job_with_candidates(config, note, job, Vec::new(), HashMap::new(), None)
+    run_job_with_candidates(config, note, job, Vec::new(), HashMap::new(), None, None)
 }
 
 fn run_job_with_candidates(
@@ -1719,8 +1740,13 @@ fn run_job_with_candidates(
     extra_candidates: Vec<(NoteId, String)>,
     candidate_texts: HashMap<NoteId, String>,
     note_context: Option<serde_json::Value>,
+    cancel: Option<notes_ai::CancelToken>,
 ) -> std::result::Result<JobResult, AiError> {
-    let compiler = compiler(config).with_note_context(note_context);
+    let compiler = match cancel {
+        Some(cancel) => cancellable_compiler(config, cancel),
+        None => compiler(config),
+    }
+    .with_note_context(note_context);
     match job {
         Job::Analyze(selection) => {
             let mut analysis = compiler.analyze_note_with_candidates(
@@ -2248,6 +2274,7 @@ mod tests {
                     label: "Trip Summary".into(),
                     description: "Expense breakdown".into(),
                     source_selection: None,
+                    origin_lines: Vec::new(),
                     view: ViewSpec {
                         id: ViewSpecId::from_u128(42),
                         source_note: note_id,

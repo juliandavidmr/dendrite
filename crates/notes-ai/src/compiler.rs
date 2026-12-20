@@ -171,7 +171,7 @@ impl<P: AiProvider> ViewSpecCompiler<P> {
             "bindable_inputs": bindable_inputs_json(&note.markdown),
         }));
         let contract = format!(
-            "Return ONLY a JSON array of Suggestion objects: [{{\"id\":string,\"label\":string,\"description\":string,\"source_selection\":null,\"view\":ViewSpec}}]. Proactively infer useful calculations, breakdowns, interactive simulators, tables, grouped lists, checklists, or charts from the note's content. Set each view.source_note to the exact input note.id UUID. Return [] when there is nothing useful to suggest.\n\n{VIEW_CONTRACT}"
+            "Return ONLY a JSON array of Suggestion objects: [{{\"id\":string,\"label\":string,\"description\":string,\"source_selection\":null,\"origin_lines\":[number],\"view\":ViewSpec}}]. Proactively infer useful calculations, breakdowns, interactive simulators, tables, grouped lists, checklists, or charts from the note's content. Set each view.source_note to the exact input note.id UUID. Return [] when there is nothing useful to suggest.\n\n{VIEW_CONTRACT}"
         );
         let response = self.complete(TaskCategory::Suggestion, &contract, &input)?;
         let mut suggestions: Vec<Suggestion> = decode(&response).ok_or(AiError::InvalidResponse)?;
@@ -604,6 +604,9 @@ fn validate_suggestions(
             candidate_notes.iter().any(|candidate| candidate.0 == id)
         })?;
         suggestion.source_selection = selection.clone();
+        suggestion.origin_lines.retain(|line| *line < total_lines);
+        suggestion.origin_lines.sort_unstable();
+        suggestion.origin_lines.dedup();
         suggestion.view.pinned = false;
     }
     Ok(())

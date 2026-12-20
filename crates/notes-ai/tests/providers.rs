@@ -355,6 +355,98 @@ fn process_runner_times_out_and_kills_stalled_child() {
     );
 }
 
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[test]
+fn process_runner_kills_the_child_when_cancelled() {
+    use std::{
+        fs, io,
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+
+    // A plain command (buffered output) and a Claude stream-json run (streaming loop) that
+    // reports progress and then hangs, as a slow analysis does.
+    for (name, args) in [
+        ("sh-like", vec![]),
+        (
+            "claude",
+            vec![
+                "-p".to_owned(),
+                "--output-format".into(),
+                "stream-json".into(),
+            ],
+        ),
+    ] {
+        let dir =
+            std::env::temp_dir().join(format!("dendrite-cancel-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let script = dir.join(name);
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nprintf '%s\\n' '{{\"type\":\"system\"}}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = CancelToken::default();
+        let runner =
+            ProcessRunner::with_timeout(Duration::from_secs(30)).with_cancel(Some(cancel.clone()));
+        let program = script.to_str().unwrap().to_owned();
+        let start = Instant::now();
+        let worker = std::thread::spawn(move || runner.run(&program, &args));
+        let pid = loop {
+            let pid = fs::read_to_string(&pid_file).unwrap_or_default();
+            if !pid.trim().is_empty() {
+                break pid.trim().to_owned();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{name}: child never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        cancel.cancel();
+        let err = worker.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted, "{name}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{name}: cancel took {:?}",
+            start.elapsed()
+        );
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap()
+            .success();
+        assert!(
+            !alive,
+            "{name}: CLI process {pid} still running after cancel"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[test]
+fn a_cancelled_token_never_starts_the_cli_and_drop_guards_cancel() {
+    let cancel = CancelToken::default();
+    drop(cancel.cancel_on_drop());
+    assert!(cancel.is_cancelled(), "dropping the guard cancels");
+    let err = ProcessRunner::default()
+        .with_cancel(Some(cancel))
+        .run("dendrite-binary-that-does-not-exist", &[])
+        .unwrap_err();
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::Interrupted,
+        "not NotFound: nothing was spawned"
+    );
+}
+
 struct StatusTransport {
     calls: RefCell<Vec<HttpCall>>,
     responses: RefCell<std::collections::VecDeque<Result<Value, HttpError>>>,
