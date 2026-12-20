@@ -3729,7 +3729,7 @@ dependencies = [
 
 [[package]]
 name = "notes-ai"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "notes-domain",
  "notes-eval",
@@ -3739,7 +3739,7 @@ dependencies = [
 
 [[package]]
 name = "notes-context"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3747,7 +3747,7 @@ dependencies = [
 
 [[package]]
 name = "notes-desktop"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "core-foundation 0.10.0",
  "core-foundation-sys",
@@ -3768,7 +3768,7 @@ dependencies = [
 
 [[package]]
 name = "notes-domain"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "uuid",
@@ -3776,28 +3776,28 @@ dependencies = [
 
 [[package]]
 name = "notes-eval"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "notes-domain",
 ]
 
 [[package]]
 name = "notes-graph"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "notes-domain",
 ]
 
 [[package]]
 name = "notes-runner"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "notes-storage"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "imagesize",
  "notes-domain",
@@ -3808,7 +3808,7 @@ dependencies = [
 
 [[package]]
 name = "notes-sync"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "notes-domain",
  "serde",
@@ -3818,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "notes-web"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "notes-domain",
  "notes-eval",
@@ -7659,7 +7659,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
