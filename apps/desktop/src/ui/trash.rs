@@ -6,6 +6,7 @@ use gpui_component::{
     Sizable,
     button::{Button, ButtonVariants},
 };
+use notes_i18n::t;
 
 use super::{Editor, report, theme};
 
@@ -17,7 +18,7 @@ impl Editor {
         let notes = match self.state.trashed_notes() {
             Ok(notes) => notes,
             Err(error) => {
-                self.status.set_error(error.to_string());
+                self.status.set_error(super::error_text::localize(&*error));
                 Vec::new()
             }
         };
@@ -45,13 +46,12 @@ impl Editor {
                 )
                 .child(
                     Button::new(gpui::ElementId::Name(format!("restore-{}", id.0).into()))
-                        .label("Restore")
+                        .label(t!("trash.restore"))
                         .ghost()
                         .xsmall()
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if report(&mut this.status, this.state.restore_note(id), "Restored")
-                                .is_some()
-                            {
+                            if report(&mut this.status, this.state.restore_note(id), "").is_some() {
+                                this.status.set_info(t!("trash.restored"));
                                 this.navigate_to(id, true, window, cx);
                             }
                             cx.notify();
@@ -59,16 +59,14 @@ impl Editor {
                 )
                 .child(
                     Button::new(gpui::ElementId::Name(format!("purge-{}", id.0).into()))
-                        .label("Delete forever")
+                        .label(t!("trash.delete_forever"))
                         .ghost()
                         .xsmall()
                         .text_color(theme::danger())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            report(
-                                &mut this.status,
-                                this.state.purge_note(id),
-                                "Deleted permanently",
-                            );
+                            if report(&mut this.status, this.state.purge_note(id), "").is_some() {
+                                this.status.set_info(t!("trash.deleted_permanently"));
+                            }
                             cx.notify();
                         })),
                 )
@@ -118,11 +116,11 @@ impl Editor {
                                         .text_size(px(theme::TEXT_UI))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::ink())
-                                        .child("Trash"),
+                                        .child(t!("trash.title")),
                                 )
                                 .child(
                                     Button::new("trash-close")
-                                        .label("Done")
+                                        .label(t!("trash.done"))
                                         .ghost()
                                         .xsmall()
                                         .on_click(cx.listener(
@@ -150,7 +148,7 @@ impl Editor {
                                             .text_center()
                                             .text_size(px(theme::TEXT_UI_SMALL))
                                             .text_color(theme::ink_muted())
-                                            .child("Trash is empty. Deleted notes appear here."),
+                                            .child(t!("trash.empty")),
                                     )
                                 }),
                         ),

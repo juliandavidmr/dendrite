@@ -19,6 +19,7 @@ use notes_context::{
     infer_default_repo, now_ms, recognize,
 };
 use notes_domain::{Block, BlockId, BlockKind, NoteId};
+use notes_i18n::{t, tn};
 
 use super::Editor;
 
@@ -206,24 +207,24 @@ fn tool_status_notification(
         .collect();
     let used = match needed_by.len() {
         0 => return None,
-        1 => format!("Would be used in “{}”", needed_by[0]),
-        n => format!("Would be used in {n} notes"),
+        1 => t!("context.notify.used_in_title", title = needed_by[0]),
+        n => tn!("context.notify.used_in", count = n),
     };
     let purpose = purposes
         .first()
-        .map(|p| format!(" to {}", lowercase_first(p)))
+        .map(|p| t!("context.notify.purpose", purpose = lowercase_first(p)))
         .unwrap_or_default();
     let (id, kind, title) = match &tool.status {
         ToolStatus::Ready { .. } => return None,
         ToolStatus::Missing => (
             format!("tool-missing:{}", tool.id),
             NotificationKind::ToolMissing { tool: tool.id },
-            format!("{} is not installed", tool.id.label()),
+            t!("context.notify.tool_missing_title", tool = tool.id.label()),
         ),
         ToolStatus::NeedsAuth { .. } => (
             format!("tool-auth:{}", tool.id),
             NotificationKind::ToolNeedsAuth { tool: tool.id },
-            format!("{} is not signed in", tool.id.label()),
+            t!("context.notify.tool_auth_title", tool = tool.id.label()),
         ),
         ToolStatus::Outdated { found, min } => (
             format!("tool-outdated:{}", tool.id),
@@ -232,7 +233,12 @@ fn tool_status_notification(
                 found: found.clone(),
                 min: min.clone(),
             },
-            format!("{} {found} is too old (needs {min})", tool.id.label()),
+            t!(
+                "context.notify.tool_outdated_title",
+                tool = tool.id.label(),
+                found = found,
+                min = min
+            ),
         ),
     };
     Some(Notification::new(
@@ -260,12 +266,32 @@ fn tool_notification_ids(tool: ToolId) -> [String; 3] {
     ]
 }
 
-fn state_label(f: &PrFacts) -> &'static str {
+/// Capitalized PR state word ("Merged", "Draft") in the current language.
+pub(super) fn pr_state_text(f: &PrFacts) -> String {
     match (f.state, f.is_draft) {
-        (notes_context::PrState::Merged, _) => "merged",
-        (notes_context::PrState::Closed, _) => "closed",
-        (_, true) => "draft",
-        _ => "open",
+        (PrState::Merged, _) => t!("context.state.merged"),
+        (PrState::Closed, _) => t!("context.state.closed"),
+        (_, true) => t!("context.state.draft"),
+        _ => t!("context.state.open"),
+    }
+}
+
+/// The state word inside notification text ("was merged").
+fn state_label(f: &PrFacts) -> String {
+    pr_state_text(f).to_lowercase()
+}
+
+/// Status line shown under a tool's name. Versions come from the tool and stay as they are.
+pub(super) fn tool_status_label(status: &ToolStatus) -> String {
+    match status {
+        ToolStatus::Missing => t!("context.tool.status.missing"),
+        ToolStatus::Outdated { found, min } => {
+            t!("context.tool.status.outdated", found = found, min = min)
+        }
+        ToolStatus::NeedsAuth { version } => {
+            t!("context.tool.status.needs_auth", version = version)
+        }
+        ToolStatus::Ready { version } => format!("v{version}"),
     }
 }
 
@@ -340,8 +366,10 @@ impl Editor {
         self.reconcile_tool_notifications();
         if !newly_ready.is_empty() {
             let names: Vec<&str> = newly_ready.iter().map(|t| t.bin()).collect();
-            self.status
-                .set_info(format!("{} ready · refreshing context", names.join(", ")));
+            self.status.set_info(t!(
+                "context.status.ready_refreshing",
+                tools = names.join(", ")
+            ));
             // Facts fetched through a fallback (or not at all) are worth refreshing now.
             self.context
                 .facts
@@ -366,7 +394,7 @@ impl Editor {
             let default_repo = infer_default_repo(&blocks);
             if !recognize(&blocks, default_repo.as_deref()).is_empty() {
                 titles.push(if title.trim().is_empty() {
-                    "Untitled".to_owned()
+                    t!("context.untitled")
                 } else {
                     title
                 });
@@ -576,7 +604,7 @@ impl Editor {
                 .as_ref()
                 .map(|n| n.title.clone())
                 .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| "Untitled".into());
+                .unwrap_or_else(|| t!("context.untitled"));
             let before = self.context.needed_by.values().map(Vec::len).sum::<usize>();
             self.record_need(&[title]);
             if self.context.needed_by.values().map(Vec::len).sum::<usize>() != before {
@@ -646,17 +674,19 @@ impl Editor {
                 .as_ref()
                 .map(|n| n.title.clone())
                 .unwrap_or_default();
+            let shown = if title.is_empty() {
+                t!("context.untitled")
+            } else {
+                title.clone()
+            };
             let mut n = Notification::new(
                 format!("stack-order:{}", note_id.0),
                 NotificationKind::StackOutOfOrder {
                     note_id: note_id.0.to_string(),
                     note_title: title.clone(),
                 },
-                "Stack list is out of order",
-                format!(
-                    "PRs in “{}” no longer follow their stack. Reorder from the list.",
-                    if title.is_empty() { "Untitled" } else { &title }
-                ),
+                t!("context.notify.stack_title"),
+                t!("context.notify.stack_body", title = shown),
                 now_ms(),
             );
             n.note_id = Some(note_id.0.to_string());
@@ -815,7 +845,10 @@ impl Editor {
             self.context.facts.insert(key, (facts.clone(), now));
         }
         if let Err(error) = self.state.save_pr_facts(&result.facts, now) {
-            self.status.set_error(format!("Context cache: {error}"));
+            self.status.set_error(t!(
+                "context.status.cache_error",
+                error = super::error_text::localize(&*error)
+            ));
         }
         for release in &result.releases {
             self.context
@@ -823,7 +856,10 @@ impl Editor {
                 .insert(release.key(), (release.clone(), now));
         }
         if let Err(error) = self.state.save_release_facts(&result.releases, now) {
-            self.status.set_error(format!("Context cache: {error}"));
+            self.status.set_error(t!(
+                "context.status.cache_error",
+                error = super::error_text::localize(&*error)
+            ));
         }
         let runs = self.context.runs.entry(note_id).or_default();
         runs.extend(result.runs);
@@ -846,20 +882,26 @@ impl Editor {
         }
         self.context.deferred.extend(result.deferred);
         for (key, from, to, title) in changed_states {
+            let headline = t!(
+                "context.notify.pr_state_title",
+                key = key.trim_start_matches("gh-pr:"),
+                state = to
+            );
+            let detail = if title.is_empty() {
+                t!("context.notify.pr_state_from", from = from)
+            } else {
+                t!("context.notify.pr_state_body", title = title, from = from)
+            };
             let mut n = Notification::new(
                 format!("pr-state:{key}"),
                 NotificationKind::PrStateChanged {
                     note_id: note_id.0.to_string(),
                     entity_key: key.clone(),
-                    from: from.into(),
-                    to: to.into(),
+                    from,
+                    to,
                 },
-                format!("{} was {to}", key.trim_start_matches("gh-pr:")),
-                if title.is_empty() {
-                    format!("Was {from}.")
-                } else {
-                    format!("“{title}” · was {from}.")
-                },
+                headline,
+                detail,
                 now,
             );
             n.note_id = Some(note_id.0.to_string());
@@ -995,7 +1037,7 @@ impl Editor {
             .or_default()
             .insert(claim_id, confirmed);
         if let Err(error) = self.state.save_claim_decisions(&self.context.decisions) {
-            self.status.set_error(error.to_string());
+            self.status.set_error(super::error_text::localize(&*error));
         }
         self.recompute_derived(false);
         cx.notify();
@@ -1055,7 +1097,7 @@ impl Editor {
         self.push_block_undo();
         self.blocks.doc.blocks.splice(region, reordered);
         self.commit_block_document(window, cx);
-        self.status.set_info("Reordered by stack · ⌘Z to undo");
+        self.status.set_info(t!("context.status.reordered"));
     }
 
     pub(super) fn refresh_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1075,7 +1117,7 @@ impl Editor {
             self.context.fetching = false;
         }
         if let Err(error) = self.state.save_paused_notes(&self.context.paused) {
-            self.status.set_error(error.to_string());
+            self.status.set_error(super::error_text::localize(&*error));
         }
         self.schedule_context_fetch(window, cx, false);
         cx.notify();
@@ -1113,7 +1155,7 @@ impl Editor {
         if let Some(n) = stored
             && let Err(error) = self.state.save_notification(&n)
         {
-            self.status.set_error(error.to_string());
+            self.status.set_error(super::error_text::localize(&*error));
         }
     }
 
@@ -1146,7 +1188,7 @@ impl Editor {
             .state
             .save_muted_notifications(self.context.notifications.muted())
         {
-            self.status.set_error(error.to_string());
+            self.status.set_error(super::error_text::localize(&*error));
         }
         cx.notify();
     }
@@ -1203,20 +1245,18 @@ impl Editor {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '@' | '/' | '.'))
         {
-            self.status.set_error(format!(
-                "Refusing to install unexpected formula “{formula}”"
-            ));
+            self.status
+                .set_error(t!("context.status.refuse_formula", formula = formula));
             return;
         }
         let Some(brew) = exec.which("brew") else {
-            self.status
-                .set_error("Homebrew is not installed: copy the command or open the docs");
+            self.status.set_error(t!("context.status.no_homebrew"));
             self.context.install.remove(&tool);
             return;
         };
         self.context.install.insert(tool, InstallPhase::Running);
         self.status
-            .set_info(format!("Installing {}…", tool.label()));
+            .set_info(t!("context.status.installing", tool = tool.label()));
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
             let out = executor
@@ -1230,7 +1270,7 @@ impl Editor {
                     Ok(out) if out.success() => {
                         editor
                             .status
-                            .set_info(format!("Installed {}", tool.label()));
+                            .set_info(t!("context.status.installed", tool = tool.label()));
                     }
                     Ok(out) => {
                         let detail = out
@@ -1238,13 +1278,16 @@ impl Editor {
                             .lines()
                             .rev()
                             .find(|l| !l.trim().is_empty())
-                            .unwrap_or("brew failed");
-                        editor.status.set_error(format!(
-                            "Install failed: {}",
-                            notes_context::redact::redact(detail)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| t!("context.status.brew_failed"));
+                        editor.status.set_error(t!(
+                            "context.status.install_failed",
+                            error = notes_context::redact::redact(&detail)
                         ));
                     }
-                    Err(error) => editor.status.set_error(format!("Install failed: {error}")),
+                    Err(error) => editor
+                        .status
+                        .set_error(t!("context.status.install_failed", error = error)),
                 }
                 editor.detect_tools(window, cx);
                 cx.notify();
@@ -1283,11 +1326,11 @@ impl Editor {
                 })
                 .detach();
             self.status
-                .set_info(format!("Finish “{command}” in Terminal, then come back"));
+                .set_info(t!("context.status.finish_in_terminal", command = command));
         } else {
             cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
             self.status
-                .set_info(format!("Copied “{command}”: run it in a terminal"));
+                .set_info(t!("context.status.copied_run", command = command));
         }
         cx.notify();
     }
@@ -1305,10 +1348,10 @@ impl Editor {
     }
 }
 
-/// `ClaimPredicate` label for chips.
-pub(super) fn claim_label(predicate: ClaimPredicate) -> &'static str {
+/// `ClaimPredicate` label for chips, in the current language.
+pub(super) fn claim_label(predicate: ClaimPredicate) -> String {
     match predicate {
-        ClaimPredicate::OrderedByStack => "List ordered by stack",
+        ClaimPredicate::OrderedByStack => t!("context.claim.list_ordered"),
     }
 }
 

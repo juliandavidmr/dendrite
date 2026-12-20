@@ -17,7 +17,7 @@ use super::{Editor, icons, theme};
 /// Left edge of a block's text inside its row: the gutter holds the add and drag buttons.
 const TEXT_INSET: f32 = 44.0;
 /// The rail and tint start just left of the text so they frame it without touching it.
-const MARK_INSET: f32 = TEXT_INSET - 6.0;
+const MARK_INSET: f32 = TEXT_INSET - 4.0;
 
 /// A lens in the strip with the palette tone of its origin marks; `tone` is `None` when the
 /// lens reads the note as a whole and has nothing to mark.
@@ -107,7 +107,19 @@ impl Editor {
                 .iter()
                 .position(|marks| marks.iter().any(|mark| &mark.suggestion.id == id))
             {
-                self.blocks.list.scroll_to_reveal_item(index);
+                // Jump straight to the block: `scroll_to_reveal_item` measures the distance
+                // with the heights of rows rendered so far and falls short in long notes.
+                let list = &self.blocks.list;
+                let viewport = list.viewport_bounds();
+                let visible = list.bounds_for_item(index).is_some_and(|bounds| {
+                    bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom()
+                });
+                if !visible {
+                    list.scroll_to(gpui::ListOffset {
+                        item_ix: index,
+                        offset_in_item: px(0.),
+                    });
+                }
             }
         } else if self.hovered_lens.as_ref() == Some(id) {
             self.hovered_lens = None;
@@ -131,11 +143,24 @@ impl Editor {
             .as_ref()
             .and_then(|id| marks.iter().find(|mark| &mark.suggestion.id == id));
         let row_hovered = self.hovered_lens_row == Some(index);
+        // Hovering an origin block outlines the whole origin of its lenses, not just itself.
+        let shared = self
+            .hovered_lens_row
+            .and_then(|row| self.lens_marks.get(row))
+            .and_then(|hovered| {
+                marks.iter().find(|mark| {
+                    hovered
+                        .iter()
+                        .any(|other| other.suggestion.id == mark.suggestion.id)
+                })
+            });
+        let rail_mark = highlighted.or(shared).unwrap_or(&marks[0]).clone();
         let rail = match highlighted {
             Some(mark) => Some(theme::lens_tone(mark.tone)),
-            None if row_hovered || self.lens_strip_hovered => Some(theme::ink_subtle()),
+            None if shared.is_some() || self.lens_strip_hovered => Some(theme::ink_subtle()),
             None => None,
         };
+        let highlighted = highlighted.cloned();
         let radius = px(theme::RADIUS_SM);
         div()
             .id(("lens-row", index))
@@ -153,7 +178,7 @@ impl Editor {
                     cx.notify();
                 }
             }))
-            .when_some(highlighted, |wrap, mark| {
+            .when_some(highlighted.clone(), |wrap, mark| {
                 wrap.child(
                     div()
                         .absolute()
@@ -168,7 +193,7 @@ impl Editor {
             })
             .child(row)
             .when_some(rail, |wrap, color| {
-                let mark = highlighted.unwrap_or(&marks[0]);
+                let mark = &rail_mark;
                 wrap.child(
                     div()
                         .absolute()

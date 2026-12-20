@@ -17,6 +17,7 @@ notes-storage.workspace = true
 notes-runner = { workspace = true }
 notes-sync = { workspace = true }
 notes-context = { workspace = true }
+notes-i18n = { workspace = true }
 serde = { workspace = true }
 gpui = "=0.2.2"
 gpui-component = "=0.5.1"

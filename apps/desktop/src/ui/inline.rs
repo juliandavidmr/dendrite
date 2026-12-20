@@ -1,14 +1,13 @@
 use gpui::{AnyElement, Context, MouseButton, Pixels, SharedString, Window, div, prelude::*, px};
 use gpui_component::{
-    Disableable, Selectable, Sizable, StyledExt,
+    Selectable, Sizable, StyledExt,
     button::{Button, ButtonVariants},
 };
 
 use notes_domain::{ExtractionRule, SourceBinding, ViewPrimitive, ViewSpec};
+use notes_i18n::t;
 
-use super::{
-    EDITOR_PAD_X, EDITOR_PAD_Y, Editor, derived, icons, lens_origin::StripLens, live, theme,
-};
+use super::{EDITOR_PAD_X, EDITOR_PAD_Y, Editor, derived, icons, lens_origin::StripLens, theme};
 use crate::bindings::DocumentModel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,40 +110,6 @@ fn collect_bound_lines(
     }
 }
 
-fn metric_changes(
-    before: &notes_eval::EvaluatedView,
-    after: &notes_eval::EvaluatedView,
-    rows: &mut Vec<String>,
-) {
-    use notes_eval::EvaluatedView;
-    match (before, after) {
-        (
-            EvaluatedView::Metric {
-                label,
-                value: old,
-                unit,
-            },
-            EvaluatedView::Metric { value: new, .. },
-        ) if old != new => {
-            let unit = unit.as_deref().map_or(String::new(), |u| format!(" {u}"));
-            rows.push(format!(
-                "{label}: {} → {}{unit}",
-                crate::app_state::scalar(old),
-                crate::app_state::scalar(new)
-            ));
-        }
-        (
-            EvaluatedView::Stack { children: old, .. },
-            EvaluatedView::Stack { children: new, .. },
-        ) => {
-            for (old, new) in old.iter().zip(new) {
-                metric_changes(old, new, rows);
-            }
-        }
-        _ => {}
-    }
-}
-
 impl Editor {
     pub(super) fn effective_lens_mode(&self) -> Option<LensMode> {
         self.state.view.as_ref().map(|spec| {
@@ -178,16 +143,22 @@ impl Editor {
         let lines = self.state.note.as_ref()?.markdown.lines().count();
         let model = self.live_model()?;
         let row = source_row(&spec, lines, &model.0)?;
-        Some(small_button("view-source", "Go to source").on_click(
-            cx.listener(move |this, _, window, cx| this.jump_to_note_row(row, window, cx)),
-        ))
+        Some(
+            lens_icon_button(
+                "view-source",
+                icons::LOCATE,
+                t!("views.go_to_source_tooltip"),
+            )
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.jump_to_note_row(row, window, cx)),
+            ),
+        )
     }
 
     fn render_lens_header(
         &mut self,
         title: String,
         mode: LensMode,
-        scenario: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let expand_target = self.last_open_lens;
@@ -212,93 +183,82 @@ impl Editor {
                 div()
                     .px_1()
                     .text_xs()
-                    .text_color(if scenario {
-                        theme::claude_warm()
-                    } else {
-                        theme::ink_muted()
-                    })
-                    .child(if scenario { "What if" } else { "Live" }),
+                    .text_color(theme::ink_muted())
+                    .child(t!("views.live")),
             )
             .when_some(self.view_source_button(cx), |row, button| row.child(button))
-            .when(scenario, |row| {
-                row.child(
-                    small_button("commit-preview", "Apply")
-                        .tooltip("Apply the preview to this note")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.commit_scenario(window, cx);
-                        })),
-                )
-                .child(
-                    small_button("discard-preview", "Discard").on_click(
-                        cx.listener(|this, _, window, cx| this.discard_scenario(window, cx)),
-                    ),
-                )
-            })
-            .when(!scenario, |row| {
-                row.child(
-                    small_button("start-preview", "What if")
-                        .tooltip("Preview changes without editing the note")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_scenario(window, cx);
-                        })),
-                )
-            })
             .when(mode != LensMode::Embedded, |row| {
                 row.child(
-                    small_button("embed-live-view", "Embed")
-                        .tooltip("Embed this lens inside the note")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_lens_mode(LensMode::Embedded);
-                            cx.notify();
-                        })),
+                    lens_icon_button(
+                        "embed-live-view",
+                        icons::EMBED_BLOCK,
+                        t!("views.embed_tooltip"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_lens_mode(LensMode::Embedded);
+                        cx.notify();
+                    })),
                 )
             })
             .when(mode != LensMode::Floating, |row| {
                 row.child(
-                    small_button("float-live-view", "Float")
-                        .tooltip("Float this lens beside its anchor")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_lens_mode(LensMode::Floating);
-                            cx.notify();
-                        })),
+                    lens_icon_button(
+                        "float-live-view",
+                        icons::PICTURE_IN_PICTURE,
+                        t!("views.float_tooltip"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_lens_mode(LensMode::Floating);
+                        cx.notify();
+                    })),
                 )
             })
             .child(
-                Button::new("pin-live-view")
-                    .ghost()
-                    .xsmall()
-                    .compact()
-                    .size(px(24.))
-                    .selected(pinned)
-                    .child(icons::icon_sized(icons::PIN, 15., theme::ink()))
-                    .tooltip(if pinned { "Unpin view" } else { "Pin view" })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.cancel_job();
-                        if this.flush_editor(cx) {
-                            super::report(&mut this.status, this.state.pin(!pinned), "");
-                            this.sync_view_block_in_doc();
-                            this.commit_block_document(window, cx);
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                small_button("dock-live-view", "Dock")
-                    .tooltip("Move this lens to the side panel")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_lens_mode(LensMode::Drawer);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                small_button(
-                    "toggle-live-view",
-                    if mode == LensMode::Collapsed {
-                        "Expand"
+                lens_icon_button(
+                    "pin-live-view",
+                    icons::PIN,
+                    if pinned {
+                        t!("views.unpin_view")
                     } else {
-                        "Collapse"
+                        t!("views.pin_view")
                     },
                 )
+                .selected(pinned)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.cancel_job();
+                    if this.flush_editor(cx) {
+                        super::report(&mut this.status, this.state.pin(!pinned), "");
+                        this.sync_view_block_in_doc();
+                        this.commit_block_document(window, cx);
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                lens_icon_button(
+                    "dock-live-view",
+                    icons::PANEL_RIGHT,
+                    t!("views.dock_tooltip"),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_lens_mode(LensMode::Drawer);
+                    cx.notify();
+                })),
+            )
+            .child(
+                if mode == LensMode::Collapsed {
+                    lens_icon_button(
+                        "toggle-live-view",
+                        icons::CHEVRONS_UP_DOWN,
+                        t!("views.expand_tooltip"),
+                    )
+                } else {
+                    lens_icon_button(
+                        "toggle-live-view",
+                        icons::CHEVRONS_DOWN_UP,
+                        t!("views.collapse_tooltip"),
+                    )
+                }
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if mode == LensMode::Collapsed {
                         this.set_lens_mode(expand_target);
@@ -309,18 +269,12 @@ impl Editor {
                 })),
             )
             .child(
-                Button::new("hide-live-view")
-                    .ghost()
-                    .xsmall()
-                    .compact()
-                    .size(px(24.))
-                    .child(icons::icon_sized(icons::EYE, 15., theme::ink()))
-                    .tooltip("Hide view")
-                    .disabled(scenario)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                lens_icon_button("hide-live-view", icons::EYE_OFF, t!("views.hide_view")).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.set_lens_mode(LensMode::Hidden);
                         cx.notify();
-                    })),
+                    }),
+                ),
             )
     }
 
@@ -375,7 +329,7 @@ impl Editor {
                             12.5,
                             theme::claude_warm(),
                         ))
-                        .child("Live lenses"),
+                        .child(t!("views.live_lenses")),
                 )
                 .children(pinned.into_iter().map(|spec| {
                     let id = spec.id;
@@ -436,7 +390,7 @@ impl Editor {
                 }))
                 .child(
                     Button::new("canvas-ask-dendrite")
-                        .label("Ask…")
+                        .label(t!("views.ask"))
                         .ghost()
                         .xsmall()
                         .compact()
@@ -469,8 +423,19 @@ impl Editor {
                         .px_5()
                         .py_1()
                         .child(
-                            small_button("restore-live-view", "Show view")
-                                .tooltip(title)
+                            Button::new("restore-live-view")
+                                .ghost()
+                                .xsmall()
+                                .compact()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(icons::icon_sized(icons::EYE, 14., theme::ink()))
+                                        .child(title),
+                                )
+                                .tooltip(t!("views.show_view"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_lens_mode(target);
                                     cx.notify();
@@ -484,7 +449,6 @@ impl Editor {
         }
 
         let title = self.state.view.as_ref()?.label.clone();
-        let scenario = self.is_scenario();
         let mut card = div()
             .id("live-view")
             .flex_shrink_0()
@@ -492,16 +456,11 @@ impl Editor {
             .my_2()
             .border_1()
             .border_l_2()
-            .border_color(if scenario {
-                theme::claude_warm().opacity(0.55)
-            } else {
-                theme::border_card()
-            })
+            .border_color(theme::border_card())
             .rounded(px(theme::RADIUS_LG))
             .bg(theme::surface_subtle())
             .shadow(theme::shadow_chip())
-            .child(self.render_lens_header(title, LensMode::Embedded, scenario, cx))
-            .when_some(self.scenario_summary(), |card, changes| card.child(changes));
+            .child(self.render_lens_header(title, LensMode::Embedded, cx));
 
         match self.live_evaluated() {
             Err(error) => {
@@ -512,7 +471,7 @@ impl Editor {
                         .pb_2()
                         .text_xs()
                         .text_color(theme::danger())
-                        .child(format!("Cannot evaluate view: {error}")),
+                        .child(t!("views.cannot_evaluate", error = error)),
                 );
             }
             Ok(view) => {
@@ -537,10 +496,9 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let title = self.state.view.as_ref()?.label.clone();
-        let scenario = self.is_scenario();
         let summary_text = match self.live_evaluated() {
             Ok(view) => derived::inline_summary(&view),
-            Err(error) => Some(format!("Error: {error}")),
+            Err(error) => Some(t!("views.error", error = error)),
         };
         let mut strip = div()
             .id("live-view-collapsed")
@@ -552,8 +510,7 @@ impl Editor {
             .border_color(theme::tint_warm_border())
             .rounded(px(theme::RADIUS_MD))
             .bg(theme::surface_subtle())
-            .child(self.render_lens_header(title, LensMode::Collapsed, scenario, cx))
-            .when_some(self.scenario_summary(), |card, changes| card.child(changes));
+            .child(self.render_lens_header(title, LensMode::Collapsed, cx));
         if let Some(summary) = summary_text {
             strip = strip.child(
                 div()
@@ -579,7 +536,6 @@ impl Editor {
             return None;
         }
         let title = self.state.view.as_ref()?.label.clone();
-        let scenario = self.is_scenario();
         let (anchor_x, anchor_top, anchor_height) = anchor_pos;
         let pop_w = px(380.);
         let max_left = (editor_width - pop_w - px(16.)).max(px(EDITOR_PAD_X));
@@ -601,18 +557,13 @@ impl Editor {
             .max_h(px(340.))
             .bg(theme::surface_elevated())
             .border_1()
-            .border_color(if scenario {
-                theme::claude_warm().opacity(0.6)
-            } else {
-                theme::border_card()
-            })
+            .border_color(theme::border_card())
             .rounded(px(theme::RADIUS_LG))
             .shadow(theme::shadow_popover())
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(self.render_lens_header(title, LensMode::Floating, scenario, cx))
-            .when_some(self.scenario_summary(), |card, changes| card.child(changes));
+            .child(self.render_lens_header(title, LensMode::Floating, cx));
 
         match self.live_evaluated() {
             Err(error) => {
@@ -623,7 +574,7 @@ impl Editor {
                         .pb_2p5()
                         .text_xs()
                         .text_color(theme::danger())
-                        .child(format!("Cannot evaluate view: {error}")),
+                        .child(t!("views.cannot_evaluate", error = error)),
                 );
             }
             Ok(view) => {
@@ -641,53 +592,19 @@ impl Editor {
         }
         Some(popover.into_any_element())
     }
-
-    pub(super) fn scenario_summary(&mut self) -> Option<AnyElement> {
-        if !self.is_scenario() {
-            return None;
-        }
-        let mut applied = self
-            .what_if_diffs()
-            .iter()
-            .map(live::WhatIfDiff::summary)
-            .collect::<Vec<_>>();
-        applied.extend(self.scenario_control_changes());
-        let mut metrics = Vec::new();
-        if !applied.is_empty()
-            && let Some(note) = &self.state.note
-            && let Ok(before) =
-                self.state
-                    .evaluated_with_bindings(&note.markdown, Default::default(), None)
-            && let Ok(after) = self.live_evaluated()
-        {
-            metric_changes(&before, &after, &mut metrics);
-        }
-        Some(
-            div()
-                .id("what-if-changes")
-                .px_3()
-                .pb_2()
-                .max_h(px(112.))
-                .overflow_y_scroll()
-                .text_xs()
-                .text_color(theme::ink_secondary())
-                .child(if applied.is_empty() {
-                    "No changes to apply"
-                } else {
-                    "Will apply"
-                })
-                .children(applied.into_iter().map(|change| div().child(change)))
-                .when(!metrics.is_empty(), |body| {
-                    body.child(div().mt_1().child("Result preview"))
-                })
-                .children(metrics.into_iter().map(|change| div().child(change)))
-                .into_any_element(),
-        )
-    }
 }
 
-fn small_button(id: &'static str, label: &'static str) -> Button {
-    Button::new(id).label(label).ghost().xsmall().compact()
+/// Compact icon-only button used across the Live lens chrome; the tooltip carries
+/// the action's name since there is no visible label.
+pub(super) fn lens_icon_button(id: &'static str, icon: &'static str, tooltip: String) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .compact()
+        .size(px(24.))
+        .cursor_pointer()
+        .child(icons::icon_sized(icon, 15., theme::ink()))
+        .tooltip(tooltip)
 }
 
 #[cfg(test)]

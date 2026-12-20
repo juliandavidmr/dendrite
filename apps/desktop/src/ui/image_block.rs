@@ -10,6 +10,7 @@ use gpui::{
 };
 use gpui_component::tooltip::Tooltip;
 use notes_domain::{Block, BlockId, BlockKind, clamp_image_width_pct};
+use notes_i18n::t;
 
 use super::{Editor, theme};
 
@@ -135,9 +136,10 @@ impl Editor {
         self.focus_block(next, Some(0), window, cx);
         self.commit_block_document(window, cx);
         if failed > 0 {
-            self.status.set_error(format!(
-                "{failed} file(s) skipped: {}",
-                last_error.unwrap_or_default()
+            self.status.set_error(t!(
+                "image.files_skipped",
+                count = failed,
+                error = last_error.unwrap_or_default()
             ));
         }
     }
@@ -214,7 +216,7 @@ impl Editor {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Insert Image".into()),
+            prompt: Some(t!("image.insert_prompt").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
@@ -251,7 +253,7 @@ impl Editor {
         self.push_block_undo();
         if self.blocks.doc.set_image_width(id, None) {
             self.commit_block_document(window, cx);
-            self.status.set_info("Image reset to its natural size");
+            self.status.set_info(t!("image.reset_size"));
         }
     }
 
@@ -316,9 +318,9 @@ impl Editor {
                             this.enter_block_selection(vec![block_id], window, cx);
                         }))
                         .child(if alt.is_empty() {
-                            "Image not available on this device".to_owned()
+                            t!("image.unavailable")
                         } else {
-                            format!("Image not available on this device: {alt}")
+                            t!("image.unavailable_alt", alt = alt)
                         }),
                 )
                 .into_any_element();
@@ -385,8 +387,7 @@ impl Editor {
                     .justify_center()
                     .cursor(CursorStyle::ResizeColumn)
                     .tooltip(|window, cx| {
-                        Tooltip::new("Drag to resize · double-click for natural size")
-                            .build(window, cx)
+                        Tooltip::new(t!("image.resize_tooltip")).build(window, cx)
                     })
                     .on_drag(ImageResizeDrag { block_id }, |_, _, _, cx| {
                         cx.new(|_| EmptyView)

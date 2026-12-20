@@ -1,0 +1,171 @@
+_version: 2
+# Derived View and Live lens chrome: buttons, tooltips, status and empty-state text.
+# The view's own titles, column names and values come from the View Spec and are never translated.
+views.cannot_evaluate:
+  en: "Cannot evaluate view: %{error}"
+  es: "No se puede evaluar la vista: %{error}"
+views.ask_dendrite:
+  en: Ask Dendrite
+  es: Pregunta a Dendrite
+views.updating:
+  en: "Updating view…"
+  es: "Actualizando vista…"
+views.structure_changed:
+  en: Structure changed
+  es: La estructura cambió
+views.unpin:
+  en: Unpin
+  es: Dejar de fijar
+views.pin:
+  en: Pin
+  es: Fijar
+views.recompile:
+  en: Recompile
+  es: Recompilar
+views.apply:
+  en: Apply
+  es: Aplicar
+views.embed:
+  en: Embed
+  es: Incrustar
+views.float:
+  en: Float
+  es: Flotar
+views.collapse:
+  en: Collapse
+  es: Contraer
+views.expand:
+  en: Expand
+  es: Expandir
+views.dock:
+  en: Dock
+  es: Acoplar
+views.clear_view:
+  en: Clear view
+  es: Quitar vista
+views.live:
+  en: Live
+  es: En vivo
+views.which_note:
+  en: "Which note is “%{mention}”?"
+  es: "¿Qué nota es “%{mention}”?"
+views.refine:
+  en: Refine
+  es: Refinar
+views.hide_spec:
+  en: Hide View Spec
+  es: Ocultar View Spec
+views.inspect_spec:
+  en: Inspect View Spec
+  es: Inspeccionar View Spec
+views.apply_spec:
+  en: Apply View Spec
+  es: Aplicar View Spec
+views.spec_updated:
+  en: View Spec updated
+  es: View Spec actualizado
+views.ask_hint:
+  en: "Ask Dendrite to project a table, chart, checklist, or summary from this note, or run Suggest."
+  es: "Pide a Dendrite que proyecte una tabla, un gráfico, una lista de tareas o un resumen de esta nota, o ejecuta Sugerir."
+views.suggest:
+  en: Suggest
+  es: Sugerir
+views.cancel_analysis:
+  en: Cancel AI analysis
+  es: Cancelar análisis de IA
+views.thinking:
+  en: "Thinking… ×"
+  es: "Pensando… ×"
+views.generate:
+  en: Generate view
+  es: Generar vista
+views.invalid_slider:
+  en: Invalid slider range
+  es: Rango de deslizador no válido
+views.invalid_control:
+  en: Invalid control value
+  es: Valor de control no válido
+views.bound_note:
+  en: "↔ Note"
+  es: "↔ Nota"
+views.rows.one:
+  en: "%{count} row"
+  es: "%{count} fila"
+views.rows.other:
+  en: "%{count} rows"
+  es: "%{count} filas"
+views.grouped_summary:
+  en: "%{items} items in %{groups} groups"
+  es: "%{items} elementos en %{groups} grupos"
+views.checklist_progress:
+  en: "%{checked} of %{total} complete"
+  es: "%{checked} de %{total} completadas"
+views.no_data:
+  en: "%{title}: no data"
+  es: "%{title}: sin datos"
+views.go_to_source:
+  en: Go to source
+  es: Ir a la fuente
+views.embed_tooltip:
+  en: Embed this lens inside the note
+  es: Incrusta esta lente dentro de la nota
+views.float_tooltip:
+  en: Float this lens beside its anchor
+  es: Flota esta lente junto a su punto de anclaje
+views.unpin_view:
+  en: Unpin view
+  es: Dejar de fijar la vista
+views.pin_view:
+  en: Pin view
+  es: Fijar vista
+views.dock_tooltip:
+  en: Move this lens to the side panel
+  es: Mueve esta lente al panel lateral
+views.hide_view:
+  en: Hide view
+  es: Ocultar vista
+views.show_view:
+  en: Show view
+  es: Mostrar vista
+views.live_lenses:
+  en: Live lenses
+  es: Lentes en vivo
+views.ask:
+  en: "Ask…"
+  es: "Preguntar…"
+views.error:
+  en: "Error: %{error}"
+  es: "Error: %{error}"
+views.value_not_writable:
+  en: This value cannot be written to the note
+  es: Este valor no se puede escribir en la nota
+views.no_note:
+  en: No note selected
+  es: No hay ninguna nota seleccionada
+views.no_view:
+  en: No active Derived View
+  es: No hay ninguna vista derivada activa
+views.preview_stale:
+  en: The note or view changed; no preview changes were applied
+  es: La nota o la vista cambió; no se aplicó ningún cambio de vista previa
+views.editor_apply_failed:
+  en: The editor could not apply these changes to the block document
+  es: El editor no pudo aplicar estos cambios al documento de bloques
+views.collapse_tooltip:
+  en: Collapse this lens to a one-line summary
+  es: Contrae esta lente a un resumen de una línea
+views.expand_tooltip:
+  en: Expand this lens
+  es: Expande esta lente
+views.go_to_source_tooltip:
+  en: Jump to the note line this lens reads from
+  es: Salta a la línea de la nota que lee esta lente
+views.recompile_tooltip:
+  en: Recompile this view from the note
+  es: Recompila esta vista a partir de la nota
+views.apply_tooltip:
+  en: Write this view's changes back into the note
+  es: Escribe los cambios de esta vista en la nota
+views.clear_view_tooltip:
+  en: Dismiss this view
+  es: Descarta esta vista

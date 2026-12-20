@@ -2,6 +2,7 @@
 
 use gpui::{Context, InteractiveElement, Window};
 use notes_domain::NoteId;
+use notes_i18n::t;
 
 use super::{
     Editor, actions,
@@ -138,7 +139,7 @@ impl Editor {
         if report(
             &mut self.status,
             self.state.delete_note_by_id(id),
-            "Moved to trash",
+            t!("app.moved_to_trash"),
         )
         .is_some()
         {

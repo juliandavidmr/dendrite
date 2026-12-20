@@ -2,6 +2,7 @@
 
 use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, actions};
 use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+use notes_i18n::t;
 
 actions!(
     dendrite,
@@ -90,54 +91,56 @@ pub(super) fn bind(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
 
+/// Menu bar contents. Built from the current language, so call it again (and
+/// `cx.set_menus`) after the language changes.
 pub(super) fn menus() -> Vec<Menu> {
     vec![
         Menu {
             name: "Dendrite".into(),
             items: vec![
-                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action(t!("app.menu.settings"), OpenSettings),
                 MenuItem::separator(),
-                MenuItem::action("Quit Dendrite", Quit),
+                MenuItem::action(t!("app.menu.quit"), Quit),
             ],
         },
         Menu {
-            name: "File".into(),
+            name: t!("app.menu.file").into(),
             items: vec![
-                MenuItem::action("New Note", NewNote),
-                MenuItem::action("New Folder", NewFolder),
+                MenuItem::action(t!("app.menu.new_note"), NewNote),
+                MenuItem::action(t!("app.menu.new_folder"), NewFolder),
                 MenuItem::separator(),
-                MenuItem::action("Quick Open…", QuickSwitcher),
-                MenuItem::action("Search Notes", SearchNotes),
+                MenuItem::action(t!("app.menu.quick_open"), QuickSwitcher),
+                MenuItem::action(t!("app.menu.search_notes"), SearchNotes),
                 MenuItem::separator(),
-                MenuItem::action("Export Note as Markdown…", ExportNote),
-                MenuItem::action("Move Note to Trash", MoveNoteToTrash),
-                MenuItem::action("Open Trash", OpenTrash),
+                MenuItem::action(t!("app.menu.export_note"), ExportNote),
+                MenuItem::action(t!("app.menu.move_to_trash"), MoveNoteToTrash),
+                MenuItem::action(t!("app.menu.open_trash"), OpenTrash),
             ],
         },
         Menu {
-            name: "Edit".into(),
+            name: t!("app.menu.edit").into(),
             items: vec![
-                MenuItem::os_action("Undo", Undo, OsAction::Undo),
-                MenuItem::os_action("Redo", Redo, OsAction::Redo),
+                MenuItem::os_action(t!("app.menu.undo"), Undo, OsAction::Undo),
+                MenuItem::os_action(t!("app.menu.redo"), Redo, OsAction::Redo),
                 MenuItem::separator(),
-                MenuItem::os_action("Cut", Cut, OsAction::Cut),
-                MenuItem::os_action("Copy", Copy, OsAction::Copy),
-                MenuItem::os_action("Paste", Paste, OsAction::Paste),
-                MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+                MenuItem::os_action(t!("app.menu.cut"), Cut, OsAction::Cut),
+                MenuItem::os_action(t!("common.copy"), Copy, OsAction::Copy),
+                MenuItem::os_action(t!("app.menu.paste"), Paste, OsAction::Paste),
+                MenuItem::os_action(t!("app.menu.select_all"), SelectAll, OsAction::SelectAll),
                 MenuItem::separator(),
-                MenuItem::action("Add Link…", InsertLink),
+                MenuItem::action(t!("app.menu.add_link"), InsertLink),
             ],
         },
         Menu {
-            name: "View".into(),
+            name: t!("app.menu.view").into(),
             items: vec![
-                MenuItem::action("Command Palette…", CommandPalette),
-                MenuItem::action("Toggle Sidebar", ToggleSidebar),
-                MenuItem::action("Toggle Views Panel", ToggleViewsPanel),
-                MenuItem::action("Toggle Light/Dark Theme", ToggleTheme),
+                MenuItem::action(t!("app.menu.command_palette"), CommandPalette),
+                MenuItem::action(t!("app.menu.toggle_sidebar"), ToggleSidebar),
+                MenuItem::action(t!("app.menu.toggle_views_panel"), ToggleViewsPanel),
+                MenuItem::action(t!("app.menu.toggle_theme"), ToggleTheme),
                 MenuItem::separator(),
-                MenuItem::action("Back", GoBack),
-                MenuItem::action("Forward", GoForward),
+                MenuItem::action(t!("app.menu.back"), GoBack),
+                MenuItem::action(t!("app.menu.forward"), GoForward),
             ],
         },
     ]

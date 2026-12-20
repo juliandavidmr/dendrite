@@ -23,6 +23,7 @@ use notes_domain::{
     Block, BlockConversion, BlockDocument, BlockId, BlockKind, DocumentHistory, MarkAction,
     TextColor, TextRun, ViewSpecId, normalize_runs, runs_plain_text, split_runs_at,
 };
+use notes_i18n::{t, tn};
 use notes_runner::ExecutionTrigger;
 
 use crate::app_state::AnnotationRow;
@@ -58,9 +59,51 @@ impl PointerDrag {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SlashCommand {
     pub id: &'static str,
-    pub label: &'static str,
-    pub hint: &'static str,
     pub action: SlashAction,
+}
+
+impl SlashCommand {
+    /// Name shown in the menu, in the current language.
+    pub(super) fn label(&self) -> String {
+        match self.id {
+            "text" => t!("editor.text"),
+            "h1" => t!("editor.heading_1"),
+            "h2" => t!("editor.heading_2"),
+            "h3" => t!("editor.heading_3"),
+            "bullet" => t!("editor.bulleted_list"),
+            "numbered" => t!("editor.numbered_list"),
+            "todo" => t!("editor.to_do_list"),
+            "quote" => t!("editor.quote"),
+            "callout" => t!("editor.callout"),
+            "code" => t!("editor.code_block"),
+            "table" => t!("editor.table"),
+            "divider" => t!("editor.divider"),
+            "image" => t!("editor.image"),
+            "view" => t!("editor.live_view"),
+            _ => String::new(),
+        }
+    }
+
+    /// One-line description shown under the name, in the current language.
+    pub(super) fn hint(&self) -> String {
+        match self.id {
+            "text" => t!("editor.hint.text"),
+            "h1" => t!("editor.hint.heading_1"),
+            "h2" => t!("editor.hint.heading_2"),
+            "h3" => t!("editor.hint.heading_3"),
+            "bullet" => t!("editor.hint.bulleted_list"),
+            "numbered" => t!("editor.hint.numbered_list"),
+            "todo" => t!("editor.hint.to_do_list"),
+            "quote" => t!("editor.hint.quote"),
+            "callout" => t!("editor.hint.callout"),
+            "code" => t!("editor.hint.code"),
+            "table" => t!("editor.hint.table"),
+            "divider" => t!("editor.hint.divider"),
+            "image" => t!("editor.hint.image"),
+            "view" => t!("editor.hint.live_view"),
+            _ => String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,86 +118,58 @@ pub(super) enum SlashAction {
 pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         id: "text",
-        label: "Text",
-        hint: "Plain paragraph",
         action: SlashAction::Convert(BlockConversion::Paragraph),
     },
     SlashCommand {
         id: "h1",
-        label: "Heading 1",
-        hint: "Large section title",
         action: SlashAction::Convert(BlockConversion::Heading(1)),
     },
     SlashCommand {
         id: "h2",
-        label: "Heading 2",
-        hint: "Medium section heading",
         action: SlashAction::Convert(BlockConversion::Heading(2)),
     },
     SlashCommand {
         id: "h3",
-        label: "Heading 3",
-        hint: "Small subsection heading",
         action: SlashAction::Convert(BlockConversion::Heading(3)),
     },
     SlashCommand {
         id: "bullet",
-        label: "Bulleted list",
-        hint: "Simple bulleted item",
         action: SlashAction::Convert(BlockConversion::BulletedList),
     },
     SlashCommand {
         id: "numbered",
-        label: "Numbered list",
-        hint: "Ordered list item",
         action: SlashAction::Convert(BlockConversion::NumberedList),
     },
     SlashCommand {
         id: "todo",
-        label: "To-do list",
-        hint: "Interactive checklist item",
         action: SlashAction::Convert(BlockConversion::Checklist),
     },
     SlashCommand {
         id: "quote",
-        label: "Quote",
-        hint: "Callout or blockquote",
         action: SlashAction::Convert(BlockConversion::Quote),
     },
     SlashCommand {
         id: "callout",
-        label: "Callout",
-        hint: "Highlighted note with an icon",
         action: SlashAction::Convert(BlockConversion::Callout),
     },
     SlashCommand {
         id: "code",
-        label: "Code block",
-        hint: "Runnable JS or Bash snippet",
         action: SlashAction::Convert(BlockConversion::Code),
     },
     SlashCommand {
         id: "table",
-        label: "Table",
-        hint: "Structured rows and columns",
         action: SlashAction::InsertTable,
     },
     SlashCommand {
         id: "divider",
-        label: "Divider",
-        hint: "Visual section separator",
         action: SlashAction::InsertDivider,
     },
     SlashCommand {
         id: "image",
-        label: "Image",
-        hint: "Insert a picture, kept at full quality",
         action: SlashAction::InsertImage,
     },
     SlashCommand {
         id: "view",
-        label: "Live View",
-        hint: "Ask Dendrite to build a reactive view",
         action: SlashAction::AskLiveView,
     },
 ];
@@ -193,7 +208,7 @@ impl SlashMenuState {
     /// Commands matching the query, best first: label/id prefix, then word or alias prefix,
     /// then substring, then hint matches.
     pub fn filtered(&self) -> Vec<SlashCommand> {
-        let q = self.query.trim().to_ascii_lowercase();
+        let q = self.query.trim().to_lowercase();
         if q.is_empty() {
             return SLASH_COMMANDS.to_vec();
         }
@@ -201,7 +216,8 @@ impl SlashMenuState {
             .iter()
             .copied()
             .filter_map(|cmd| {
-                let label = cmd.label.to_ascii_lowercase();
+                // Matches the translated name and description, so it works in the UI language.
+                let label = cmd.label().to_lowercase();
                 let score = if label.starts_with(&q) || cmd.id.starts_with(&q) {
                     0
                 } else if label.split_whitespace().any(|word| word.starts_with(&q))
@@ -212,7 +228,7 @@ impl SlashMenuState {
                     1
                 } else if label.contains(&q) || cmd.id.contains(&q) {
                     2
-                } else if cmd.hint.to_ascii_lowercase().contains(&q) {
+                } else if cmd.hint().to_lowercase().contains(&q) {
                     3
                 } else {
                     return None;
@@ -263,18 +279,48 @@ pub(super) enum BlockSubmenu {
     Color,
 }
 
-const TURN_INTO_OPTIONS: [(&str, BlockConversion); 10] = [
-    ("Text", BlockConversion::Paragraph),
-    ("Heading 1", BlockConversion::Heading(1)),
-    ("Heading 2", BlockConversion::Heading(2)),
-    ("Heading 3", BlockConversion::Heading(3)),
-    ("Bulleted list", BlockConversion::BulletedList),
-    ("Numbered list", BlockConversion::NumberedList),
-    ("To-do", BlockConversion::Checklist),
-    ("Quote", BlockConversion::Quote),
-    ("Callout", BlockConversion::Callout),
-    ("Code", BlockConversion::Code),
+const TURN_INTO_OPTIONS: [BlockConversion; 10] = [
+    BlockConversion::Paragraph,
+    BlockConversion::Heading(1),
+    BlockConversion::Heading(2),
+    BlockConversion::Heading(3),
+    BlockConversion::BulletedList,
+    BlockConversion::NumberedList,
+    BlockConversion::Checklist,
+    BlockConversion::Quote,
+    BlockConversion::Callout,
+    BlockConversion::Code,
 ];
+
+/// "Turn into" menu label of a block type, in the current language.
+fn turn_into_label(conversion: BlockConversion) -> String {
+    match conversion {
+        BlockConversion::Paragraph => t!("editor.text"),
+        BlockConversion::Heading(1) => t!("editor.heading_1"),
+        BlockConversion::Heading(2) => t!("editor.heading_2"),
+        BlockConversion::Heading(_) => t!("editor.heading_3"),
+        BlockConversion::BulletedList => t!("editor.bulleted_list"),
+        BlockConversion::NumberedList => t!("editor.numbered_list"),
+        BlockConversion::Checklist => t!("editor.to_do"),
+        BlockConversion::Quote => t!("editor.quote"),
+        BlockConversion::Callout => t!("editor.callout"),
+        BlockConversion::Code => t!("editor.code"),
+    }
+}
+
+/// Name of a text color in the block Color menu, in the current language.
+fn color_label(color: TextColor) -> String {
+    match color {
+        TextColor::Default => t!("editor.color_default"),
+        TextColor::Gray => t!("editor.color_gray"),
+        TextColor::Red => t!("editor.color_red"),
+        TextColor::Orange => t!("editor.color_orange"),
+        TextColor::Amber => t!("editor.color_amber"),
+        TextColor::Green => t!("editor.color_green"),
+        TextColor::Blue => t!("editor.color_blue"),
+        TextColor::Purple => t!("editor.color_purple"),
+    }
+}
 
 /// Notion-style bullets: •, ◦, ▪ repeating by nesting depth.
 pub(super) fn bullet_for_depth(indent: u8) -> &'static str {
@@ -325,18 +371,49 @@ fn roman(mut n: usize) -> String {
     out
 }
 
-/// Placeholder of the focused, empty block (Notion).
-pub(super) fn placeholder_for(kind: &BlockKind) -> &'static str {
+/// Placeholder of the focused, empty block (Notion). Stored as a key, not text, so it is
+/// translated when shown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Placeholder {
+    Heading1,
+    Heading2,
+    Heading3,
+    List,
+    Todo,
+    EmptyQuote,
+    Callout,
+    Empty,
+    Default,
+}
+
+impl Placeholder {
+    /// The placeholder text in the current language.
+    pub(super) fn text(self) -> String {
+        match self {
+            Placeholder::Heading1 => t!("editor.heading_1"),
+            Placeholder::Heading2 => t!("editor.heading_2"),
+            Placeholder::Heading3 => t!("editor.heading_3"),
+            Placeholder::List => t!("editor.placeholder.list"),
+            Placeholder::Todo => t!("editor.to_do"),
+            Placeholder::EmptyQuote => t!("editor.placeholder.empty_quote"),
+            Placeholder::Callout => t!("editor.callout"),
+            Placeholder::Empty => String::new(),
+            Placeholder::Default => t!("editor.placeholder.default"),
+        }
+    }
+}
+
+pub(super) fn placeholder_for(kind: &BlockKind) -> Placeholder {
     match kind {
-        BlockKind::Heading { level: 1, .. } => "Heading 1",
-        BlockKind::Heading { level: 2, .. } => "Heading 2",
-        BlockKind::Heading { .. } => "Heading 3",
-        BlockKind::BulletedList { .. } | BlockKind::NumberedList { .. } => "List",
-        BlockKind::Checklist { .. } => "To-do",
-        BlockKind::Quote { .. } => "Empty quote",
-        BlockKind::Callout { .. } => "Callout",
-        BlockKind::Code { .. } => "",
-        _ => "Type '/' for commands, '[[' to link a note…",
+        BlockKind::Heading { level: 1, .. } => Placeholder::Heading1,
+        BlockKind::Heading { level: 2, .. } => Placeholder::Heading2,
+        BlockKind::Heading { .. } => Placeholder::Heading3,
+        BlockKind::BulletedList { .. } | BlockKind::NumberedList { .. } => Placeholder::List,
+        BlockKind::Checklist { .. } => Placeholder::Todo,
+        BlockKind::Quote { .. } => Placeholder::EmptyQuote,
+        BlockKind::Callout { .. } => Placeholder::Callout,
+        BlockKind::Code { .. } => Placeholder::Empty,
+        _ => Placeholder::Default,
     }
 }
 
@@ -504,8 +581,9 @@ pub(super) struct BlockEditorState {
     pub annotated_widths: std::rc::Rc<RefCell<std::collections::HashMap<BlockId, Pixels>>>,
     /// Rendered width of each block's context pills last frame, to place them after text.
     pub context_pill_widths: std::rc::Rc<RefCell<std::collections::HashMap<BlockId, Pixels>>>,
-    /// Placeholder currently set on the shared input (it depends on the block type).
-    pub input_placeholder: &'static str,
+    /// Placeholder currently set on the shared input, with the language it was translated to
+    /// (it depends on the block type).
+    pub input_placeholder: Option<(Placeholder, notes_i18n::Language)>,
     /// Decoded image handles by asset hash (`None` = missing or unreadable asset).
     pub images: std::collections::HashMap<String, Option<super::image_block::LoadedImage>>,
     /// Image being resized and its live width percentage, committed on mouse up.
@@ -549,9 +627,10 @@ impl BlockEditorState {
             InputState::new(window, cx)
                 .multi_line(true)
                 .auto_grow(1, 24)
-                .placeholder("Type '/' for commands, '@' to link a note…")
+                .placeholder(t!("editor.placeholder.input"))
         });
-        let table_input = cx.new(|cx| InputState::new(window, cx).placeholder("Cell value"));
+        let table_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t!("editor.placeholder.cell_value")));
         Self {
             doc: BlockDocument::empty(),
             history: DocumentHistory::default(),
@@ -581,7 +660,7 @@ impl BlockEditorState {
             active_input_settle: std::rc::Rc::default(),
             annotated_widths: std::rc::Rc::default(),
             context_pill_widths: std::rc::Rc::default(),
-            input_placeholder: "",
+            input_placeholder: None,
             images: std::collections::HashMap::new(),
             image_resize: None,
             list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(LIST_OVERDRAW)),
@@ -1187,7 +1266,7 @@ pub(super) fn detect_markdown_shortcut(text: &str) -> Option<(BlockConversion, S
 impl Editor {
     pub(super) fn commit_block_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(error) = self.stage_block_document() {
-            self.status.set_error(error.to_string());
+            self.status.set_error(super::error_text::localize(&*error));
             return;
         }
         self.schedule_save(window, cx);
@@ -1225,7 +1304,7 @@ impl Editor {
             self.blocks.block_menu = None;
             self.sync_focused_block_input(window, cx);
             self.commit_block_document(window, cx);
-            self.status.set_info("Undone");
+            self.status.set_info(t!("editor.undone"));
         }
     }
 
@@ -1239,7 +1318,7 @@ impl Editor {
             self.blocks.block_menu = None;
             self.sync_focused_block_input(window, cx);
             self.commit_block_document(window, cx);
-            self.status.set_info("Redone");
+            self.status.set_info(t!("editor.redone"));
         }
     }
 
@@ -1614,7 +1693,7 @@ impl Editor {
         // space so typing continues outside the link.
         let title = candidate.title.trim().to_owned();
         let title = if title.is_empty() {
-            "Untitled".to_owned()
+            t!("editor.untitled")
         } else {
             title
         };
@@ -1693,7 +1772,10 @@ impl Editor {
             }
             SlashAction::InsertTable if block_id == menu.block_id && !remaining.is_empty() => {
                 let table = Block::table(
-                    vec!["Item".into(), "Value".into()],
+                    vec![
+                        t!("editor.table_item"),
+                        t!("editor.table_value"),
+                    ],
                     vec![vec!["".into(), "".into()]],
                 );
                 let table_id = self.blocks.doc.insert_block_after(Some(block_id), table);
@@ -1717,7 +1799,10 @@ impl Editor {
             SlashAction::InsertTable => {
                 if let Some(block) = self.blocks.doc.get_mut(block_id) {
                     block.kind = BlockKind::Table {
-                        headers: vec!["Item".into(), "Value".into()],
+                        headers: vec![
+                            t!("editor.table_item"),
+                            t!("editor.table_value"),
+                        ],
                         rows: vec![vec!["".into(), "".into()]],
                     };
                 }
@@ -3305,7 +3390,7 @@ impl Editor {
                 this.focus_block(new_id, Some(0), window, cx);
                 this.commit_block_document(window, cx);
             }))
-            .child("+ Click to add a block, or type '/' for commands");
+            .child(t!("editor.add_block_hint"));
 
         let backlinks = self.render_backlinks(cx);
         div()
@@ -3482,12 +3567,20 @@ impl Editor {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         for (id, label, action) in [
-            ("fmt-bold", "B", MarkAction::ToggleBold),
-            ("fmt-italic", "I", MarkAction::ToggleItalic),
-            ("fmt-underline", "U", MarkAction::ToggleUnderline),
-            ("fmt-strike", "S", MarkAction::ToggleStrikethrough),
-            ("fmt-code", "<>", MarkAction::ToggleCode),
-            ("fmt-highlight", "Highlight", MarkAction::ToggleHighlight),
+            ("fmt-bold", "B".to_owned(), MarkAction::ToggleBold),
+            ("fmt-italic", "I".to_owned(), MarkAction::ToggleItalic),
+            ("fmt-underline", "U".to_owned(), MarkAction::ToggleUnderline),
+            (
+                "fmt-strike",
+                "S".to_owned(),
+                MarkAction::ToggleStrikethrough,
+            ),
+            ("fmt-code", "<>".to_owned(), MarkAction::ToggleCode),
+            (
+                "fmt-highlight",
+                t!("editor.highlight"),
+                MarkAction::ToggleHighlight,
+            ),
         ] {
             bar = bar.child(
                 Button::new(id)
@@ -3503,7 +3596,7 @@ impl Editor {
 
         bar = bar.child(
             Button::new("fmt-link")
-                .label("Link")
+                .label(t!("editor.link"))
                 .ghost()
                 .xsmall()
                 .cursor_pointer()
@@ -3548,10 +3641,10 @@ impl Editor {
         bar = bar.child(div().w(px(1.)).h(px(14.)).bg(theme::border_subtle()).mx_1());
 
         for (id, label, conv) in [
-            ("fmt-h1", "H1", BlockConversion::Heading(1)),
-            ("fmt-h2", "H2", BlockConversion::Heading(2)),
-            ("fmt-todo", "To-do", BlockConversion::Checklist),
-            ("fmt-quote", "Quote", BlockConversion::Quote),
+            ("fmt-h1", "H1".to_owned(), BlockConversion::Heading(1)),
+            ("fmt-h2", "H2".to_owned(), BlockConversion::Heading(2)),
+            ("fmt-todo", t!("editor.to_do"), BlockConversion::Checklist),
+            ("fmt-quote", t!("editor.quote"), BlockConversion::Quote),
         ] {
             bar = bar.child(
                 Button::new(id)
@@ -3625,11 +3718,7 @@ impl Editor {
 
     fn render_block_selection_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let count = self.blocks.selected_blocks.len();
-        let label = if count == 1 {
-            "1 block selected".to_owned()
-        } else {
-            format!("{count} blocks selected")
-        };
+        let label = tn!("editor.blocks_selected", count = count);
 
         let mut bar = div()
             .id("floating-selection-bar")
@@ -3655,13 +3744,17 @@ impl Editor {
             );
 
         for (id, text, conv) in [
-            ("sel-p", "Text", BlockConversion::Paragraph),
-            ("sel-h1", "H1", BlockConversion::Heading(1)),
-            ("sel-h2", "H2", BlockConversion::Heading(2)),
-            ("sel-ul", "Bullet", BlockConversion::BulletedList),
-            ("sel-ol", "Numbered", BlockConversion::NumberedList),
-            ("sel-todo", "To-do", BlockConversion::Checklist),
-            ("sel-quote", "Quote", BlockConversion::Quote),
+            ("sel-p", t!("editor.text"), BlockConversion::Paragraph),
+            ("sel-h1", "H1".to_owned(), BlockConversion::Heading(1)),
+            ("sel-h2", "H2".to_owned(), BlockConversion::Heading(2)),
+            ("sel-ul", t!("editor.bullet"), BlockConversion::BulletedList),
+            (
+                "sel-ol",
+                t!("editor.numbered"),
+                BlockConversion::NumberedList,
+            ),
+            ("sel-todo", t!("editor.to_do"), BlockConversion::Checklist),
+            ("sel-quote", t!("editor.quote"), BlockConversion::Quote),
         ] {
             bar = bar.child(
                 Button::new(id)
@@ -3683,7 +3776,7 @@ impl Editor {
             .child(div().w(px(1.)).h(px(14.)).bg(theme::border_subtle()).mx_1())
             .child(
                 Button::new("sel-up")
-                    .label("Move up")
+                    .label(t!("editor.move_up"))
                     .ghost()
                     .xsmall()
                     .cursor_pointer()
@@ -3697,7 +3790,7 @@ impl Editor {
             )
             .child(
                 Button::new("sel-down")
-                    .label("Move down")
+                    .label(t!("editor.move_down"))
                     .ghost()
                     .xsmall()
                     .cursor_pointer()
@@ -3711,7 +3804,7 @@ impl Editor {
             )
             .child(
                 Button::new("sel-dup")
-                    .label("Duplicate")
+                    .label(t!("editor.duplicate"))
                     .ghost()
                     .xsmall()
                     .cursor_pointer()
@@ -3727,7 +3820,7 @@ impl Editor {
             )
             .child(
                 Button::new("sel-del")
-                    .label("Delete")
+                    .label(t!("common.delete"))
                     .ghost()
                     .xsmall()
                     .cursor_pointer()
@@ -3743,7 +3836,7 @@ impl Editor {
             )
             .child(
                 Button::new("sel-clear")
-                    .label("Done")
+                    .label(t!("editor.done"))
                     .ghost()
                     .xsmall()
                     .cursor_pointer()
@@ -3800,12 +3893,12 @@ impl Editor {
             vec![block_id]
         };
         let drag_label: SharedString = if drag_ids.len() > 1 {
-            format!("Move {} blocks", drag_ids.len()).into()
+            tn!("editor.move_blocks", count = drag_ids.len()).into()
         } else {
             let preview = block.plain_text();
             let short: String = preview.chars().take(28).collect();
             if short.is_empty() {
-                "Move block".into()
+                t!("editor.move_block").into()
             } else {
                 short.into()
             }
@@ -3835,7 +3928,9 @@ impl Editor {
                     .group_hover("block-row", |s| s.opacity(0.9))
                     .hover(|s| s.opacity(1.0).bg(theme::sidebar_hover()))
                     .active(|s| s.bg(theme::sidebar_active()))
-                    .tooltip(|window, cx| Tooltip::new("Add block below").build(window, cx))
+                    .tooltip(|window, cx| {
+                        Tooltip::new(t!("editor.add_block_below")).build(window, cx)
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.push_block_undo();
                         let new_id = this
@@ -3866,9 +3961,7 @@ impl Editor {
                     .group_hover("block-row", |s| s.opacity(0.9))
                     .hover(|s| s.opacity(1.0).bg(theme::sidebar_hover()))
                     .active(|s| s.bg(theme::sidebar_active()))
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Drag to move · Click for options").build(window, cx)
-                    })
+                    .tooltip(|window, cx| Tooltip::new(t!("editor.drag_handle")).build(window, cx))
                     .on_drag(drag_payload, move |drag, _, _, cx| {
                         let label = drag.label.clone();
                         cx.new(move |_| DragPreview { label })
@@ -4321,10 +4414,12 @@ impl Editor {
         let block_id = block.id;
         if is_focused {
             let placeholder = placeholder_for(&block.kind);
-            if self.blocks.input_placeholder != placeholder {
-                self.blocks.input_placeholder = placeholder;
+            // Re-applied when the language changes too, since the text is translated here.
+            let shown = (placeholder, notes_i18n::language());
+            if self.blocks.input_placeholder != Some(shown) {
+                self.blocks.input_placeholder = Some(shown);
                 self.blocks.active_input.update(cx, |input, cx| {
-                    input.set_placeholder(placeholder, window, cx);
+                    input.set_placeholder(placeholder.text(), window, cx);
                 });
             }
         }
@@ -4434,10 +4529,10 @@ impl Editor {
                                 block_id,
                                 runs,
                                 block.color,
-                                match level {
-                                    1 => "Heading 1",
-                                    2 => "Heading 2",
-                                    _ => "Heading 3",
+                                &match level {
+                                    1 => t!("editor.heading_1"),
+                                    2 => t!("editor.heading_2"),
+                                    _ => t!("editor.heading_3"),
                                 },
                                 true,
                                 false,
@@ -4821,7 +4916,7 @@ impl Editor {
             }
             BlockKind::Code { language, code } => {
                 let lang_label = if language.trim().is_empty() {
-                    "code".to_owned()
+                    t!("editor.code_language_default")
                 } else {
                     language.clone()
                 };
@@ -4831,9 +4926,9 @@ impl Editor {
                         Some("js" | "javascript" | "sh" | "bash")
                     );
                 let run_hint = if offer_language {
-                    Some("Choose a language to run this block")
+                    Some(t!("editor.choose_language"))
                 } else if code_entry.is_none() {
-                    Some("No runnable source matches this block")
+                    Some(t!("editor.no_runnable_source"))
                 } else {
                     None
                 };
@@ -4842,7 +4937,7 @@ impl Editor {
                     let ci = *ci;
                     let cb = cb.clone();
                     Button::new(("blk-run", index))
-                        .label("Run")
+                        .label(t!("editor.run"))
                         .ghost()
                         .xsmall()
                         .cursor_pointer()
@@ -4860,7 +4955,10 @@ impl Editor {
                                     this.code_output.insert(ci, (true, text.into()));
                                 }
                                 Err(err) => {
-                                    this.code_output.insert(ci, (false, err.to_string().into()));
+                                    this.code_output.insert(
+                                        ci,
+                                        (false, super::error_text::localize(&*err).into()),
+                                    );
                                 }
                             }
                             cx.notify();
@@ -4901,7 +4999,7 @@ impl Editor {
                                     .child({
                                         let code = code.clone();
                                         Button::new(("blk-copy", index))
-                                            .label("Copy")
+                                            .label(t!("common.copy"))
                                             .ghost()
                                             .xsmall()
                                             .cursor_pointer()
@@ -4909,7 +5007,7 @@ impl Editor {
                                                 cx.write_to_clipboard(
                                                     gpui::ClipboardItem::new_string(code.clone()),
                                                 );
-                                                this.status.set_info("Code copied");
+                                                this.status.set_info(t!("editor.code_copied"));
                                                 cx.notify();
                                             }))
                                     })
@@ -4981,7 +5079,7 @@ impl Editor {
                                 this.focus_block(block_id, None, window, cx);
                             }))
                             .child(if code.is_empty() {
-                                "// Write code…".to_owned()
+                                t!("editor.write_code")
                             } else {
                                 code.clone()
                             })
@@ -5322,6 +5420,7 @@ impl Editor {
                         this.clear_block_completion();
                         this.blocks.table_target = Some(target);
                         this.blocks.table_input.update(cx, |input, cx| {
+                            input.set_placeholder(t!("editor.placeholder.cell_value"), window, cx);
                             input.set_value(val.clone(), window, cx);
                             input.focus(window, cx);
                         });
@@ -5383,6 +5482,11 @@ impl Editor {
                             this.clear_block_completion();
                             this.blocks.table_target = Some(target);
                             this.blocks.table_input.update(cx, |input, cx| {
+                                input.set_placeholder(
+                                    t!("editor.placeholder.cell_value"),
+                                    window,
+                                    cx,
+                                );
                                 input.set_value(val.clone(), window, cx);
                                 input.focus(window, cx);
                             });
@@ -5425,7 +5529,7 @@ impl Editor {
                     .gap_2()
                     .child(
                         Button::new(("tbl-add-row", block_index))
-                            .label("+ Row")
+                            .label(t!("editor.add_row"))
                             .ghost()
                             .xsmall()
                             .cursor_pointer()
@@ -5441,7 +5545,7 @@ impl Editor {
                     )
                     .child(
                         Button::new(("tbl-add-col", block_index))
-                            .label("+ Column")
+                            .label(t!("editor.add_column"))
                             .ghost()
                             .xsmall()
                             .cursor_pointer()
@@ -5450,7 +5554,10 @@ impl Editor {
                                 if let Some(block) = this.blocks.doc.get_mut(block_id)
                                     && let BlockKind::Table { headers, rows } = &mut block.kind
                                 {
-                                    headers.push(format!("Col {}", headers.len() + 1));
+                                    headers.push(t!(
+                                        "editor.column_header",
+                                        number = headers.len() + 1
+                                    ));
                                     for row in rows.iter_mut() {
                                         row.push(String::new());
                                     }
@@ -5488,7 +5595,7 @@ impl Editor {
                             .px_1()
                             .text_xs()
                             .text_color(theme::ink_muted())
-                            .child("Ephemeral view block — pin to keep in this note"),
+                            .child(t!("editor.ephemeral_view")),
                     )
                 })
                 .child(card)
@@ -5544,7 +5651,7 @@ impl Editor {
                     div()
                         .text_xs()
                         .text_color(theme::ink_muted())
-                        .child("Click to expand Live View"),
+                        .child(t!("editor.expand_live_view")),
                 )
                 .into_any_element();
         }
@@ -5581,12 +5688,12 @@ impl Editor {
             })
             .unwrap_or(TextColor::Default);
         let kind_label = current_kind
-            .and_then(|kind| TURN_INTO_OPTIONS.iter().find(|(_, c)| *c == kind))
-            .map(|(label, _)| *label);
+            .filter(|kind| TURN_INTO_OPTIONS.contains(kind))
+            .map(turn_into_label);
         let header = if count > 1 {
-            format!("{count} blocks")
+            tn!("editor.blocks_count", count = count)
         } else {
-            kind_label.unwrap_or("Block").to_owned()
+            kind_label.unwrap_or_else(|| t!("editor.block"))
         };
 
         let open_submenu = |submenu: Option<BlockSubmenu>| {
@@ -5627,7 +5734,7 @@ impl Editor {
         let targets_dup = targets.clone();
         let targets_del = targets.clone();
 
-        let move_button = |id: &'static str, icon: &'static str, tip: &'static str| {
+        let move_button = |id: &'static str, icon: &'static str, tip: SharedString| {
             div()
                 .id(id)
                 .size(px(22.))
@@ -5637,7 +5744,7 @@ impl Editor {
                 .rounded(px(theme::RADIUS_MD))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::sidebar_active()))
-                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .child(icons::icon_sized(icon, 13., theme::ink_muted()))
         };
 
@@ -5669,7 +5776,7 @@ impl Editor {
                 menu_row(
                     "bm-turn-into",
                     Some(icons::PENCIL),
-                    "Turn into",
+                    t!("editor.turn_into"),
                     Some(chevron(None)),
                     false,
                     menu.submenu == Some(BlockSubmenu::TurnInto),
@@ -5681,7 +5788,7 @@ impl Editor {
                 menu_row(
                     "bm-color",
                     None,
-                    "Color",
+                    t!("editor.color"),
                     Some(chevron(Some(
                         div()
                             .size(px(10.))
@@ -5700,7 +5807,7 @@ impl Editor {
                 menu_row(
                     "bm-dup",
                     Some(icons::COPY),
-                    "Duplicate",
+                    t!("editor.duplicate"),
                     Some(menu_hint("⌘D")),
                     false,
                     false,
@@ -5720,38 +5827,46 @@ impl Editor {
                 menu_row(
                     "bm-move",
                     Some(icons::GRIP_VERTICAL),
-                    "Move",
+                    t!("editor.move"),
                     Some(
                         div()
                             .flex()
                             .items_center()
                             .gap_0p5()
                             .child(
-                                move_button("bm-up", icons::ARROW_UP, "Move up  ⌥⇧↑")
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                move_button(
+                                    "bm-up",
+                                    icons::ARROW_UP,
+                                    t!("editor.move_up_shortcut").into(),
+                                )
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.push_block_undo();
                                         if this.blocks.doc.move_blocks_by(&targets_up, -1) {
                                             // Keep the menu open so moves can be repeated.
                                             this.commit_block_document(window, cx);
                                         }
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                move_button("bm-down", icons::ARROW_DOWN, "Move down  ⌥⇧↓")
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                move_button(
+                                    "bm-down",
+                                    icons::ARROW_DOWN,
+                                    t!("editor.move_down_shortcut").into(),
+                                )
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.push_block_undo();
                                         if this.blocks.doc.move_blocks_by(&targets_down, 1) {
                                             this.commit_block_document(window, cx);
                                         }
-                                    })),
+                                    },
+                                )),
                             )
                             .into_any_element(),
                     ),
@@ -5766,7 +5881,7 @@ impl Editor {
                 menu_row(
                     "bm-del",
                     Some(icons::TRASH),
-                    "Delete",
+                    t!("common.delete"),
                     Some(menu_hint("⌫")),
                     true,
                     false,
@@ -5797,14 +5912,14 @@ impl Editor {
             let check = || icons::icon_sized(icons::CHECK, 12., theme::accent()).into_any_element();
             match submenu {
                 BlockSubmenu::TurnInto => {
-                    for (index, (label, conv)) in TURN_INTO_OPTIONS.into_iter().enumerate() {
+                    for (index, conv) in TURN_INTO_OPTIONS.into_iter().enumerate() {
                         let targets = targets.clone();
                         let selected = current_kind == Some(conv);
                         panel = panel.child(
                             menu_row(
                                 ("bm-conv", index),
                                 None,
-                                label,
+                                turn_into_label(conv),
                                 selected.then(check),
                                 false,
                                 false,
@@ -5831,7 +5946,7 @@ impl Editor {
                             menu_row(
                                 ("bm-color-opt", color as usize),
                                 None,
-                                color.label(),
+                                color_label(color),
                                 selected.then(check),
                                 false,
                                 false,
@@ -5976,7 +6091,7 @@ impl Editor {
                         .text_xs()
                         .font_medium()
                         .text_color(theme::ink_muted())
-                        .child("Insert or turn into"),
+                        .child(t!("editor.insert_or_turn_into")),
                 )
                 .children(commands.into_iter().enumerate().map(|(idx, cmd)| {
                     let is_active = idx == selected;
@@ -5998,13 +6113,13 @@ impl Editor {
                                 .text_sm()
                                 .font_medium()
                                 .text_color(theme::ink())
-                                .child(cmd.label),
+                                .child(cmd.label()),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme::ink_muted())
-                                .child(cmd.hint),
+                                .child(cmd.hint()),
                         )
                 }))
                 .into_any_element(),
@@ -6235,7 +6350,7 @@ mod tests {
                 level: 2,
                 runs: Vec::new()
             }),
-            "Heading 2"
+            Placeholder::Heading2
         );
     }
 

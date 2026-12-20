@@ -4,6 +4,7 @@ use gpui::{
 };
 use gpui_component::StyledExt;
 use notes_domain::{FolderId, NoteId};
+use notes_i18n::t;
 
 use super::{Editor, icons, report, theme};
 
@@ -65,7 +66,7 @@ impl Editor {
                 let mut panel = menu_panel().child(menu_row(
                     "ctx-new-subnote",
                     icons::PLUS,
-                    "New sub-note",
+                    t!("menu.new_subnote"),
                     false,
                     false,
                     false,
@@ -79,17 +80,17 @@ impl Editor {
                     panel = panel.child(menu_row(
                         "ctx-note-move-root",
                         icons::CORNER_UP_LEFT,
-                        "Move to root",
+                        t!("menu.move_to_root"),
                         false,
                         false,
                         false,
                         cx.listener(move |this, _, _, cx| {
                             this.context_menu = None;
-                            let _ = report(
-                                &mut this.status,
-                                this.state.move_note(id, None, None),
-                                "Moved to root",
-                            );
+                            if report(&mut this.status, this.state.move_note(id, None, None), "")
+                                .is_some()
+                            {
+                                this.status.set_info(t!("menu.note_moved_to_root"));
+                            }
                             cx.notify();
                         }),
                     ));
@@ -98,7 +99,7 @@ impl Editor {
                     .child(menu_row(
                         "ctx-note-export",
                         icons::DOWNLOAD,
-                        "Export as Markdown",
+                        t!("menu.export_markdown"),
                         false,
                         false,
                         false,
@@ -111,7 +112,7 @@ impl Editor {
                     .child(menu_row(
                         "ctx-note-duplicate",
                         icons::COPY,
-                        "Duplicate",
+                        t!("menu.duplicate"),
                         false,
                         false,
                         false,
@@ -133,7 +134,7 @@ impl Editor {
                     .child(menu_row(
                         "ctx-note-copy-link",
                         icons::CORNER_UP_LEFT,
-                        "Copy link",
+                        t!("menu.copy_link"),
                         false,
                         false,
                         false,
@@ -150,7 +151,7 @@ impl Editor {
                                 "[{title}](dendrite:{})",
                                 id.0
                             )));
-                            this.status.set_info("Link copied");
+                            this.status.set_info(t!("menu.link_copied"));
                             cx.notify();
                         }),
                     ))
@@ -158,7 +159,7 @@ impl Editor {
                     .child(menu_row(
                         "ctx-note-delete",
                         icons::TRASH,
-                        "Move to trash",
+                        t!("menu.move_to_trash"),
                         true,
                         false,
                         false,
@@ -178,7 +179,7 @@ impl Editor {
                     .child(menu_row(
                         "ctx-folder-new-note",
                         icons::PLUS,
-                        "New note in folder",
+                        t!("menu.new_note_in_folder"),
                         false,
                         false,
                         false,
@@ -192,9 +193,9 @@ impl Editor {
                         "ctx-folder-new-sub",
                         icons::FOLDER_PLUS,
                         if at_max_depth {
-                            "New subfolder (max depth)"
+                            t!("menu.new_subfolder_max_depth")
                         } else {
-                            "New subfolder"
+                            t!("menu.new_subfolder")
                         },
                         false,
                         false,
@@ -210,7 +211,7 @@ impl Editor {
                     .child(menu_row(
                         "ctx-folder-rename",
                         icons::PENCIL,
-                        "Rename folder",
+                        t!("menu.rename_folder"),
                         false,
                         false,
                         false,
@@ -223,17 +224,17 @@ impl Editor {
                     panel = panel.child(menu_row(
                         "ctx-folder-move-root",
                         icons::CORNER_UP_LEFT,
-                        "Move to root",
+                        t!("menu.move_to_root"),
                         false,
                         false,
                         false,
                         cx.listener(move |this, _, _, cx| {
                             this.context_menu = None;
-                            let _ = report(
-                                &mut this.status,
-                                this.state.move_folder(id, None),
-                                "Moved folder to root",
-                            );
+                            if report(&mut this.status, this.state.move_folder(id, None), "")
+                                .is_some()
+                            {
+                                this.status.set_info(t!("menu.folder_moved_to_root"));
+                            }
                             cx.notify();
                         }),
                     ));
@@ -242,9 +243,9 @@ impl Editor {
                     "ctx-folder-delete",
                     icons::TRASH,
                     if state.confirm_delete {
-                        "Confirm delete folder"
+                        t!("menu.confirm_delete_folder")
                     } else {
-                        "Delete folder"
+                        t!("menu.delete_folder")
                     },
                     true,
                     state.confirm_delete,
@@ -260,11 +261,9 @@ impl Editor {
                             return;
                         }
                         this.context_menu = None;
-                        let _ = report(
-                            &mut this.status,
-                            this.state.delete_folder(id),
-                            "Folder deleted",
-                        );
+                        if report(&mut this.status, this.state.delete_folder(id), "").is_some() {
+                            this.status.set_info(t!("menu.folder_deleted"));
+                        }
                         cx.notify();
                     }),
                 ));
@@ -274,7 +273,7 @@ impl Editor {
                 .child(menu_row(
                     "ctx-empty-new-note",
                     icons::PLUS,
-                    "New note",
+                    t!("menu.new_note"),
                     false,
                     false,
                     false,
@@ -286,7 +285,7 @@ impl Editor {
                 .child(menu_row(
                     "ctx-empty-new-folder",
                     icons::FOLDER_PLUS,
-                    "New folder",
+                    t!("menu.new_folder"),
                     false,
                     false,
                     false,
@@ -353,7 +352,7 @@ fn menu_separator() -> gpui::Div {
 fn menu_row(
     id: &'static str,
     icon_path: &'static str,
-    label: &'static str,
+    label: String,
     destructive: bool,
     armed: bool,
     disabled: bool,

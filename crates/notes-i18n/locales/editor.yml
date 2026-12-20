@@ -1,0 +1,254 @@
+_version: 2
+# Block editor: slash menu, turn-into and format bars, block gutter and menus, code and table blocks.
+editor.text:
+  en: "Text"
+  es: "Texto"
+editor.heading_1:
+  en: "Heading 1"
+  es: "Encabezado 1"
+editor.heading_2:
+  en: "Heading 2"
+  es: "Encabezado 2"
+editor.heading_3:
+  en: "Heading 3"
+  es: "Encabezado 3"
+editor.bulleted_list:
+  en: "Bulleted list"
+  es: "Lista con viñetas"
+editor.numbered_list:
+  en: "Numbered list"
+  es: "Lista numerada"
+editor.to_do:
+  en: "To-do"
+  es: "Tarea"
+editor.to_do_list:
+  en: "To-do list"
+  es: "Lista de tareas"
+editor.quote:
+  en: "Quote"
+  es: "Cita"
+editor.callout:
+  en: "Callout"
+  es: "Recuadro"
+editor.code:
+  en: "Code"
+  es: "Código"
+editor.code_block:
+  en: "Code block"
+  es: "Bloque de código"
+editor.table:
+  en: "Table"
+  es: "Tabla"
+editor.divider:
+  en: "Divider"
+  es: "Divisor"
+editor.image:
+  en: "Image"
+  es: "Imagen"
+editor.live_view:
+  en: "Live View"
+  es: "Vista en vivo"
+editor.hint.text:
+  en: "Plain paragraph"
+  es: "Párrafo simple"
+editor.hint.heading_1:
+  en: "Large section title"
+  es: "Título grande de sección"
+editor.hint.heading_2:
+  en: "Medium section heading"
+  es: "Encabezado de sección mediano"
+editor.hint.heading_3:
+  en: "Small subsection heading"
+  es: "Encabezado de subsección pequeño"
+editor.hint.bulleted_list:
+  en: "Simple bulleted item"
+  es: "Elemento simple con viñeta"
+editor.hint.numbered_list:
+  en: "Ordered list item"
+  es: "Elemento de lista ordenada"
+editor.hint.to_do_list:
+  en: "Interactive checklist item"
+  es: "Elemento interactivo de lista de tareas"
+editor.hint.quote:
+  en: "Callout or blockquote"
+  es: "Recuadro o cita en bloque"
+editor.hint.callout:
+  en: "Highlighted note with an icon"
+  es: "Nota destacada con un icono"
+editor.hint.code:
+  en: "Runnable JS or Bash snippet"
+  es: "Fragmento de JS o Bash ejecutable"
+editor.hint.table:
+  en: "Structured rows and columns"
+  es: "Filas y columnas estructuradas"
+editor.hint.divider:
+  en: "Visual section separator"
+  es: "Separador visual de secciones"
+editor.hint.image:
+  en: "Insert a picture, kept at full quality"
+  es: "Inserta una imagen, conservada a calidad completa"
+editor.hint.live_view:
+  en: "Ask Dendrite to build a reactive view"
+  es: "Pide a Dendrite que cree una vista reactiva"
+editor.turn_into:
+  en: "Turn into"
+  es: "Convertir en"
+editor.color:
+  en: "Color"
+  es: "Color"
+editor.color_default:
+  en: "Default"
+  es: "Predeterminado"
+editor.color_gray:
+  en: "Gray"
+  es: "Gris"
+editor.color_red:
+  en: "Red"
+  es: "Rojo"
+editor.color_orange:
+  en: "Orange"
+  es: "Naranja"
+editor.color_amber:
+  en: "Amber"
+  es: "Ámbar"
+editor.color_green:
+  en: "Green"
+  es: "Verde"
+editor.color_blue:
+  en: "Blue"
+  es: "Azul"
+editor.color_purple:
+  en: "Purple"
+  es: "Morado"
+editor.duplicate:
+  en: "Duplicate"
+  es: "Duplicar"
+editor.move:
+  en: "Move"
+  es: "Mover"
+editor.move_up:
+  en: "Move up"
+  es: "Mover arriba"
+editor.move_down:
+  en: "Move down"
+  es: "Mover abajo"
+editor.move_up_shortcut:
+  en: "Move up  ⌥⇧↑"
+  es: "Mover arriba  ⌥⇧↑"
+editor.move_down_shortcut:
+  en: "Move down  ⌥⇧↓"
+  es: "Mover abajo  ⌥⇧↓"
+editor.move_block:
+  en: "Move block"
+  es: "Mover bloque"
+editor.move_blocks.one:
+  en: "Move %{count} block"
+  es: "Mover %{count} bloque"
+editor.move_blocks.other:
+  en: "Move %{count} blocks"
+  es: "Mover %{count} bloques"
+editor.block:
+  en: "Block"
+  es: "Bloque"
+editor.blocks_count.one:
+  en: "%{count} block"
+  es: "%{count} bloque"
+editor.blocks_count.other:
+  en: "%{count} blocks"
+  es: "%{count} bloques"
+editor.blocks_selected.one:
+  en: "%{count} block selected"
+  es: "%{count} bloque seleccionado"
+editor.blocks_selected.other:
+  en: "%{count} blocks selected"
+  es: "%{count} bloques seleccionados"
+editor.add_block_below:
+  en: "Add block below"
+  es: "Añadir bloque debajo"
+editor.drag_handle:
+  en: "Drag to move · Click for options"
+  es: "Arrastra para mover · Haz clic para ver opciones"
+editor.add_block_hint:
+  en: "+ Click to add a block, or type '/' for commands"
+  es: "+ Haz clic para añadir un bloque, o escribe '/' para comandos"
+editor.bullet:
+  en: "Bullet"
+  es: "Viñeta"
+editor.numbered:
+  en: "Numbered"
+  es: "Numerada"
+editor.highlight:
+  en: "Highlight"
+  es: "Resaltar"
+editor.link:
+  en: "Link"
+  es: "Enlace"
+editor.done:
+  en: "Done"
+  es: "Listo"
+editor.placeholder.default:
+  en: "Type '/' for commands, '[[' to link a note…"
+  es: "Escribe '/' para comandos, '[[' para enlazar una nota…"
+editor.placeholder.input:
+  en: "Type '/' for commands, '@' to link a note…"
+  es: "Escribe '/' para comandos, '@' para enlazar una nota…"
+editor.placeholder.list:
+  en: "List"
+  es: "Lista"
+editor.placeholder.empty_quote:
+  en: "Empty quote"
+  es: "Cita vacía"
+editor.placeholder.cell_value:
+  en: "Cell value"
+  es: "Valor de la celda"
+editor.code_language_default:
+  en: "code"
+  es: "código"
+editor.choose_language:
+  en: "Choose a language to run this block"
+  es: "Elige un lenguaje para ejecutar este bloque"
+editor.no_runnable_source:
+  en: "No runnable source matches this block"
+  es: "Ningún código ejecutable coincide con este bloque"
+editor.run:
+  en: "Run"
+  es: "Ejecutar"
+editor.code_copied:
+  en: "Code copied"
+  es: "Código copiado"
+editor.write_code:
+  en: "// Write code…"
+  es: "// Escribe código…"
+editor.undone:
+  en: "Undone"
+  es: "Deshecho"
+editor.redone:
+  en: "Redone"
+  es: "Rehecho"
+editor.add_row:
+  en: "+ Row"
+  es: "+ Fila"
+editor.add_column:
+  en: "+ Column"
+  es: "+ Columna"
+editor.column_header:
+  en: "Col %{number}"
+  es: "Col %{number}"
+editor.table_item:
+  en: "Item"
+  es: "Elemento"
+editor.table_value:
+  en: "Value"
+  es: "Valor"
+editor.untitled:
+  en: "Untitled"
+  es: "Sin título"
+editor.ephemeral_view:
+  en: "Ephemeral view block — pin to keep in this note"
+  es: "Bloque de vista efímera — fíjalo para conservarlo en esta nota"
+editor.expand_live_view:
+  en: "Click to expand Live View"
+  es: "Haz clic para expandir la vista en vivo"
+editor.insert_or_turn_into:
+  en: "Insert or turn into"
+  es: "Insertar o convertir en"

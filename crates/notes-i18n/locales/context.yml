@@ -1,0 +1,252 @@
+_version: 2
+# Context engine: pills on blocks, the tools strip and card, the notification bell, and the
+# install/sign-in flow. Notification texts are stored when the notification is created.
+context.state.merged:
+  en: Merged
+  es: Fusionada
+context.state.closed:
+  en: Closed
+  es: Cerrada
+context.state.draft:
+  en: Draft
+  es: Borrador
+context.state.open:
+  en: Open
+  es: Abierta
+context.ci.passing:
+  en: CI passing
+  es: CI pasando
+context.ci.failing:
+  en: CI failing
+  es: CI fallando
+context.ci.running:
+  en: CI running
+  es: CI en curso
+context.ci.unknown:
+  en: CI unknown
+  es: CI desconocido
+context.review:
+  en: "Review: %{review}"
+  es: "Revisión: %{review}"
+context.review.approved:
+  en: Approved
+  es: Aprobado
+context.review.changes_requested:
+  en: Changes requested
+  es: Cambios solicitados
+context.via:
+  en: "via %{source} · %{age}"
+  es: "vía %{source} · %{age}"
+context.pill.conflicts:
+  en: Conflicts
+  es: Conflictos
+context.release.published:
+  en: "Published %{when}"
+  es: "Publicada %{when}"
+context.release.draft_not_published:
+  en: Draft (not published)
+  es: Borrador (no publicado)
+context.release.pre_release:
+  en: Pre-release
+  es: Preliminar
+context.release.no_tag:
+  en: "%{repo} has no release tagged %{tag}"
+  es: "%{repo} no tiene ninguna versión con la etiqueta %{tag}"
+context.release.none_published:
+  en: "%{repo} has no published release"
+  es: "%{repo} no tiene ninguna versión publicada"
+context.release.no_releases:
+  en: No releases
+  es: Sin versiones
+context.release.draft:
+  en: draft
+  es: borrador
+context.hint.install_pr:
+  en: "Install and sign in to %{tool} to see this PR's state"
+  es: "Instala %{tool} e inicia sesión para ver el estado de esta PR"
+context.hint.install_release:
+  en: "Install and sign in to %{tool} to see this release's state"
+  es: "Instala %{tool} e inicia sesión para ver el estado de esta versión"
+context.hint.unreadable_pr:
+  en: "Couldn't read this PR. Private repo? Check that gh is signed in."
+  es: "No se pudo leer esta PR. ¿Repositorio privado? Revisa que gh tenga sesión iniciada."
+context.hint.unreadable_release:
+  en: "Couldn't read this release. Private repo? Check that gh is signed in."
+  es: "No se pudo leer esta versión. ¿Repositorio privado? Revisa que gh tenga sesión iniciada."
+context.claim.understood:
+  en: "Understood: %{label}"
+  es: "Entendido: %{label}"
+context.claim.list_ordered:
+  en: List ordered by stack
+  es: Lista ordenada por stack
+context.claim.ok_tooltip:
+  en: Dendrite uses this to show stack positions and keep the list in order
+  es: Dendrite usa esto para mostrar las posiciones del stack y mantener la lista en orden
+context.claim.yes:
+  en: "Yes"
+  es: Sí
+context.claim.no:
+  en: "No"
+  es: "No"
+context.stack.base_first:
+  en: base first
+  es: primero la base
+context.stack.tip_first:
+  en: tip first
+  es: primero la punta
+context.stack.out_of_order:
+  en: Out of stack order · Reorder
+  es: Fuera de orden en el stack · Reordenar
+context.stack.reorder_tooltip:
+  en: "Reorder this list by stack (%{direction}). Undo with ⌘Z."
+  es: "Reordena esta lista por stack (%{direction}). Deshaz con ⌘Z."
+context.stack.position:
+  en: "Position %{position} of %{total} in its stack (from the base)\n%{tip}"
+  es: "Posición %{position} de %{total} en su stack (desde la base)\n%{tip}"
+context.tools.title:
+  en: Tools that informed this note
+  es: Herramientas que informaron esta nota
+context.tool.reason.not_signed_in:
+  en: "Not signed in: PR state, CI and stacks are unavailable."
+  es: "Sin sesión iniciada: el estado de las PR, CI y los stacks no están disponibles."
+context.tool.reason.too_old:
+  en: Too old for this note's pull requests.
+  es: Demasiado antigua para las PR de esta nota.
+context.tool.reason.not_installed:
+  en: "Not installed: PR state, CI and stacks are unavailable."
+  es: "No instalada: el estado de las PR, CI y los stacks no están disponibles."
+context.tool.status.missing:
+  en: not installed
+  es: no instalada
+context.tool.status.outdated:
+  en: "v%{found} · needs ≥ %{min}"
+  es: "v%{found} · requiere ≥ %{min}"
+context.tool.status.needs_auth:
+  en: "v%{version} · not signed in"
+  es: "v%{version} · sin sesión iniciada"
+context.button.sign_in:
+  en: Sign in…
+  es: Iniciar sesión…
+context.button.install_brew:
+  en: Install with Homebrew
+  es: Instalar con Homebrew
+context.button.confirm_install:
+  en: "Run “%{command}”"
+  es: "Ejecutar “%{command}”"
+context.button.installing:
+  en: Installing…
+  es: Instalando…
+context.button.copy_command:
+  en: Copy command
+  es: Copiar comando
+context.button.docs:
+  en: Docs
+  es: Documentación
+context.button.refresh:
+  en: Refresh
+  es: Actualizar
+context.button.resume:
+  en: Resume in this note
+  es: Reanudar en esta nota
+context.button.pause:
+  en: Pause in this note
+  es: Pausar en esta nota
+context.button.open_note:
+  en: Open note
+  es: Abrir nota
+context.button.dismiss:
+  en: Dismiss
+  es: Descartar
+context.button.later:
+  en: Later
+  es: Más tarde
+context.button.dont_suggest:
+  en: Don't suggest again
+  es: No volver a sugerir
+context.reveal:
+  en: "Show in note (%{count})"
+  es: "Mostrar en la nota (%{count})"
+context.bell.tooltip_new:
+  en: Notifications (new)
+  es: Notificaciones (nuevas)
+context.bell.title:
+  en: Notifications
+  es: Notificaciones
+context.bell.caught_up:
+  en: You're all caught up
+  es: Estás al día
+context.notify.tool_missing_title:
+  en: "%{tool} is not installed"
+  es: "%{tool} no está instalado"
+context.notify.tool_auth_title:
+  en: "%{tool} is not signed in"
+  es: "%{tool} no tiene sesión iniciada"
+context.notify.tool_outdated_title:
+  en: "%{tool} %{found} is too old (needs %{min})"
+  es: "La versión %{found} de %{tool} es demasiado antigua (requiere %{min})"
+context.notify.used_in_title:
+  en: "Would be used in “%{title}”"
+  es: "Se usaría en “%{title}”"
+context.notify.used_in.one:
+  en: "Would be used in %{count} note"
+  es: "Se usaría en %{count} nota"
+context.notify.used_in.other:
+  en: "Would be used in %{count} notes"
+  es: "Se usaría en %{count} notas"
+context.notify.purpose:
+  en: " to %{purpose}"
+  es: " para %{purpose}"
+context.notify.stack_title:
+  en: Stack list is out of order
+  es: La lista del stack está fuera de orden
+context.notify.stack_body:
+  en: "PRs in “%{title}” no longer follow their stack. Reorder from the list."
+  es: "Las PR en “%{title}” ya no siguen su stack. Reordénalas desde la lista."
+context.notify.pr_state_title:
+  en: "%{key} was %{state}"
+  es: "%{key}: %{state}"
+context.notify.pr_state_body:
+  en: "“%{title}” · was %{from}."
+  es: "“%{title}” · antes: %{from}."
+context.notify.pr_state_from:
+  en: "Was %{from}."
+  es: "Antes: %{from}."
+context.untitled:
+  en: Untitled
+  es: Sin título
+context.status.ready_refreshing:
+  en: "%{tools} ready · refreshing context"
+  es: "%{tools} listo · actualizando el contexto"
+context.status.reordered:
+  en: "Reordered by stack · ⌘Z to undo"
+  es: "Reordenado por stack · ⌘Z para deshacer"
+context.status.installing:
+  en: "Installing %{tool}…"
+  es: "Instalando %{tool}…"
+context.status.installed:
+  en: "Installed %{tool}"
+  es: "%{tool} instalado"
+context.status.refuse_formula:
+  en: "Refusing to install unexpected formula “%{formula}”"
+  es: "No se instala la fórmula inesperada “%{formula}”"
+context.status.no_homebrew:
+  en: "Homebrew is not installed: copy the command or open the docs"
+  es: "Homebrew no está instalado: copia el comando o abre la documentación"
+context.status.install_failed:
+  en: "Install failed: %{error}"
+  es: "La instalación falló: %{error}"
+context.status.brew_failed:
+  en: brew failed
+  es: brew falló
+context.status.finish_in_terminal:
+  en: "Finish “%{command}” in Terminal, then come back"
+  es: "Termina “%{command}” en Terminal y vuelve aquí"
+context.status.copied_run:
+  en: "Copied “%{command}”: run it in a terminal"
+  es: "Copiado “%{command}”: ejecútalo en una terminal"
+context.status.copied:
+  en: "Copied “%{command}”"
+  es: "Copiado “%{command}”"
+context.status.cache_error:
+  en: "Context cache: %{error}"
+  es: "Caché de contexto: %{error}"

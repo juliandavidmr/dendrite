@@ -34,6 +34,14 @@ pub const COPY: &str = "icons/copy.svg";
 pub const ARROW_DOWN: &str = "icons/arrow-down.svg";
 pub const BELL: &str = "icons/bell.svg";
 pub const REFRESH: &str = "icons/refresh.svg";
+pub const EYE_OFF: &str = "icons/eye-off.svg";
+pub const PANEL_RIGHT: &str = "icons/panel-right.svg";
+pub const PICTURE_IN_PICTURE: &str = "icons/picture-in-picture.svg";
+pub const EMBED_BLOCK: &str = "icons/embed-block.svg";
+pub const CHEVRONS_DOWN_UP: &str = "icons/chevrons-down-up.svg";
+pub const CHEVRONS_UP_DOWN: &str = "icons/chevrons-up-down.svg";
+pub const LOCATE: &str = "icons/locate.svg";
+pub const X: &str = "icons/x.svg";
 
 const BELL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></svg>"#;
 const REFRESH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>"#;
@@ -70,6 +78,15 @@ const GRIP_VERTICAL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" vie
 const COPY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>"#;
 const ARROW_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>"#;
 
+const EYE_OFF_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>"#;
+const PANEL_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg>"#;
+const PICTURE_IN_PICTURE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M21 9V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10c0 1.1.9 2 2 2h4"/><rect width="10" height="7" x="12" y="13" rx="2"/></svg>"#;
+const EMBED_BLOCK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 7h10"/><rect width="10" height="6" x="7" y="11" rx="1"/></svg>"#;
+const CHEVRONS_DOWN_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/></svg>"#;
+const CHEVRONS_UP_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></svg>"#;
+const LOCATE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><line x1="2" x2="5" y1="12" y2="12"/><line x1="19" x2="22" y1="12" y2="12"/><line x1="12" x2="12" y1="2" y2="5"/><line x1="12" x2="12" y1="19" y2="22"/><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="3"/></svg>"#;
+const X_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
+
 const ALL_PATHS: &[&str] = &[
     EYE,
     PIN,
@@ -103,6 +120,14 @@ const ALL_PATHS: &[&str] = &[
     ARROW_DOWN,
     BELL,
     REFRESH,
+    EYE_OFF,
+    PANEL_RIGHT,
+    PICTURE_IN_PICTURE,
+    EMBED_BLOCK,
+    CHEVRONS_DOWN_UP,
+    CHEVRONS_UP_DOWN,
+    LOCATE,
+    X,
 ];
 
 pub struct Assets;
@@ -142,6 +167,14 @@ impl AssetSource for Assets {
             ARROW_DOWN => Some(ARROW_DOWN_SVG),
             BELL => Some(BELL_SVG),
             REFRESH => Some(REFRESH_SVG),
+            EYE_OFF => Some(EYE_OFF_SVG),
+            PANEL_RIGHT => Some(PANEL_RIGHT_SVG),
+            PICTURE_IN_PICTURE => Some(PICTURE_IN_PICTURE_SVG),
+            EMBED_BLOCK => Some(EMBED_BLOCK_SVG),
+            CHEVRONS_DOWN_UP => Some(CHEVRONS_DOWN_UP_SVG),
+            CHEVRONS_UP_DOWN => Some(CHEVRONS_UP_DOWN_SVG),
+            LOCATE => Some(LOCATE_SVG),
+            X => Some(X_SVG),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))

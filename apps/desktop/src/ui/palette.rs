@@ -5,6 +5,7 @@ use std::ops::Range;
 use gpui::{Context, Focusable as _, MouseButton, SharedString, Window, div, prelude::*, px};
 use gpui_component::input::{Input, MoveDown, MoveUp};
 use notes_domain::{BlockId, MarkAction, NoteId};
+use notes_i18n::t;
 
 use super::{
     Editor, actions,
@@ -44,29 +45,41 @@ pub(super) enum Command {
     OpenTrash,
 }
 
-pub(super) const COMMANDS: &[(Command, &str, Option<&str>)] = &[
-    (Command::NewNote, "Create new note", Some("new-note")),
-    (Command::NewFolder, "Create new folder", None),
-    (
-        Command::QuickSwitcher,
-        "Quick switcher: open note",
-        Some("quick-switcher"),
-    ),
-    (Command::SearchNotes, "Search all notes", Some("search")),
-    (Command::GoBack, "Navigate back", Some("go-back")),
-    (Command::GoForward, "Navigate forward", Some("go-forward")),
-    (
-        Command::ToggleSidebar,
-        "Toggle sidebar",
-        Some("toggle-sidebar"),
-    ),
-    (Command::ToggleViewsPanel, "Toggle views panel", None),
-    (Command::ToggleTheme, "Toggle light/dark theme", None),
-    (Command::ExportNote, "Export current note as Markdown", None),
-    (Command::MoveNoteToTrash, "Move current note to trash", None),
-    (Command::OpenTrash, "Open trash", None),
-    (Command::OpenSettings, "Open settings", Some("settings")),
+/// Each command's keybinding action (if any). Titles are translated by [`command_label`].
+pub(super) const COMMANDS: &[(Command, Option<&str>)] = &[
+    (Command::NewNote, Some("new-note")),
+    (Command::NewFolder, None),
+    (Command::QuickSwitcher, Some("quick-switcher")),
+    (Command::SearchNotes, Some("search")),
+    (Command::GoBack, Some("go-back")),
+    (Command::GoForward, Some("go-forward")),
+    (Command::ToggleSidebar, Some("toggle-sidebar")),
+    (Command::ToggleViewsPanel, None),
+    (Command::ToggleTheme, None),
+    (Command::ExportNote, None),
+    (Command::MoveNoteToTrash, None),
+    (Command::OpenTrash, None),
+    (Command::OpenSettings, Some("settings")),
 ];
+
+/// The command's title in the current language. Palette search matches on this text.
+pub(super) fn command_label(command: Command) -> String {
+    match command {
+        Command::NewNote => t!("palette.command.new_note"),
+        Command::NewFolder => t!("palette.command.new_folder"),
+        Command::QuickSwitcher => t!("palette.command.quick_switcher"),
+        Command::GoBack => t!("palette.command.go_back"),
+        Command::GoForward => t!("palette.command.go_forward"),
+        Command::ToggleSidebar => t!("palette.command.toggle_sidebar"),
+        Command::ToggleViewsPanel => t!("palette.command.toggle_views_panel"),
+        Command::ToggleTheme => t!("palette.command.toggle_theme"),
+        Command::OpenSettings => t!("palette.command.open_settings"),
+        Command::SearchNotes => t!("palette.command.search_notes"),
+        Command::ExportNote => t!("palette.command.export_note"),
+        Command::MoveNoteToTrash => t!("palette.command.move_note_to_trash"),
+        Command::OpenTrash => t!("palette.command.open_trash"),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PaletteItem {
@@ -107,10 +120,12 @@ pub(super) fn palette_items(
 ) -> Vec<PaletteItem> {
     let query = query.trim();
     match mode {
-        PaletteMode::Commands => rank(query, COMMANDS.iter(), |(_, label, _)| label.to_string())
-            .into_iter()
-            .map(|(command, _, _)| PaletteItem::Command(*command))
-            .collect(),
+        PaletteMode::Commands => rank(query, COMMANDS.iter(), |(command, _)| {
+            command_label(*command)
+        })
+        .into_iter()
+        .map(|(command, _)| PaletteItem::Command(*command))
+        .collect(),
         PaletteMode::Notes | PaletteMode::Link { .. } => {
             let link = matches!(mode, PaletteMode::Link { .. });
             let candidates = notes
@@ -320,9 +335,9 @@ impl Editor {
         let items = self.current_palette_items(cx);
         let selected = palette.selected.min(items.len().saturating_sub(1));
         let placeholder_hint: SharedString = match palette.mode {
-            PaletteMode::Notes => "↵ open   esc dismiss".into(),
-            PaletteMode::Commands => "↵ run   esc dismiss".into(),
-            PaletteMode::Link { .. } => "↵ link   esc dismiss".into(),
+            PaletteMode::Notes => t!("palette.hint_open").into(),
+            PaletteMode::Commands => t!("palette.hint_run").into(),
+            PaletteMode::Link { .. } => t!("palette.hint_link").into(),
         };
         let rows = items
             .into_iter()
@@ -337,14 +352,15 @@ impl Editor {
                             None,
                         ),
                         PaletteItem::CreateNote(title) => {
-                            (format!("Create “{title}”").into(), None, None)
+                            (t!("palette.create_note", title = title).into(), None, None)
                         }
-                        PaletteItem::LinkUrl(url) => (format!("Link to {url}").into(), None, None),
+                        PaletteItem::LinkUrl(url) => {
+                            (t!("palette.link_to", url = url).into(), None, None)
+                        }
                         PaletteItem::Command(command) => {
-                            let (_, label, key) =
-                                COMMANDS.iter().find(|(c, _, _)| c == command).copied()?;
+                            let (_, key) = COMMANDS.iter().find(|(c, _)| c == command).copied()?;
                             (
-                                label.into(),
+                                command_label(*command).into(),
                                 None,
                                 key.and_then(actions::key_for).map(actions::shortcut_hint),
                             )
@@ -472,7 +488,7 @@ impl Editor {
                                             .py_3()
                                             .text_size(px(13.))
                                             .text_color(theme::ink_muted())
-                                            .child("No matches"),
+                                            .child(t!("palette.no_matches")),
                                     )
                                 }),
                         )

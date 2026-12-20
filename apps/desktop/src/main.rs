@@ -158,6 +158,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         notes_ai::set_cli_search_path(notes_context::SystemExec::discover().search_path());
     });
 
+    // The saved preference (restored with the layout) may switch it again before first paint.
+    notes_i18n::set_preference(notes_i18n::LanguagePreference::System);
+
     Application::new()
         .with_assets(ui::icons::Assets)
         .run(move |cx| {

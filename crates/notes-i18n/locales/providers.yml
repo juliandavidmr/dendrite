@@ -1,0 +1,155 @@
+_version: 2
+# Default AI provider: sidebar model picker, first-run setup and the "connect a provider" guide.
+providers.ai_ready:
+  en: "AI ready: %{model} via %{provider}"
+  es: "IA lista: %{model} mediante %{provider}"
+providers.nothing_found:
+  en: "Nothing found yet. Finish the steps, then check again."
+  es: "Aún no encontramos nada. Termina los pasos y vuelve a comprobar."
+providers.default_model:
+  en: "Default model: %{model} via %{provider}"
+  es: "Modelo predeterminado: %{model} mediante %{provider}"
+providers.terminal_opened:
+  en: "Opened Terminal. Come back here when it finishes."
+  es: "Terminal abierta. Vuelve aquí cuando termine."
+providers.copied_command:
+  en: "Copied “%{command}”: run it in a terminal"
+  es: "Copiado “%{command}”: ejecútalo en una terminal"
+providers.not_installed:
+  en: "Not installed"
+  es: "No instalado"
+providers.no_key:
+  en: "No key"
+  es: "Sin clave"
+providers.setup:
+  en: "Setup"
+  es: "Configurar"
+providers.settings:
+  en: "Settings"
+  es: "Ajustes"
+providers.open_settings:
+  en: "Open Settings"
+  es: "Abrir ajustes"
+providers.reasoning_hint:
+  en: "Reasoning and per-task routes are in Settings."
+  es: "El razonamiento y las rutas por tarea están en Ajustes."
+providers.looking_for_tools:
+  en: "Looking for installed tools…"
+  es: "Buscando herramientas instaladas…"
+providers.cli_not_installed:
+  en: "%{name} isn't on this computer yet. Setup takes about two minutes."
+  es: "%{name} aún no está en este equipo. La configuración tarda unos dos minutos."
+providers.show_me_how:
+  en: "Show me how"
+  es: "Muéstrame cómo"
+providers.install_then_check:
+  en: "Install `%{binary}`, then check again."
+  es: "Instala `%{binary}` y luego vuelve a comprobar."
+providers.ollama_private:
+  en: "Ollama runs models privately on this computer, for free."
+  es: "Ollama ejecuta modelos de forma privada en este equipo, gratis."
+providers.set_key_env:
+  en: "Set %{variable} where Dendrite can read it, then restart Dendrite."
+  es: "Define la variable %{variable} donde Dendrite pueda leerla y luego reinicia Dendrite."
+providers.needs_endpoint:
+  en: "Needs an endpoint and a model. Add them in Settings."
+  es: "Necesita un endpoint y un modelo. Añádelos en Ajustes."
+providers.check_again:
+  en: "Check again"
+  es: "Volver a comprobar"
+providers.cli_default:
+  en: "CLI default"
+  es: "Predeterminado de la CLI"
+providers.cheapest:
+  en: "cheapest"
+  es: "más barato"
+providers.connect_provider:
+  en: "Connect an AI provider"
+  es: "Conecta un proveedor de IA"
+providers.nudge_detail:
+  en: "Dendrite works better with one. Two minutes to set up."
+  es: "Dendrite funciona mejor con uno. Dos minutos para configurarlo."
+providers.not_now:
+  en: "Not now"
+  es: "Ahora no"
+providers.guide_intro:
+  en: "Dendrite uses AI to turn notes into views and suggestions. Pick what fits you."
+  es: "Dendrite usa IA para convertir tus notas en vistas y sugerencias. Elige lo que mejor te quede."
+providers.tab_plan:
+  en: "Claude or ChatGPT plan"
+  es: "Plan de Claude o ChatGPT"
+providers.tab_local_mac:
+  en: "Free, on this Mac"
+  es: "Gratis, en este Mac"
+providers.tab_local_pc:
+  en: "Free, on this PC"
+  es: "Gratis, en este PC"
+providers.tab_api_key:
+  en: "API key"
+  es: "Clave de API"
+providers.guide_footer:
+  en: "Done? Dendrite picks the cheapest current model for you."
+  es: "¿Listo? Dendrite elige por ti el modelo actual más barato."
+providers.checking:
+  en: "Checking…"
+  es: "Comprobando…"
+providers.i_pay_for:
+  en: "I pay for"
+  es: "Pago por"
+providers.install_helper:
+  en: "Install the helper"
+  es: "Instala el asistente"
+providers.install_codex_detail:
+  en: "Opens Terminal and installs Codex. Needs Node.js from nodejs.org."
+  es: "Abre Terminal e instala Codex. Necesita Node.js de nodejs.org."
+providers.install_detail:
+  en: "Opens Terminal and runs the official installer."
+  es: "Abre Terminal y ejecuta el instalador oficial."
+providers.installed:
+  en: "Installed"
+  es: "Instalado"
+providers.install_in_terminal:
+  en: "Install in Terminal"
+  es: "Instalar en Terminal"
+providers.sign_in_plan:
+  en: "Sign in with your plan"
+  es: "Inicia sesión con tu plan"
+providers.login_detail:
+  en: "Your browser opens to log in. No API key needed."
+  es: "Se abrirá tu navegador para iniciar sesión. No necesitas clave de API."
+providers.sign_in:
+  en: "Sign in"
+  es: "Iniciar sesión"
+providers.copied:
+  en: "Copied"
+  es: "Copiado"
+providers.download_ollama:
+  en: "Download Ollama"
+  es: "Descarga Ollama"
+providers.ollama_download_detail:
+  en: "A free app that runs AI models privately, without an account."
+  es: "Una app gratuita que ejecuta modelos de IA de forma privada, sin cuenta."
+providers.open_download_page:
+  en: "Open download page"
+  es: "Abrir página de descarga"
+providers.get_model:
+  en: "Get a model"
+  es: "Descarga un modelo"
+providers.model_size:
+  en: "About 5 GB, downloaded once."
+  es: "Unos 5 GB, se descargan una sola vez."
+providers.run_in_terminal:
+  en: "Run in Terminal"
+  es: "Ejecutar en Terminal"
+providers.expose_key:
+  en: "Expose your key"
+  es: "Expón tu clave"
+providers.expose_key_detail:
+  en: "Dendrite reads it from the environment and never stores it. OPENAI_API_KEY and GEMINI_API_KEY work too."
+  es: "Dendrite la lee del entorno y nunca la guarda. OPENAI_API_KEY y GEMINI_API_KEY también funcionan."
+providers.restart_dendrite:
+  en: "Restart Dendrite"
+  es: "Reinicia Dendrite"
+providers.restart_detail:
+  en: "Keys are read at launch. Custom endpoints go in Settings."
+  es: "Las claves se leen al iniciar. Los endpoints personalizados van en Ajustes."

@@ -1,0 +1,32 @@
+_version: 2
+# Shared words reused across screens. Area files (settings.yml, sidebar.yml, …) hold the rest.
+common.cancel:
+  en: Cancel
+  es: Cancelar
+common.save:
+  en: Save
+  es: Guardar
+common.close:
+  en: Close
+  es: Cerrar
+common.delete:
+  en: Delete
+  es: Eliminar
+common.copy:
+  en: Copy
+  es: Copiar
+language.title:
+  en: Language
+  es: Idioma
+language.description:
+  en: Language for menus and messages. System follows your OS setting.
+  es: Idioma de menús y mensajes. Sistema sigue la configuración del sistema operativo.
+language.system:
+  en: System
+  es: Sistema
+language.en:
+  en: English
+  es: English
+language.es:
+  en: Español
+  es: Español

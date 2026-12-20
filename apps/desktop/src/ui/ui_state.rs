@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use gpui::Window;
 use notes_domain::{FolderId, NoteId};
+use notes_i18n::{LanguagePreference, t};
 use serde_json::{Value, json};
 
 use super::{Editor, theme};
@@ -19,6 +20,7 @@ pub(super) struct UiState {
     pub expanded_folders: Vec<FolderId>,
     pub expanded_notes: Vec<NoteId>,
     pub theme: theme::ThemePreference,
+    pub language: LanguagePreference,
 }
 
 impl Default for UiState {
@@ -30,6 +32,7 @@ impl Default for UiState {
             expanded_folders: Vec::new(),
             expanded_notes: Vec::new(),
             theme: theme::ThemePreference::System,
+            language: LanguagePreference::System,
         }
     }
 }
@@ -49,6 +52,7 @@ impl UiState {
             "expanded_folders": self.expanded_folders.iter().map(|id| id.0.to_string()).collect::<Vec<_>>(),
             "expanded_notes": self.expanded_notes.iter().map(|id| id.0.to_string()).collect::<Vec<_>>(),
             "theme": self.theme.as_str(),
+            "language": self.language.as_str(),
         })
         .to_string()
     }
@@ -86,6 +90,11 @@ impl UiState {
                 .and_then(Value::as_str)
                 .map(theme::ThemePreference::parse)
                 .unwrap_or(defaults.theme),
+            language: value
+                .get("language")
+                .and_then(Value::as_str)
+                .map(LanguagePreference::parse)
+                .unwrap_or(defaults.language),
         }
     }
 }
@@ -99,6 +108,7 @@ impl Editor {
             expanded_folders: self.expanded_folders.iter().copied().collect(),
             expanded_notes: self.expanded_notes.iter().copied().collect(),
             theme: theme::preference(),
+            language: notes_i18n::preference(),
         }
     }
 
@@ -106,8 +116,10 @@ impl Editor {
     pub(super) fn persist_ui_state(&mut self) {
         let json = self.current_ui_state().to_json();
         if let Err(error) = self.state.save_ui_setting(UI_STATE_KEY, &json) {
-            self.status
-                .set_error(format!("Could not save layout: {error}"));
+            self.status.set_error(t!(
+                "layout.save_failed",
+                error = super::error_text::localize(&*error)
+            ));
         }
     }
 
@@ -131,6 +143,7 @@ impl Editor {
             .filter(|id| self.state.note_exists(*id))
             .collect();
         theme::set_preference(saved.theme);
+        notes_i18n::set_preference(saved.language);
         if let Some(id) = saved.last_note
             && self.state.note.as_ref().map(|note| note.id) != Some(id)
             && self.state.note_exists(id)
@@ -160,6 +173,21 @@ impl Editor {
         window.refresh();
         cx.notify();
     }
+
+    /// Switches the interface language; texts are looked up at render, so a refresh is enough.
+    pub(super) fn set_language(
+        &mut self,
+        preference: LanguagePreference,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        notes_i18n::set_preference(preference);
+        self.persist_ui_state();
+        cx.set_menus(super::actions::menus());
+        window.refresh();
+        cx.refresh_windows();
+        cx.notify();
+    }
 }
 
 #[cfg(test)]
@@ -175,6 +203,7 @@ mod tests {
             expanded_folders: vec![FolderId::from_u128(1)],
             expanded_notes: vec![NoteId::from_u128(2)],
             theme: theme::ThemePreference::Dark,
+            language: LanguagePreference::Fixed(notes_i18n::Language::Es),
         };
         assert_eq!(UiState::from_json(&state.to_json()), state);
         assert_eq!(UiState::from_json("not json"), UiState::default());

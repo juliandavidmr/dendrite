@@ -3758,6 +3758,7 @@ dependencies = [
  "notes-domain",
  "notes-eval",
  "notes-graph",
+ "notes-i18n",
  "notes-runner",
  "notes-storage",
  "notes-sync",
@@ -3786,6 +3787,15 @@ name = "notes-graph"
 version = "0.0.2"
 dependencies = [
  "notes-domain",
+]
+
+[[package]]
+name = "notes-i18n"
+version = "0.0.2"
+dependencies = [
+ "rust-i18n",
+ "serde_yaml",
+ "sys-locale",
 ]
 
 [[package]]

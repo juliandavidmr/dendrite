@@ -1,0 +1,155 @@
+_version: 2
+# Desktop app shell: native menus, editor placeholders, tooltips, status messages and the empty state.
+app.menu.settings:
+  en: "Settings…"
+  es: "Ajustes…"
+app.menu.quit:
+  en: "Quit Dendrite"
+  es: "Salir de Dendrite"
+app.menu.file:
+  en: "File"
+  es: "Archivo"
+app.menu.new_note:
+  en: "New Note"
+  es: "Nueva nota"
+app.menu.new_folder:
+  en: "New Folder"
+  es: "Nueva carpeta"
+app.menu.quick_open:
+  en: "Quick Open…"
+  es: "Abrir rápido…"
+app.menu.search_notes:
+  en: "Search Notes"
+  es: "Buscar notas"
+app.menu.export_note:
+  en: "Export Note as Markdown…"
+  es: "Exportar nota como Markdown…"
+app.menu.move_to_trash:
+  en: "Move Note to Trash"
+  es: "Mover nota a la papelera"
+app.menu.open_trash:
+  en: "Open Trash"
+  es: "Abrir papelera"
+app.menu.edit:
+  en: "Edit"
+  es: "Editar"
+app.menu.undo:
+  en: "Undo"
+  es: "Deshacer"
+app.menu.redo:
+  en: "Redo"
+  es: "Rehacer"
+app.menu.cut:
+  en: "Cut"
+  es: "Cortar"
+app.menu.paste:
+  en: "Paste"
+  es: "Pegar"
+app.menu.select_all:
+  en: "Select All"
+  es: "Seleccionar todo"
+app.menu.add_link:
+  en: "Add Link…"
+  es: "Añadir enlace…"
+app.menu.view:
+  en: "View"
+  es: "Ver"
+app.menu.command_palette:
+  en: "Command Palette…"
+  es: "Paleta de comandos…"
+app.menu.toggle_sidebar:
+  en: "Toggle Sidebar"
+  es: "Mostrar u ocultar barra lateral"
+app.menu.toggle_views_panel:
+  en: "Toggle Views Panel"
+  es: "Mostrar u ocultar panel de vistas"
+app.menu.toggle_theme:
+  en: "Toggle Light/Dark Theme"
+  es: "Cambiar tema claro/oscuro"
+app.menu.back:
+  en: "Back"
+  es: "Atrás"
+app.menu.forward:
+  en: "Forward"
+  es: "Adelante"
+app.placeholder.editor:
+  en: "Start writing… Type @ to link a note."
+  es: "Empieza a escribir… Escribe @ para enlazar una nota."
+app.placeholder.search:
+  en: "Search notes"
+  es: "Buscar notas"
+app.placeholder.folder_name:
+  en: "Folder name"
+  es: "Nombre de la carpeta"
+app.placeholder.ask_view:
+  en: "Ask Dendrite to create a view…"
+  es: "Pide a Dendrite que cree una vista…"
+app.placeholder.refine_view:
+  en: "Refine this view…"
+  es: "Ajusta esta vista…"
+app.placeholder.palette:
+  en: "Search notes or type a command…"
+  es: "Busca notas o escribe un comando…"
+app.ai_error:
+  en: "AI: %{error}"
+  es: "IA: %{error}"
+app.no_more_suggestions:
+  en: "No additional suggestions"
+  es: "No hay más sugerencias"
+app.view_failed:
+  en: "Could not generate the view: %{error}"
+  es: "No se pudo generar la vista: %{error}"
+app.applied_to_note:
+  en: "Applied to note"
+  es: "Aplicado a la nota"
+app.export_default_name:
+  en: "Note.md"
+  es: "Nota.md"
+app.exported_markdown:
+  en: "Exported Markdown"
+  es: "Markdown exportado"
+app.export_picker_closed:
+  en: "Export picker closed"
+  es: "Se cerró el selector de exportación"
+app.dependency_cycle:
+  en: "Dependency cycle: %{labels}"
+  es: "Ciclo de dependencias: %{labels}"
+app.moved_to_trash:
+  en: "Moved to trash"
+  es: "Movida a la papelera"
+app.generating_view_tooltip:
+  en: "Generating view… Click to cancel"
+  es: "Generando vista… Haz clic para cancelar"
+app.analyzing_note_tooltip:
+  en: "Analyzing note… Click to cancel"
+  es: "Analizando nota… Haz clic para cancelar"
+app.updating:
+  en: "Updating…"
+  es: "Actualizando…"
+app.show_sidebar:
+  en: "Show sidebar"
+  es: "Mostrar barra lateral"
+app.settings:
+  en: "Settings"
+  es: "Ajustes"
+app.ask_views:
+  en: "Ask Dendrite & views"
+  es: "Pregunta a Dendrite y a las vistas"
+app.note_actions:
+  en: "Note actions"
+  es: "Acciones de la nota"
+app.dismiss:
+  en: "Dismiss"
+  es: "Descartar"
+app.empty.tagline:
+  en: "Write plain notes that compute and project live views."
+  es: "Escribe notas sencillas que calculan y proyectan vistas en vivo."
+app.empty.new_note:
+  en: "+ New note"
+  es: "+ Nueva nota"
+app.empty.try_example:
+  en: "Try an interactive note"
+  es: "Prueba una nota interactiva"
+app.empty.new_folder:
+  en: "New folder"
+  es: "Nueva carpeta"

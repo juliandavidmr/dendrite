@@ -1,0 +1,66 @@
+_version: 2
+# Messages from the app state (errors shown in the UI) and the status and layout messages
+# the editor shows for images, theme and saved layout.
+state.no_note_selected:
+  en: "No note selected"
+  es: "Ninguna nota seleccionada"
+state.code_block_changed:
+  en: "This code block changed; review it before running"
+  es: "Este bloque de código cambió; revísalo antes de ejecutarlo"
+state.note_missing:
+  en: "Note no longer exists"
+  es: "La nota ya no existe"
+state.no_active_view:
+  en: "No active Derived View"
+  es: "No hay ninguna vista derivada activa"
+state.pinned_view_missing:
+  en: "Pinned view no longer exists"
+  es: "La vista fijada ya no existe"
+state.view_spec_invalid:
+  en: "The View Spec must name this note and have a label"
+  es: "La View Spec debe nombrar esta nota y tener una etiqueta"
+state.view_id_changed:
+  en: "The view ID and source note cannot change"
+  es: "El ID de la vista y la nota de origen no pueden cambiar"
+state.view_refs_invalid:
+  en: "Referenced notes must exist and be distinct from the source note"
+  es: "Las notas referenciadas deben existir y ser distintas de la nota de origen"
+state.view_no_results:
+  en: "This view has no results to apply"
+  es: "Esta vista no tiene resultados que aplicar"
+state.export_path_md:
+  en: "The export path must end in .md"
+  es: "La ruta de exportación debe terminar en .md"
+state.raw_api_key:
+  en: "Use an environment variable instead of storing a raw API key"
+  es: "Usa una variable de entorno en lugar de guardar la clave de API en texto plano"
+state.sync_too_large:
+  en: "Encrypted sync bundle exceeds the 16 MiB file limit"
+  es: "El paquete de sincronización cifrado supera el límite de 16 MiB"
+state.updating:
+  en: "Updating…"
+  es: "Actualizando…"
+state.provider_overrides_ignored:
+  en: "Provider overrides ignored: %{error}"
+  es: "Se ignoraron los ajustes de proveedor: %{error}"
+image.files_skipped:
+  en: "%{count} file(s) skipped: %{error}"
+  es: "%{count} archivo(s) omitido(s): %{error}"
+image.insert_prompt:
+  en: "Insert Image"
+  es: "Insertar imagen"
+image.reset_size:
+  en: "Image reset to its natural size"
+  es: "Imagen restablecida a su tamaño original"
+image.unavailable:
+  en: "Image not available on this device"
+  es: "Imagen no disponible en este dispositivo"
+image.unavailable_alt:
+  en: "Image not available on this device: %{alt}"
+  es: "Imagen no disponible en este dispositivo: %{alt}"
+image.resize_tooltip:
+  en: "Drag to resize · double-click for natural size"
+  es: "Arrastra para cambiar el tamaño · doble clic para el tamaño original"
+layout.save_failed:
+  en: "Could not save layout: %{error}"
+  es: "No se pudo guardar el diseño: %{error}"

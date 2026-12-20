@@ -16,22 +16,53 @@ use notes_ai::{
 };
 use notes_context::{Exec, SystemExec};
 use notes_domain::{AiRoutingConfig, CloudProviderKind, DesktopCli, ProviderConfig, TaskCategory};
+use notes_i18n::{Language, LanguagePreference, t};
 
 use super::{Editor, InputEntity, field, report, theme};
 
-type Dropdown = SelectState<SearchableVec<SharedString>>;
+type ModelDropdown = SelectState<SearchableVec<ModelItem>>;
+type EffortDropdown = SelectState<SearchableVec<EffortItem>>;
 type ProviderDropdown = SelectState<SearchableVec<ProviderItem>>;
+
+/// Why the current route form can't be saved yet. Stored as a variant, not text, so the
+/// message is translated when it is rendered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RouteHint {
+    CloudFieldsMissing,
+    OllamaFieldsMissing,
+}
+
+impl RouteHint {
+    fn label(self) -> String {
+        match self {
+            Self::CloudFieldsMissing => t!("settings.routing.hint_cloud"),
+            Self::OllamaFieldsMissing => t!("settings.routing.hint_ollama"),
+        }
+    }
+}
 
 const CUSTOM_MODEL: &str = "Custom model…";
 
-const TASKS: [(Option<TaskCategory>, &str); 6] = [
-    (None, "Default"),
-    (Some(TaskCategory::Suggestion), "Suggestions"),
-    (Some(TaskCategory::ViewCompilation), "Compilation"),
-    (Some(TaskCategory::DriftRecompilation), "Drift"),
-    (Some(TaskCategory::ViewRefinement), "Refinement"),
-    (Some(TaskCategory::NoteDisambiguation), "Disambiguation"),
+const TASKS: [Option<TaskCategory>; 6] = [
+    None,
+    Some(TaskCategory::Suggestion),
+    Some(TaskCategory::ViewCompilation),
+    Some(TaskCategory::DriftRecompilation),
+    Some(TaskCategory::ViewRefinement),
+    Some(TaskCategory::NoteDisambiguation),
 ];
+
+/// Translated name of a task chip. Looked up at render time, never cached.
+fn task_label(task: Option<TaskCategory>) -> String {
+    match task {
+        None => t!("settings.task.default"),
+        Some(TaskCategory::Suggestion) => t!("settings.task.suggestions"),
+        Some(TaskCategory::ViewCompilation) => t!("settings.task.compilation"),
+        Some(TaskCategory::DriftRecompilation) => t!("settings.task.drift"),
+        Some(TaskCategory::ViewRefinement) => t!("settings.task.refinement"),
+        Some(TaskCategory::NoteDisambiguation) => t!("settings.task.disambiguation"),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Kind {
@@ -81,15 +112,21 @@ enum CliAvailability {
 /// muted and are rejected on confirm (this gpui-component has no per-item disable).
 #[derive(Clone)]
 struct ProviderItem {
-    label: SharedString,
+    kind: Kind,
+    /// Stable identifier (the `PROVIDERS` name); the translated label is computed on demand.
+    value: SharedString,
     availability: Option<CliAvailability>,
 }
 
 impl ProviderItem {
+    fn label(&self) -> String {
+        provider_label(self.kind)
+    }
+
     fn tag(&self) -> Option<AnyElement> {
         let (text, installed) = match self.availability? {
-            CliAvailability::Installed => ("Installed", true),
-            CliAvailability::Missing => ("Not installed", false),
+            CliAvailability::Installed => (t!("settings.provider.installed"), true),
+            CliAvailability::Missing => (t!("settings.provider.not_installed"), false),
             CliAvailability::Checking => return None,
         };
         Some(
@@ -124,7 +161,7 @@ impl ProviderItem {
             .items_center()
             .justify_between()
             .gap_2()
-            .child(div().min_w_0().truncate().child(self.label.clone()))
+            .child(div().min_w_0().truncate().child(self.label()))
             .children(self.tag())
             .into_any_element()
     }
@@ -134,10 +171,15 @@ impl SelectItem for ProviderItem {
     type Value = SharedString;
 
     fn title(&self) -> SharedString {
+        let label = self.label();
         match self.availability {
-            Some(CliAvailability::Installed) => format!("{} (installed)", self.label).into(),
-            Some(CliAvailability::Missing) => format!("{} (not installed)", self.label).into(),
-            _ => self.label.clone(),
+            Some(CliAvailability::Installed) => {
+                t!("settings.provider.installed_suffix", provider = label).into()
+            }
+            Some(CliAvailability::Missing) => {
+                t!("settings.provider.missing_suffix", provider = label).into()
+            }
+            _ => label.into(),
         }
     }
 
@@ -150,19 +192,20 @@ impl SelectItem for ProviderItem {
     }
 
     fn value(&self) -> &SharedString {
-        &self.label
+        &self.value
     }
 
     fn matches(&self, query: &str) -> bool {
-        self.label.to_lowercase().contains(&query.to_lowercase())
+        self.label().to_lowercase().contains(&query.to_lowercase())
     }
 }
 
 fn provider_items(installed: Option<&[DesktopCli]>) -> Vec<ProviderItem> {
     PROVIDERS
         .iter()
-        .map(|(kind, label)| ProviderItem {
-            label: SharedString::from(*label),
+        .map(|(kind, id)| ProviderItem {
+            kind: *kind,
+            value: SharedString::from(*id),
             availability: match kind {
                 Kind::Cli(cli) => Some(match installed {
                     None => CliAvailability::Checking,
@@ -183,6 +226,8 @@ pub(super) enum ReasoningEffort {
     High,
 }
 
+/// Effort levels with their stable identifiers (the dropdown value); labels are translated
+/// at render time through [`ReasoningEffort::menu_label`].
 const REASONING_EFFORTS: [(ReasoningEffort, &str); 4] = [
     (ReasoningEffort::Default, "Default"),
     (ReasoningEffort::Low, "Low (fastest)"),
@@ -190,13 +235,62 @@ const REASONING_EFFORTS: [(ReasoningEffort, &str); 4] = [
     (ReasoningEffort::High, "High"),
 ];
 
+/// Dropdown row for a reasoning effort level.
+#[derive(Clone)]
+struct EffortItem {
+    effort: ReasoningEffort,
+    value: SharedString,
+}
+
+impl SelectItem for EffortItem {
+    type Value = SharedString;
+
+    fn title(&self) -> SharedString {
+        self.effort.menu_label().into()
+    }
+
+    fn value(&self) -> &SharedString {
+        &self.value
+    }
+}
+
+/// Dropdown row for a model. The custom-model sentinel is shown translated; every other
+/// value is a model identifier and is shown as-is.
+#[derive(Clone)]
+struct ModelItem(SharedString);
+
+impl SelectItem for ModelItem {
+    type Value = SharedString;
+
+    fn title(&self) -> SharedString {
+        if self.0.as_ref() == CUSTOM_MODEL {
+            t!("settings.model.custom").into()
+        } else {
+            self.0.clone()
+        }
+    }
+
+    fn value(&self) -> &SharedString {
+        &self.0
+    }
+}
+
 impl ReasoningEffort {
-    fn short_label(self) -> &'static str {
+    /// Compact name used in the routing status line ("Reasoning High").
+    fn short_label(self) -> String {
         match self {
-            Self::Default => "Default",
-            Self::Low => "Low",
-            Self::Medium => "Medium",
-            Self::High => "High",
+            Self::Default => t!("settings.effort.default"),
+            Self::Low => t!("settings.effort.low"),
+            Self::Medium => t!("settings.effort.medium"),
+            Self::High => t!("settings.effort.high"),
+        }
+    }
+
+    /// Name shown in the reasoning-effort dropdown.
+    fn menu_label(self) -> String {
+        match self {
+            Self::Low => t!("settings.effort.low_fastest"),
+            other => other.short_label(),
         }
     }
 
@@ -389,7 +483,7 @@ fn fast_mode_status_text(
         return None;
     }
     if !fast_mode_enabled {
-        return Some("Fast mode is off in settings — uses standard speed.".into());
+        return Some(t!("settings.fast_mode.off"));
     }
     let support = match kind {
         Kind::Fallback => return None,
@@ -406,9 +500,11 @@ fn fast_mode_status_text(
     };
     Some(match support {
         FastModeSupport::Supported(mechanism) => {
-            format!("Fast mode active: {}.", mechanism.label())
+            t!("settings.fast_mode.active", mechanism = mechanism.label())
         }
-        FastModeSupport::Unsupported(reason) => format!("Fast mode not applied: {reason}."),
+        FastModeSupport::Unsupported(reason) => {
+            t!("settings.fast_mode.not_applied", reason = reason)
+        }
     })
 }
 
@@ -420,13 +516,13 @@ pub(super) fn routing_status_text(config: &AiRoutingConfig) -> String {
         .as_ref()
         .or_else(|| config.routes.values().next());
     let Some(provider) = provider else {
-        return "— · Fallback · Reasoning Default".into();
+        return t!("settings.routing.status_none");
     };
-    format!(
-        "{} · {} · Reasoning {}",
-        provider_model(provider),
-        provider_label(provider_kind(provider)),
-        provider_reasoning(provider).short_label(),
+    t!(
+        "settings.routing.status",
+        model = provider_model(provider),
+        tool = provider_label(provider_kind(provider)),
+        effort = provider_reasoning(provider).short_label(),
     )
 }
 
@@ -438,11 +534,21 @@ pub(super) fn provider_kind(config: &ProviderConfig) -> Kind {
     }
 }
 
-pub(super) fn provider_label(kind: Kind) -> &'static str {
-    PROVIDERS
-        .iter()
-        .find(|(candidate, _)| *candidate == kind)
-        .map_or("Fallback", |(_, label)| *label)
+/// Display name of a provider. Brand and CLI names stay as-is; generic words are translated.
+pub(super) fn provider_label(kind: Kind) -> String {
+    match kind {
+        Kind::Fallback => t!("settings.provider.fallback"),
+        Kind::Cloud(CloudProviderKind::OpenAiCompatible) => t!("settings.provider.compatible"),
+        Kind::Cloud(CloudProviderKind::OpenAi) => "OpenAI".into(),
+        Kind::Cloud(CloudProviderKind::Anthropic) => "Anthropic".into(),
+        Kind::Cloud(CloudProviderKind::Gemini) => "Gemini".into(),
+        Kind::Ollama => "Ollama".into(),
+        Kind::Cli(DesktopCli::Agy) => "AGY CLI".into(),
+        Kind::Cli(DesktopCli::Claude) => "Claude CLI".into(),
+        Kind::Cli(DesktopCli::Codex) => "Codex CLI".into(),
+        Kind::Cli(DesktopCli::Grok) => "Grok CLI".into(),
+        Kind::Cli(DesktopCli::OpenCode) => "OpenCode CLI".into(),
+    }
 }
 
 pub(super) fn provider_model(config: &ProviderConfig) -> String {
@@ -515,10 +621,10 @@ pub(super) struct Settings {
     pub(super) cloud_keys: Vec<CloudProviderKind>,
     cli_detect_job: Option<Task<()>>,
     /// Why the current form can't be saved yet (shown inline instead of a toast).
-    route_hint: Option<&'static str>,
+    route_hint: Option<RouteHint>,
     provider_select: Entity<ProviderDropdown>,
-    model_select: Entity<Dropdown>,
-    effort_select: Entity<Dropdown>,
+    model_select: Entity<ModelDropdown>,
+    effort_select: Entity<EffortDropdown>,
     endpoint: InputEntity,
     model: InputEntity,
     key: InputEntity,
@@ -540,7 +646,10 @@ impl Settings {
             cx.new(|cx| SelectState::new(SearchableVec::new(Vec::new()), None, window, cx));
         let effort_items = REASONING_EFFORTS
             .iter()
-            .map(|(_, label)| SharedString::from(*label))
+            .map(|(effort, id)| EffortItem {
+                effort: *effort,
+                value: SharedString::from(*id),
+            })
             .collect::<Vec<_>>();
         let effort_select = cx.new(|cx| {
             SelectState::new(
@@ -551,10 +660,10 @@ impl Settings {
             )
         });
 
-        let endpoint = field("Provider endpoint URL", window, cx);
-        let model = field("Enter custom model name", window, cx);
+        let endpoint = field(t!("settings.endpoint.placeholder"), window, cx);
+        let model = field(t!("settings.model.placeholder"), window, cx);
 
-        let key = field("API key environment variable", window, cx);
+        let key = field(t!("settings.api_key_env.label"), window, cx);
         // Text fields save when the user leaves them or presses Enter, so a
         // half-typed endpoint never overwrites a working route.
         let autosave_on_commit = |this: &mut Editor,
@@ -578,10 +687,10 @@ impl Settings {
                 &provider_select,
                 window,
                 |this, _, event: &SelectEvent<SearchableVec<ProviderItem>>, window, cx| {
-                    if let SelectEvent::Confirm(Some(label)) = event
+                    if let SelectEvent::Confirm(Some(value)) = event
                         && let Some((kind, _)) = PROVIDERS
                             .iter()
-                            .find(|(_, candidate)| *candidate == label.as_ref())
+                            .find(|(_, candidate)| *candidate == value.as_ref())
                         && *kind != this.settings.provider
                     {
                         if let Kind::Cli(cli) = kind
@@ -592,9 +701,10 @@ impl Settings {
                                 .is_some_and(|found| !found.contains(cli))
                         {
                             this.reselect_current_provider(window, cx);
-                            this.status.set_info(format!(
-                                "{label} is not installed. Install `{}` and reopen settings.",
-                                cli_binary(*cli)
+                            this.status.set_info(t!(
+                                "settings.provider.not_installed_message",
+                                provider = provider_label(*kind),
+                                binary = cli_binary(*cli)
                             ));
                             cx.notify();
                             return;
@@ -607,7 +717,7 @@ impl Settings {
             cx.subscribe_in(
                 &effort_select,
                 window,
-                |this, _, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+                |this, _, event: &SelectEvent<SearchableVec<EffortItem>>, window, cx| {
                     if let SelectEvent::Confirm(Some(_)) = event {
                         this.autosave_route(window, cx);
                     }
@@ -616,7 +726,7 @@ impl Settings {
             cx.subscribe_in(
                 &model_select,
                 window,
-                |this, _, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+                |this, _, event: &SelectEvent<SearchableVec<ModelItem>>, window, cx| {
                     if let SelectEvent::Confirm(Some(selected)) = event {
                         if selected.as_ref() == CUSTOM_MODEL {
                             if !this.settings.custom_model {
@@ -652,7 +762,7 @@ impl Settings {
             model,
             sync_key: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Shared sync key (64 hex digits)")
+                    .placeholder(t!("settings.sync.key_placeholder"))
                     .masked(true)
             }),
             key,
@@ -833,6 +943,7 @@ impl Editor {
 
         self.settings.custom_model = custom_model;
         self.settings.model_select.update(cx, |select, cx| {
+            let items: Vec<ModelItem> = items.into_iter().map(ModelItem).collect();
             select.set_items(SearchableVec::new(items), window, cx);
             select.set_selected_index(selected_index, window, cx);
         });
@@ -932,6 +1043,18 @@ impl Editor {
         self.settings.provider = kind;
         self.settings.enabled = enabled;
         self.settings.route_hint = None;
+        // Placeholders are set at construction; refresh them so they follow the language.
+        let placeholders = [
+            (&self.settings.endpoint, t!("settings.endpoint.placeholder")),
+            (&self.settings.model, t!("settings.model.placeholder")),
+            (&self.settings.key, t!("settings.api_key_env.label")),
+            (&self.settings.sync_key, t!("settings.sync.key_placeholder")),
+        ];
+        for (input, placeholder) in placeholders {
+            input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx)
+            });
+        }
         let provider_index = PROVIDERS
             .iter()
             .position(|(candidate, _)| *candidate == kind)
@@ -1013,15 +1136,12 @@ impl Editor {
                 extra_args: self.selected_effort(cx).to_extra_args(cli),
             }),
             Kind::Cloud(_) => {
-                self.settings.route_hint = Some(
-                    "Not saved yet: enter an https:// endpoint, a model, and an API key environment variable.",
-                );
+                self.settings.route_hint = Some(RouteHint::CloudFieldsMissing);
                 cx.notify();
                 return;
             }
             Kind::Ollama => {
-                self.settings.route_hint =
-                    Some("Not saved yet: enter an http(s):// endpoint and a model.");
+                self.settings.route_hint = Some(RouteHint::OllamaFieldsMissing);
                 cx.notify();
                 return;
             }
@@ -1045,7 +1165,7 @@ impl Editor {
         if report(
             &mut self.status,
             self.state.save_settings(config),
-            "Routing saved",
+            t!("settings.routing.saved"),
         )
         .is_some()
         {
@@ -1063,8 +1183,7 @@ impl Editor {
         let mut key = [0; 32];
         let text = text.trim();
         if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            self.status
-                .set_error("Enter a shared sync key with 64 hexadecimal digits.");
+            self.status.set_error(t!("settings.sync.key_invalid"));
             cx.notify();
             return;
         }
@@ -1079,7 +1198,7 @@ impl Editor {
                 files: true,
                 directories: false,
                 multiple: false,
-                prompt: Some("Import Encrypted Sync Bundle".into()),
+                prompt: Some(t!("settings.sync.import_prompt").into()),
             })
         });
         let save = (!import).then(|| {
@@ -1099,25 +1218,23 @@ impl Editor {
                     Ok(Ok(Some(path))) if this.flush_editor(cx) => {
                         if import {
                             let result = this.state.import_sync(&path, &key);
-                            if let Some(count) =
-                                report(&mut this.status, result, "Sync bundle merged")
-                            {
+                            // `report` takes a `&'static str`; the merged count is the final text.
+                            if let Some(count) = report(&mut this.status, result, "") {
                                 this.load_editor(window, cx);
-                                this.status.set_info(format!(
-                                    "Sync bundle merged ({count} new operations)"
-                                ));
+                                this.status
+                                    .set_info(t!("settings.sync.merged", count = count));
                             }
                         } else {
                             report(
                                 &mut this.status,
                                 this.state.export_sync(&path, &key),
-                                "Encrypted sync bundle exported",
+                                t!("settings.sync.exported"),
                             );
                         }
                     }
                     Ok(Ok(_)) => {}
-                    Ok(Err(error)) => this.status.set_error(error.to_string()),
-                    Err(_) => this.status.set_info("Sync file picker closed"),
+                    Ok(Err(error)) => this.status.set_error(super::error_text::localize(&*error)),
+                    Err(_) => this.status.set_info(t!("settings.sync.picker_closed")),
                 }
                 cx.notify();
             });
@@ -1128,7 +1245,7 @@ impl Editor {
     /// Appearance: follow the system theme (default, like Obsidian/Notion) or force one.
     fn appearance_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = theme::preference();
-        let option = |id: &'static str, label: &'static str, value: theme::ThemePreference| {
+        let option = |id: &'static str, label: String, value: theme::ThemePreference| {
             let selected = current == value;
             div()
                 .id(id)
@@ -1173,13 +1290,13 @@ impl Editor {
                             .text_base()
                             .font_semibold()
                             .text_color(theme::ink())
-                            .child("Appearance"),
+                            .child(t!("settings.appearance.title")),
                     )
                     .child(
                         div()
                             .text_size(px(theme::TEXT_UI_SMALL))
                             .text_color(theme::ink_muted())
-                            .child("Theme for the whole app. System follows your OS setting."),
+                            .child(t!("settings.appearance.description")),
                     ),
             )
             .child(
@@ -1191,15 +1308,101 @@ impl Editor {
                     .gap_0p5()
                     .child(option(
                         "theme-system",
-                        "System",
+                        t!("settings.appearance.system"),
                         theme::ThemePreference::System,
                     ))
                     .child(option(
                         "theme-light",
-                        "Light",
+                        t!("settings.appearance.light"),
                         theme::ThemePreference::Light,
                     ))
-                    .child(option("theme-dark", "Dark", theme::ThemePreference::Dark)),
+                    .child(option(
+                        "theme-dark",
+                        t!("settings.appearance.dark"),
+                        theme::ThemePreference::Dark,
+                    )),
+            )
+    }
+
+    /// Interface language: follow the OS (default) or force English/Spanish.
+    fn language_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = notes_i18n::preference();
+        let option = |id: &'static str, label: String, value: LanguagePreference| {
+            let selected = current == value;
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .rounded(px(theme::RADIUS_SM))
+                .cursor_pointer()
+                .text_size(px(theme::TEXT_UI_SMALL))
+                .text_color(if selected {
+                    theme::ink()
+                } else {
+                    theme::ink_muted()
+                })
+                .when(selected, |tab| {
+                    tab.bg(theme::segmented_thumb())
+                        .shadow(theme::shadow_chip())
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_language(value, window, cx);
+                }))
+                .child(label)
+        };
+        div()
+            .w_full()
+            .bg(theme::canvas())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .rounded(px(theme::RADIUS_LG))
+            .shadow(theme::shadow_chip())
+            .p_5()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .text_color(theme::ink())
+                            .child(t!("language.title")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_UI_SMALL))
+                            .text_color(theme::ink_muted())
+                            .child(t!("language.description")),
+                    ),
+            )
+            .child(
+                div()
+                    .p_0p5()
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(theme::segmented_track())
+                    .flex()
+                    .gap_0p5()
+                    .child(option(
+                        "language-system",
+                        t!("language.system"),
+                        LanguagePreference::System,
+                    ))
+                    .child(option(
+                        "language-en",
+                        Language::En.native_name().to_owned(),
+                        LanguagePreference::Fixed(Language::En),
+                    ))
+                    .child(option(
+                        "language-es",
+                        Language::Es.native_name().to_owned(),
+                        LanguagePreference::Fixed(Language::Es),
+                    )),
             )
     }
 
@@ -1230,11 +1433,11 @@ impl Editor {
                             .font_family(SharedString::from(theme::FONT_SERIF))
                             .text_size(px(26.))
                             .text_color(theme::ink())
-                            .child("Settings"),
+                            .child(t!("settings.title")),
                     )
                     .child(
                         Button::new("settings-back")
-                            .label("Back to note")
+                            .label(t!("settings.back"))
                             .custom(subtle)
                             .rounded(px(theme::RADIUS_MD))
                             .small()
@@ -1244,6 +1447,7 @@ impl Editor {
                     ),
             )
             .child(self.appearance_section(cx))
+            .child(self.language_section(cx))
             // Section 1: AI Routing & Providers
             .child(
                 div()
@@ -1270,7 +1474,7 @@ impl Editor {
                                     .text_base()
                                     .font_semibold()
                                     .text_color(theme::ink())
-                                    .child("AI routing and providers"),
+                                    .child(t!("settings.routing.title")),
                             )
                             .child(
                                 div()
@@ -1278,7 +1482,7 @@ impl Editor {
                                     .min_w_0()
                                     .text_sm()
                                     .text_color(theme::ink_muted())
-                                    .child("Configured providers receive note text only when invoked. API keys are read from environment variables."),
+                                    .child(t!("settings.routing.description")),
                             ),
                     )
                     .child(
@@ -1293,7 +1497,7 @@ impl Editor {
                             .gap_1p5()
                             .child(
                                 Checkbox::new("ai-fast-mode")
-                                    .label("Fast mode")
+                                    .label(t!("settings.fast_mode.label"))
                                     .checked(fast_mode_enabled)
                                     .on_click(cx.listener(|this, enabled: &bool, _, cx| {
                                         let mut config = this.state.settings.clone();
@@ -1302,9 +1506,9 @@ impl Editor {
                                             &mut this.status,
                                             this.state.save_settings(config),
                                             if *enabled {
-                                                "Fast mode enabled"
+                                                t!("settings.fast_mode.enabled")
                                             } else {
-                                                "Fast mode disabled"
+                                                t!("settings.fast_mode.disabled")
                                             },
                                         )
                                         .is_some()
@@ -1320,7 +1524,7 @@ impl Editor {
                                     .min_w_0()
                                     .text_sm()
                                     .text_color(theme::ink_muted())
-                                    .child("Enabled by default. Uses each provider's native fast mode whenever the selected model supports it."),
+                                    .child(t!("settings.fast_mode.description")),
                             ),
                     )
                     .child(
@@ -1335,7 +1539,7 @@ impl Editor {
                                     .text_xs()
                                     .font_medium()
                                     .text_color(theme::ink_muted())
-                                    .child("Task"),
+                                    .child(t!("settings.task.label")),
                             )
                             .child(
                                 div()
@@ -1347,35 +1551,42 @@ impl Editor {
                                     .flex_wrap()
                                     .items_center()
                                     .gap_0p5()
-                                    .children(TASKS.into_iter().map(|(task, label)| {
-                                        let active = form.task == task;
-                                        div()
-                                            .id(SharedString::from(format!("task-{label}")))
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded(px(theme::RADIUS_SM))
-                                            .text_size(px(12.5))
-                                            .cursor_pointer()
-                                            .when(active, |tab| {
-                                                tab.bg(theme::segmented_thumb())
-                                                    .shadow(theme::shadow_chip())
-                                                    .font_medium()
-                                                    .text_color(theme::ink())
-                                            })
-                                            .when(!active, |tab| {
-                                                tab.text_color(theme::ink_muted())
-                                                    .hover(|s| s.text_color(theme::ink()))
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.settings.task = task;
-                                                this.load_route(window, cx);
-                                                cx.notify();
-                                            }))
-                                            .child(label)
-                                    })),
+                                    .children(TASKS.into_iter().enumerate().map(
+                                        |(index, task)| {
+                                            let active = form.task == task;
+                                            div()
+                                                .id(SharedString::from(format!("task-{index}")))
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .text_size(px(12.5))
+                                                .cursor_pointer()
+                                                .when(active, |tab| {
+                                                    tab.bg(theme::segmented_thumb())
+                                                        .shadow(theme::shadow_chip())
+                                                        .font_medium()
+                                                        .text_color(theme::ink())
+                                                })
+                                                .when(!active, |tab| {
+                                                    tab.text_color(theme::ink_muted())
+                                                        .hover(|s| s.text_color(theme::ink()))
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.settings.task = task;
+                                                        this.load_route(window, cx);
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child(task_label(task))
+                                        },
+                                    )),
                             ),
                     )
-                    .child(labeled_select("Provider", &form.provider_select))
+                    .child(labeled_select(
+                        t!("settings.provider.label"),
+                        &form.provider_select,
+                    ))
                     .when(form.provider != Kind::Fallback, |section| {
                         section.child(
                             div()
@@ -1389,7 +1600,7 @@ impl Editor {
                                         .text_xs()
                                         .font_medium()
                                         .text_color(theme::ink_secondary())
-                                        .child("Model"),
+                                        .child(t!("settings.model.label")),
                                 )
                                 .child(Select::new(&form.model_select).small())
                                 .when(form.custom_model, |field| {
@@ -1397,10 +1608,7 @@ impl Editor {
                                 })
                                 .when_some(fast_mode_status, |field, text| {
                                     field.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::ink_muted())
-                                            .child(text),
+                                        div().text_xs().text_color(theme::ink_muted()).child(text),
                                     )
                                 }),
                         )
@@ -1411,20 +1619,26 @@ impl Editor {
                             Kind::Cli(DesktopCli::Agy | DesktopCli::Codex | DesktopCli::Grok)
                         ),
                         |section| {
-                            section.child(labeled_select("Reasoning effort", &form.effort_select))
+                            section.child(labeled_select(
+                                t!("settings.effort.label"),
+                                &form.effort_select,
+                            ))
                         },
                     )
                     .when(
                         matches!(form.provider, Kind::Cloud(_) | Kind::Ollama),
-                        |section| section.child(labeled_field("Endpoint URL", &form.endpoint)),
+                        |section| {
+                            section
+                                .child(labeled_field(t!("settings.endpoint.label"), &form.endpoint))
+                        },
                     )
                     .when(matches!(form.provider, Kind::Cloud(_)), |section| {
-                        section.child(labeled_field("API key environment variable", &form.key))
+                        section.child(labeled_field(t!("settings.api_key_env.label"), &form.key))
                     })
                     .when(form.provider == Kind::Ollama, |section| {
                         section.child(
                             Checkbox::new("ollama-opt-in")
-                                .label("Enable Ollama")
+                                .label(t!("settings.ollama.enable"))
                                 .checked(form.enabled)
                                 .on_click(cx.listener(|this, enabled: &bool, window, cx| {
                                     this.settings.enabled = *enabled;
@@ -1439,7 +1653,7 @@ impl Editor {
                                 .min_w_0()
                                 .text_xs()
                                 .text_color(theme::danger())
-                                .child(hint),
+                                .child(hint.label()),
                         )
                     })
                     .child(
@@ -1448,7 +1662,7 @@ impl Editor {
                             .min_w_0()
                             .text_xs()
                             .text_color(theme::ink_subtle())
-                            .child("Changes save automatically. CLI providers must be installed on this Mac to be selected."),
+                            .child(t!("settings.routing.autosave_note")),
                     ),
             )
             // Section 2: Code Execution
@@ -1470,17 +1684,17 @@ impl Editor {
                             .text_base()
                             .font_semibold()
                             .text_color(theme::ink())
-                            .child("Code execution"),
+                            .child(t!("settings.code.title")),
                     )
                     .child(
                         Checkbox::new("bash-opt-in")
-                            .label("Allow Desktop Bash Execution")
+                            .label(t!("settings.code.bash"))
                             .checked(self.state.allow_bash().unwrap_or(false))
                             .on_click(cx.listener(|this, enabled: &bool, _, cx| {
                                 report(
                                     &mut this.status,
                                     this.state.set_allow_bash(*enabled),
-                                    "Execution preference saved",
+                                    t!("settings.code.saved"),
                                 );
                                 cx.notify();
                             })),
@@ -1491,7 +1705,7 @@ impl Editor {
                             .min_w_0()
                             .text_sm()
                             .text_color(theme::ink_muted())
-                            .child("JavaScript blocks run sandboxed. Bash runs directly on macOS/Unix with your account permissions. Only run code you trust."),
+                            .child(t!("settings.code.description")),
                     ),
             )
             // Section 3: Encrypted Local Sync
@@ -1520,7 +1734,7 @@ impl Editor {
                                     .text_base()
                                     .font_semibold()
                                     .text_color(theme::ink())
-                                    .child("Encrypted local sync"),
+                                    .child(t!("settings.sync.title")),
                             )
                             .child(
                                 div()
@@ -1528,10 +1742,10 @@ impl Editor {
                                     .min_w_0()
                                     .text_sm()
                                     .text_color(theme::ink_muted())
-                                    .child("Use the same 64-hex shared key on both devices. Importing can replace or remove conflicting notes. Only import from trusted peers."),
+                                    .child(t!("settings.sync.description")),
                             ),
                     )
-                    .child(labeled_field("Shared sync key", &form.sync_key))
+                    .child(labeled_field(t!("settings.sync.key_label"), &form.sync_key))
                     .child(
                         div()
                             .flex()
@@ -1539,7 +1753,7 @@ impl Editor {
                             .gap_2()
                             .child(
                                 Button::new("export-sync")
-                                    .label("Export encrypted bundle")
+                                    .label(t!("settings.sync.export"))
                                     .custom(subtle)
                                     .rounded(px(theme::RADIUS_MD))
                                     .small()
@@ -1549,7 +1763,7 @@ impl Editor {
                             )
                             .child(
                                 Button::new("import-sync")
-                                    .label("Import and merge")
+                                    .label(t!("settings.sync.import"))
                                     .custom(subtle)
                                     .rounded(px(theme::RADIUS_MD))
                                     .small()
@@ -1562,7 +1776,7 @@ impl Editor {
     }
 }
 
-fn labeled_field(label: &'static str, input: &InputEntity) -> gpui::Div {
+fn labeled_field(label: String, input: &InputEntity) -> gpui::Div {
     div()
         .w_full()
         .min_w_0()
@@ -1579,7 +1793,7 @@ fn labeled_field(label: &'static str, input: &InputEntity) -> gpui::Div {
         .child(Input::new(input).small())
 }
 
-fn labeled_select<T>(label: &'static str, select: &Entity<SelectState<T>>) -> gpui::Div
+fn labeled_select<T>(label: String, select: &Entity<SelectState<T>>) -> gpui::Div
 where
     T: gpui_component::select::SelectDelegate + 'static,
 {

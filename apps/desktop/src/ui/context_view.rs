@@ -14,8 +14,13 @@ use notes_context::{
     ToolUsage, aggregate_usage, format_age, now_ms,
 };
 use notes_domain::{BlockId, TextColor};
+use notes_i18n::t;
 
-use super::{Editor, context::InstallPhase, icons, theme};
+use super::{
+    Editor,
+    context::{InstallPhase, pr_state_text, tool_status_label},
+    icons, theme,
+};
 
 const CARD_CLOSE_DELAY: Duration = Duration::from_millis(220);
 pub(super) const TOOLS_CARD_WIDTH: f32 = 340.0;
@@ -48,31 +53,32 @@ fn tinted(color: TextColor) -> (Hsla, Hsla) {
     (fg, fg.opacity(0.12))
 }
 
+/// A review decision from GitHub, in words. Unknown values are shown lowercased as they came.
+fn review_text(review: &str) -> String {
+    match review {
+        "APPROVED" => t!("context.review.approved"),
+        "CHANGES_REQUESTED" => t!("context.review.changes_requested"),
+        other => other.to_lowercase().replace('_', " "),
+    }
+}
+
 fn facts_tooltip(f: &PrFacts, age: &str) -> String {
     let mut lines = vec![format!("{}#{} · {}", f.repo, f.number, f.title)];
     if !f.base_ref.is_empty() {
         lines.push(format!("{} ← {}", f.base_ref, f.head_ref));
     }
-    let state = match (f.state, f.is_draft) {
-        (PrState::Merged, _) => "Merged",
-        (PrState::Closed, _) => "Closed",
-        (_, true) => "Draft",
-        _ => "Open",
-    };
+    let state = pr_state_text(f);
     let checks = match f.checks {
-        CheckState::Success => "CI passing",
-        CheckState::Failure => "CI failing",
-        CheckState::Pending => "CI running",
-        CheckState::Unknown => "CI unknown",
+        CheckState::Success => t!("context.ci.passing"),
+        CheckState::Failure => t!("context.ci.failing"),
+        CheckState::Pending => t!("context.ci.running"),
+        CheckState::Unknown => t!("context.ci.unknown"),
     };
     lines.push(format!("{state} · {checks}"));
     if let Some(review) = &f.review {
-        lines.push(format!(
-            "Review: {}",
-            review.to_lowercase().replace('_', " ")
-        ));
+        lines.push(t!("context.review", review = review_text(review)));
     }
-    lines.push(format!("via {} · {age}", f.source));
+    lines.push(t!("context.via", source = f.source, age = age));
     lines.join("\n")
 }
 
@@ -86,32 +92,35 @@ fn release_tooltip(r: &ReleaseFacts, age: &str) -> String {
         };
         lines.push(format!("{} · {title}", r.repo));
         if let Some(published) = r.published_ms() {
-            lines.push(format!("Published {}", format_age(published, now_ms())));
+            lines.push(t!(
+                "context.release.published",
+                when = format_age(published, now_ms())
+            ));
         } else if r.is_draft {
-            lines.push("Draft (not published)".into());
+            lines.push(t!("context.release.draft_not_published"));
         }
         if r.is_prerelease {
-            lines.push("Pre-release".into());
+            lines.push(t!("context.release.pre_release"));
         }
     } else {
         lines.push(match &r.requested_tag {
-            Some(tag) => format!("{} has no release tagged {tag}", r.repo),
-            None => format!("{} has no published release", r.repo),
+            Some(tag) => t!("context.release.no_tag", repo = r.repo, tag = tag),
+            None => t!("context.release.none_published", repo = r.repo),
         });
     }
-    lines.push(format!("via {} · {age}", r.source));
+    lines.push(t!("context.via", source = r.source, age = age));
     lines.join("\n")
 }
 
 /// Pill text and colors for a release: tag plus how long ago it shipped.
 fn release_pill(r: &ReleaseFacts, now: i64) -> (String, (Hsla, Hsla)) {
     if !r.found {
-        return ("No releases".into(), tinted(TextColor::Gray));
+        return (t!("context.release.no_releases"), tinted(TextColor::Gray));
     }
     let when = r
         .published_ms()
         .map(|at| format_age(at, now))
-        .unwrap_or_else(|| "draft".into());
+        .unwrap_or_else(|| t!("context.release.draft"));
     let label = format!("{} · {when}", r.tag_name);
     let colors = if r.is_prerelease || r.is_draft {
         tinted(TextColor::Amber)
@@ -125,19 +134,22 @@ impl Editor {
     /// Pills shown at the right of a block: stack position and PR state for PR items, the
     /// claim chip on the sentence that stated the claim, and the reorder action.
     /// `?` when the entity could not be read, `…` while it is being fetched.
-    fn push_missing_pill(&self, key: &str, index: usize, what: &str, pills: &mut Vec<AnyElement>) {
+    fn push_missing_pill(
+        &self,
+        key: &str,
+        index: usize,
+        release: bool,
+        pills: &mut Vec<AnyElement>,
+    ) {
         let unresolved = self.context.unresolved.contains(key);
         let deferred = self.context.deferred.contains(key);
         let missing_tool = self.context.unavailable;
         if !deferred && (unresolved || (missing_tool.is_some() && !self.context.fetching)) {
-            let hint = match missing_tool {
-                Some(tool) => format!(
-                    "Install and sign in to {} to see this {what}'s state",
-                    tool.bin()
-                ),
-                None => {
-                    format!("Couldn't read this {what}. Private repo? Check that gh is signed in.")
-                }
+            let hint = match (missing_tool, release) {
+                (Some(tool), true) => t!("context.hint.install_release", tool = tool.bin()),
+                (Some(tool), false) => t!("context.hint.install_pr", tool = tool.bin()),
+                (None, true) => t!("context.hint.unreadable_release"),
+                (None, false) => t!("context.hint.unreadable_pr"),
             };
             pills.push(
                 pill(
@@ -204,10 +216,7 @@ impl Editor {
                         theme::surface_subtle(),
                     )
                     .tooltip(|window, cx| {
-                        Tooltip::new(
-                            "Dendrite uses this to show stack positions and keep the list in order",
-                        )
-                        .build(window, cx)
+                        Tooltip::new(t!("context.claim.ok_tooltip")).build(window, cx)
                     })
                     .into_any_element(),
                 );
@@ -231,10 +240,13 @@ impl Editor {
                     .bg(theme::tint_warm())
                     .text_size(px(11.5))
                     .text_color(theme::claude_warm())
-                    .child(format!("📌 Understood: {}", label.to_lowercase()))
+                    .child(format!(
+                        "📌 {}",
+                        t!("context.claim.understood", label = label.to_lowercase())
+                    ))
                     .child(
                         Button::new(("claim-yes", index))
-                            .label("Yes")
+                            .label(t!("context.claim.yes"))
                             .ghost()
                             .xsmall()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -243,7 +255,7 @@ impl Editor {
                     )
                     .child(
                         Button::new(("claim-no", index))
-                            .label("No")
+                            .label(t!("context.claim.no"))
                             .ghost()
                             .xsmall()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -266,13 +278,13 @@ impl Editor {
             if let Some(check) = ctx.checks.get(&claim.id).filter(|c| !c.ordered) {
                 let id = claim.id.clone();
                 let direction = match check.direction {
-                    notes_context::StackDirection::BottomUp => "base first",
-                    notes_context::StackDirection::TopDown => "tip first",
+                    notes_context::StackDirection::BottomUp => t!("context.stack.base_first"),
+                    notes_context::StackDirection::TopDown => t!("context.stack.tip_first"),
                 };
                 pills.push(
                     pill(
                         ("stack-reorder", index),
-                        "Out of stack order · Reorder",
+                        t!("context.stack.out_of_order"),
                         theme::danger(),
                         theme::tint_danger(),
                     )
@@ -281,10 +293,8 @@ impl Editor {
                     .border_color(gpui::transparent_black())
                     .hover(|s| s.border_color(theme::danger().opacity(0.4)))
                     .tooltip(move |window, cx| {
-                        Tooltip::new(format!(
-                            "Reorder this list by stack ({direction}). Undo with ⌘Z."
-                        ))
-                        .build(window, cx)
+                        Tooltip::new(t!("context.stack.reorder_tooltip", direction = direction))
+                            .build(window, cx)
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
@@ -311,7 +321,7 @@ impl Editor {
                     );
                 }
                 None if is_release => {
-                    self.push_missing_pill(&key, index, "release", &mut pills);
+                    self.push_missing_pill(&key, index, true, &mut pills);
                 }
                 None => {}
             }
@@ -347,9 +357,11 @@ impl Editor {
                         } else {
                             (theme::ink_secondary(), theme::surface_subtle())
                         };
-                        let stack_tip = format!(
-                            "Position {} of {} in its stack (from the base)\n{tip}",
-                            stack.position, stack.total
+                        let stack_tip = t!(
+                            "context.stack.position",
+                            position = stack.position,
+                            total = stack.total,
+                            tip = tip
                         );
                         pills.push(
                             pill(("ctx-stack", index), label, fg, bg)
@@ -360,11 +372,15 @@ impl Editor {
                         );
                     }
                     let state = match (facts.state, facts.is_draft) {
-                        (PrState::Merged, _) => Some(("Merged", tinted(TextColor::Purple))),
-                        (PrState::Closed, _) => Some(("Closed", tinted(TextColor::Gray))),
-                        (_, true) => Some(("Draft", tinted(TextColor::Gray))),
+                        (PrState::Merged, _) => {
+                            Some((pr_state_text(facts), tinted(TextColor::Purple)))
+                        }
+                        (PrState::Closed, _) => {
+                            Some((pr_state_text(facts), tinted(TextColor::Gray)))
+                        }
+                        (_, true) => Some((pr_state_text(facts), tinted(TextColor::Gray))),
                         // Always say what gh found, even with no CI or review to report.
-                        _ => Some(("Open", tinted(TextColor::Green))),
+                        _ => Some((pr_state_text(facts), tinted(TextColor::Green))),
                     };
                     if let Some((label, (fg, bg))) = state {
                         let tip = tip.clone();
@@ -396,10 +412,13 @@ impl Editor {
                             );
                         }
                         let review = match facts.review.as_deref() {
-                            Some("CHANGES_REQUESTED") => {
-                                Some(("Changes requested", (theme::danger(), theme::tint_danger())))
+                            Some("CHANGES_REQUESTED") => Some((
+                                t!("context.review.changes_requested"),
+                                (theme::danger(), theme::tint_danger()),
+                            )),
+                            Some("APPROVED") => {
+                                Some((t!("context.review.approved"), tinted(TextColor::Green)))
                             }
-                            Some("APPROVED") => Some(("Approved", tinted(TextColor::Green))),
                             _ => None,
                         };
                         if let Some((label, (fg, bg))) = review {
@@ -411,7 +430,7 @@ impl Editor {
                             pills.push(
                                 pill(
                                     ("ctx-conflict", index),
-                                    "Conflicts",
+                                    t!("context.pill.conflicts"),
                                     theme::danger(),
                                     theme::tint_danger(),
                                 )
@@ -421,7 +440,7 @@ impl Editor {
                     }
                 }
                 None if !is_release => {
-                    self.push_missing_pill(&key, index, "PR", &mut pills);
+                    self.push_missing_pill(&key, index, false, &mut pills);
                 }
                 None => {}
             }
@@ -607,7 +626,7 @@ impl Editor {
         for (ti, u) in usage.iter().enumerate() {
             let status = self
                 .tool_info(u.tool)
-                .map(|t| t.status.summary())
+                .map(|t| tool_status_label(&t.status))
                 .unwrap_or_default();
             let mut section = div()
                 .flex()
@@ -676,7 +695,7 @@ impl Editor {
                                 .text_color(theme::link_blue())
                                 .cursor_pointer()
                                 .hover(|s| s.underline())
-                                .child(format!("Show in note ({count})"))
+                                .child(t!("context.reveal", count = count))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.reveal_entities(&keys, window, cx);
                                 })),
@@ -691,18 +710,16 @@ impl Editor {
                 .map(|t| t.status.clone())
                 .unwrap_or(ToolStatus::Missing);
             let reason = match &status {
-                ToolStatus::NeedsAuth { .. } => {
-                    "Not signed in: PR state, CI and stacks are unavailable."
-                }
-                ToolStatus::Outdated { .. } => "Too old for this note's pull requests.",
-                _ => "Not installed: PR state, CI and stacks are unavailable.",
+                ToolStatus::NeedsAuth { .. } => t!("context.tool.reason.not_signed_in"),
+                ToolStatus::Outdated { .. } => t!("context.tool.reason.too_old"),
+                _ => t!("context.tool.reason.not_installed"),
             };
             sections.push(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(tool_header(tool, status.summary()))
+                    .child(tool_header(tool, tool_status_label(&status)))
                     .child(
                         div()
                             .pl_1()
@@ -739,7 +756,7 @@ impl Editor {
                         .text_xs()
                         .font_medium()
                         .text_color(theme::ink_muted())
-                        .child("Tools that informed this note"),
+                        .child(t!("context.tools.title")),
                 )
                 .children(sections)
                 .child(
@@ -751,7 +768,7 @@ impl Editor {
                         .gap_1()
                         .child(
                             Button::new("ctx-refresh")
-                                .label("Refresh")
+                                .label(t!("context.button.refresh"))
                                 .ghost()
                                 .xsmall()
                                 .disabled(paused)
@@ -762,9 +779,9 @@ impl Editor {
                         .child(
                             Button::new("ctx-pause")
                                 .label(if paused {
-                                    "Resume in this note"
+                                    t!("context.button.resume")
                                 } else {
-                                    "Pause in this note"
+                                    t!("context.button.pause")
                                 })
                                 .ghost()
                                 .xsmall()
@@ -791,7 +808,7 @@ impl Editor {
             ToolStatus::NeedsAuth { .. } => {
                 row = row.child(
                     Button::new(key("login"))
-                        .label("Sign in…")
+                        .label(t!("context.button.sign_in"))
                         .primary()
                         .xsmall()
                         .on_click(
@@ -809,11 +826,14 @@ impl Editor {
                     if self.brew_available() && matches!(status, ToolStatus::Missing) {
                         let (label, disabled): (SharedString, bool) =
                             match self.context.install.get(&tool) {
-                                None => ("Install with Homebrew".into(), false),
-                                Some(InstallPhase::Confirming) => {
-                                    (format!("Run “{command}”").into(), false)
+                                None => (t!("context.button.install_brew").into(), false),
+                                Some(InstallPhase::Confirming) => (
+                                    t!("context.button.confirm_install", command = command).into(),
+                                    false,
+                                ),
+                                Some(InstallPhase::Running) => {
+                                    (t!("context.button.installing").into(), true)
                                 }
-                                Some(InstallPhase::Running) => ("Installing…".into(), true),
                             };
                         row = row.child(
                             Button::new(key("install"))
@@ -828,7 +848,7 @@ impl Editor {
                     }
                     row = row.child(
                         Button::new(key("copy"))
-                            .label("Copy command")
+                            .label(t!("context.button.copy_command"))
                             .ghost()
                             .xsmall()
                             .tooltip(command.clone())
@@ -836,14 +856,15 @@ impl Editor {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                     command.clone(),
                                 ));
-                                this.status.set_info(format!("Copied “{command}”"));
+                                this.status
+                                    .set_info(t!("context.status.copied", command = command));
                                 cx.notify();
                             })),
                     );
                 }
                 row = row.child(
                     Button::new(key("docs"))
-                        .label("Docs")
+                        .label(t!("context.button.docs"))
                         .ghost()
                         .xsmall()
                         .on_click(cx.listener(move |this, _, _, cx| this.open_tool_docs(tool, cx))),
@@ -869,9 +890,9 @@ impl Editor {
                     .rounded(px(theme::RADIUS_MD))
                     .when(open, |b| b.bg(theme::sidebar_active()))
                     .tooltip(if unread > 0 {
-                        "Notifications (new)"
+                        t!("context.bell.tooltip_new")
                     } else {
-                        "Notifications"
+                        t!("context.bell.title")
                     })
                     .child(icons::icon_sized(
                         icons::BELL,
@@ -945,7 +966,7 @@ impl Editor {
                 let note_id = note_id.clone();
                 actions = actions.child(
                     Button::new(("notif-open", i))
-                        .label("Open note")
+                        .label(t!("context.button.open_note"))
                         .primary()
                         .xsmall()
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -958,7 +979,7 @@ impl Editor {
                 actions = actions
                     .child(
                         Button::new(("notif-later", i))
-                            .label("Later")
+                            .label(t!("context.button.later"))
                             .ghost()
                             .xsmall()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -967,7 +988,7 @@ impl Editor {
                     )
                     .child(
                         Button::new(("notif-mute", i))
-                            .label("Don't suggest again")
+                            .label(t!("context.button.dont_suggest"))
                             .ghost()
                             .xsmall()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -977,7 +998,7 @@ impl Editor {
             } else {
                 actions = actions.child(
                     Button::new(("notif-dismiss", i))
-                        .label("Dismiss")
+                        .label(t!("context.button.dismiss"))
                         .ghost()
                         .xsmall()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1056,7 +1077,7 @@ impl Editor {
                         .text_xs()
                         .font_medium()
                         .text_color(theme::ink_muted())
-                        .child("Notifications"),
+                        .child(t!("context.bell.title")),
                 )
                 .child(
                     div()
@@ -1072,7 +1093,7 @@ impl Editor {
                                     .text_center()
                                     .text_size(px(12.5))
                                     .text_color(theme::ink_subtle())
-                                    .child("You're all caught up"),
+                                    .child(t!("context.bell.caught_up")),
                             )
                         })
                         .children(list),

@@ -9,7 +9,7 @@ A document that remains useful as plain writing even when its contents also driv
 _Avoid_: App, workspace
 
 **Derived View**:
-A reactive projection of a Note, shown as a card in the writing canvas. Rendering never edits the Note. Explicit Live adjustments can edit uniquely bound numbers; What if previews them until committed. Ephemeral by default; persists only when explicitly pinned.
+A reactive projection of a Note, shown as a card in the writing canvas. Rendering never edits the Note. Explicit Live adjustments can edit uniquely bound numbers. Ephemeral by default; persists only when explicitly pinned.
 _Avoid_: Copy, rewrite
 
 **Inline Annotation**:

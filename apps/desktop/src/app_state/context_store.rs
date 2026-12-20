@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use notes_context::{Notification, PrFacts, ProviderManifest, ReleaseFacts};
 use notes_domain::NoteId;
+use notes_i18n::t;
 use notes_storage::{NoteStore, StoredFacts};
 
 use super::{Desktop, Result};
@@ -146,7 +147,7 @@ impl Desktop {
                 Ok(merged) => (merged, None),
                 Err(error) => (
                     builtin,
-                    Some(format!("Provider overrides ignored: {error}")),
+                    Some(t!("state.provider_overrides_ignored", error = error)),
                 ),
             },
             _ => (builtin, None),

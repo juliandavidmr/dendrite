@@ -6,6 +6,7 @@ use std::{
 };
 
 use notes_domain::{Note, SyncMeta};
+use notes_i18n::t;
 use notes_storage::SyncSnapshot;
 use notes_sync::{
     EncryptedSyncEnvelope, ReplicaId, SyncBundle, SyncOp, SyncReplica, decrypt_bundle,
@@ -29,7 +30,7 @@ impl Desktop {
             nonce[6..].copy_from_slice(&random[9..15]);
             let bytes = serde_json::to_vec(&encrypt_bundle(&bundle, key, nonce)?)?;
             if bytes.len() > MAX_ENVELOPE_BYTES {
-                return Err("Encrypted sync bundle exceeds the 16 MiB file limit".into());
+                return Err(t!("state.sync_too_large").into());
             }
             Ok((
                 project(&bundle, current),
@@ -51,7 +52,7 @@ impl Desktop {
             .take((MAX_ENVELOPE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)?;
         if bytes.len() > MAX_ENVELOPE_BYTES {
-            return Err("Encrypted sync bundle exceeds the 16 MiB file limit".into());
+            return Err(t!("state.sync_too_large").into());
         }
         let envelope: EncryptedSyncEnvelope = serde_json::from_slice(&bytes)?;
         let incoming = decrypt_bundle(&envelope, key)?;

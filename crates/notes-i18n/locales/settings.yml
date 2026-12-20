@@ -1,0 +1,197 @@
+_version: 2
+# Settings page (apps/desktop/src/ui/settings.rs). Provider and CLI brand names stay untranslated.
+settings.title:
+  en: "Settings"
+  es: "Ajustes"
+settings.back:
+  en: "Back to note"
+  es: "Volver a la nota"
+settings.appearance.title:
+  en: "Appearance"
+  es: "Apariencia"
+settings.appearance.description:
+  en: "Theme for the whole app. System follows your OS setting."
+  es: "Tema de toda la app. Sistema sigue la configuración del sistema operativo."
+settings.appearance.system:
+  en: "System"
+  es: "Sistema"
+settings.appearance.light:
+  en: "Light"
+  es: "Claro"
+settings.appearance.dark:
+  en: "Dark"
+  es: "Oscuro"
+settings.routing.title:
+  en: "AI routing and providers"
+  es: "Enrutamiento de IA y proveedores"
+settings.routing.description:
+  en: "Configured providers receive note text only when invoked. API keys are read from environment variables."
+  es: "Los proveedores configurados solo reciben el texto de las notas cuando se invocan. Las claves de API se leen de variables de entorno."
+settings.routing.autosave_note:
+  en: "Changes save automatically. CLI providers must be installed on this Mac to be selected."
+  es: "Los cambios se guardan automáticamente. Los proveedores CLI deben estar instalados en este Mac para poder seleccionarlos."
+settings.routing.hint_cloud:
+  en: "Not saved yet: enter an https:// endpoint, a model, and an API key environment variable."
+  es: "Aún no se guarda: ingresa un endpoint https://, un modelo y una variable de entorno para la clave de API."
+settings.routing.hint_ollama:
+  en: "Not saved yet: enter an http(s):// endpoint and a model."
+  es: "Aún no se guarda: ingresa un endpoint http(s):// y un modelo."
+settings.routing.saved:
+  en: "Routing saved"
+  es: "Enrutamiento guardado"
+settings.routing.status:
+  en: "%{model} · %{tool} · Reasoning %{effort}"
+  es: "%{model} · %{tool} · Razonamiento %{effort}"
+settings.routing.status_none:
+  en: "— · Fallback · Reasoning Default"
+  es: "— · Respaldo · Razonamiento Predeterminado"
+settings.fast_mode.label:
+  en: "Fast mode"
+  es: "Modo rápido"
+settings.fast_mode.description:
+  en: "Enabled by default. Uses each provider's native fast mode whenever the selected model supports it."
+  es: "Activado de forma predeterminada. Usa el modo rápido nativo de cada proveedor siempre que el modelo seleccionado lo admita."
+settings.fast_mode.enabled:
+  en: "Fast mode enabled"
+  es: "Modo rápido activado"
+settings.fast_mode.disabled:
+  en: "Fast mode disabled"
+  es: "Modo rápido desactivado"
+settings.fast_mode.off:
+  en: "Fast mode is off in settings — uses standard speed."
+  es: "El modo rápido está desactivado en ajustes — usa velocidad estándar."
+settings.fast_mode.active:
+  en: "Fast mode active: %{mechanism}."
+  es: "Modo rápido activo: %{mechanism}."
+settings.fast_mode.not_applied:
+  en: "Fast mode not applied: %{reason}."
+  es: "Modo rápido no aplicado: %{reason}."
+settings.task.label:
+  en: "Task"
+  es: "Tarea"
+settings.task.default:
+  en: "Default"
+  es: "Predeterminado"
+settings.task.suggestions:
+  en: "Suggestions"
+  es: "Sugerencias"
+settings.task.compilation:
+  en: "Compilation"
+  es: "Compilación"
+settings.task.drift:
+  en: "Drift"
+  es: "Deriva"
+settings.task.refinement:
+  en: "Refinement"
+  es: "Refinamiento"
+settings.task.disambiguation:
+  en: "Disambiguation"
+  es: "Desambiguación"
+settings.provider.label:
+  en: "Provider"
+  es: "Proveedor"
+settings.provider.fallback:
+  en: "Fallback"
+  es: "Respaldo"
+settings.provider.compatible:
+  en: "Compatible"
+  es: "Compatible"
+settings.provider.installed:
+  en: "Installed"
+  es: "Instalado"
+settings.provider.not_installed:
+  en: "Not installed"
+  es: "No instalado"
+settings.provider.installed_suffix:
+  en: "%{provider} (installed)"
+  es: "%{provider} (instalado)"
+settings.provider.missing_suffix:
+  en: "%{provider} (not installed)"
+  es: "%{provider} (no instalado)"
+settings.provider.not_installed_message:
+  en: "%{provider} is not installed. Install `%{binary}` and reopen settings."
+  es: "%{provider} no está instalado. Instala `%{binary}` y vuelve a abrir ajustes."
+settings.model.label:
+  en: "Model"
+  es: "Modelo"
+settings.model.custom:
+  en: "Custom model…"
+  es: "Modelo personalizado…"
+settings.model.placeholder:
+  en: "Enter custom model name"
+  es: "Escribe el nombre del modelo personalizado"
+settings.effort.label:
+  en: "Reasoning effort"
+  es: "Esfuerzo de razonamiento"
+settings.effort.default:
+  en: "Default"
+  es: "Predeterminado"
+settings.effort.low:
+  en: "Low"
+  es: "Bajo"
+settings.effort.low_fastest:
+  en: "Low (fastest)"
+  es: "Bajo (el más rápido)"
+settings.effort.medium:
+  en: "Medium"
+  es: "Medio"
+settings.effort.high:
+  en: "High"
+  es: "Alto"
+settings.endpoint.label:
+  en: "Endpoint URL"
+  es: "URL del endpoint"
+settings.endpoint.placeholder:
+  en: "Provider endpoint URL"
+  es: "URL del endpoint del proveedor"
+settings.api_key_env.label:
+  en: "API key environment variable"
+  es: "Variable de entorno de la clave de API"
+settings.ollama.enable:
+  en: "Enable Ollama"
+  es: "Activar Ollama"
+settings.code.title:
+  en: "Code execution"
+  es: "Ejecución de código"
+settings.code.bash:
+  en: "Allow Desktop Bash Execution"
+  es: "Permitir ejecutar Bash en el escritorio"
+settings.code.saved:
+  en: "Execution preference saved"
+  es: "Preferencia de ejecución guardada"
+settings.code.description:
+  en: "JavaScript blocks run sandboxed. Bash runs directly on macOS/Unix with your account permissions. Only run code you trust."
+  es: "Los bloques de JavaScript se ejecutan aislados. Bash se ejecuta directamente en macOS/Unix con los permisos de tu cuenta. Ejecuta solo código en el que confíes."
+settings.sync.title:
+  en: "Encrypted local sync"
+  es: "Sincronización local cifrada"
+settings.sync.description:
+  en: "Use the same 64-hex shared key on both devices. Importing can replace or remove conflicting notes. Only import from trusted peers."
+  es: "Usa la misma clave compartida de 64 caracteres hexadecimales en ambos dispositivos. Importar puede reemplazar o eliminar notas en conflicto. Importa solo desde pares de confianza."
+settings.sync.key_label:
+  en: "Shared sync key"
+  es: "Clave de sincronización compartida"
+settings.sync.key_placeholder:
+  en: "Shared sync key (64 hex digits)"
+  es: "Clave de sincronización compartida (64 dígitos hexadecimales)"
+settings.sync.key_invalid:
+  en: "Enter a shared sync key with 64 hexadecimal digits."
+  es: "Ingresa una clave de sincronización compartida de 64 dígitos hexadecimales."
+settings.sync.export:
+  en: "Export encrypted bundle"
+  es: "Exportar paquete cifrado"
+settings.sync.import:
+  en: "Import and merge"
+  es: "Importar y combinar"
+settings.sync.import_prompt:
+  en: "Import Encrypted Sync Bundle"
+  es: "Importar paquete de sincronización cifrado"
+settings.sync.exported:
+  en: "Encrypted sync bundle exported"
+  es: "Paquete de sincronización cifrado exportado"
+settings.sync.merged:
+  en: "Sync bundle merged (%{count} new operations)"
+  es: "Paquete de sincronización combinado (%{count} operaciones nuevas)"
+settings.sync.picker_closed:
+  en: "Sync file picker closed"
+  es: "Selector de archivos de sincronización cerrado"

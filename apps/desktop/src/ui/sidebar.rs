@@ -13,6 +13,7 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use notes_domain::{Folder, FolderId, MAX_FOLDER_DEPTH, NoteId};
+use notes_i18n::t;
 
 use super::{Editor, context_menu::ContextMenuTarget, icons, settings, theme};
 use crate::app_state::NoteHeader;
@@ -299,19 +300,19 @@ impl Editor {
                     .folders()
                     .iter()
                     .find(|f| f.id == *pid)
-                    .map(|f| f.name.as_str())
-                    .unwrap_or("folder");
-                Some(format!("New subfolder in {name}"))
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| t!("sidebar.folder_fallback"));
+                Some(t!("sidebar.new_subfolder_in", name = name))
             }
-            Some(FolderDraftMode::Create { parent_id: None }) => Some("New folder".to_owned()),
-            Some(FolderDraftMode::Rename { .. }) => Some("Rename folder".to_owned()),
+            Some(FolderDraftMode::Create { parent_id: None }) => Some(t!("sidebar.new_folder")),
+            Some(FolderDraftMode::Rename { .. }) => Some(t!("sidebar.rename_folder")),
             None => None,
         };
 
         let routing_status = if self.provider_configured() {
             settings::routing_status_text(&self.state.settings)
         } else {
-            "Choose an AI model".to_owned()
+            t!("sidebar.choose_model")
         };
         let picker_open = self.picker.open;
         let model_picker = if picker_open {
@@ -355,7 +356,7 @@ impl Editor {
                             })
                             .child(
                                 Button::new("sidebar-toggle")
-                                    .tooltip("Collapse sidebar")
+                                    .tooltip(t!("sidebar.collapse"))
                                     .ghost()
                                     .small()
                                     .compact()
@@ -415,7 +416,7 @@ impl Editor {
                                         15.0,
                                         theme::ink_secondary(),
                                     ))
-                                    .child("New note"),
+                                    .child(t!("sidebar.new_note")),
                             )
                             .child(
                                 div()
@@ -441,7 +442,7 @@ impl Editor {
                                         15.0,
                                         theme::ink_muted(),
                                     ))
-                                    .child("New folder"),
+                                    .child(t!("sidebar.new_folder")),
                             )
                             .child(
                                 div()
@@ -506,7 +507,7 @@ impl Editor {
                                         15.0,
                                         theme::ink_muted(),
                                     ))
-                                    .child("Trash"),
+                                    .child(t!("sidebar.trash")),
                             ),
                     )
                     // Inline folder create/rename box
@@ -563,7 +564,7 @@ impl Editor {
                                         .gap_1()
                                         .child(
                                             Button::new("folder-draft-cancel")
-                                                .label("Cancel")
+                                                .label(t!("common.cancel"))
                                                 .ghost()
                                                 .xsmall()
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -573,7 +574,7 @@ impl Editor {
                                         )
                                         .child(
                                             Button::new("folder-draft-save")
-                                                .label("Save")
+                                                .label(t!("common.save"))
                                                 .primary()
                                                 .xsmall()
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -777,7 +778,7 @@ impl Editor {
                                             .size(px(28.))
                                             .px_0()
                                             .rounded(px(theme::RADIUS_MD))
-                                            .tooltip("Settings")
+                                            .tooltip(t!("sidebar.settings"))
                                             .child(icons::icon_sized(
                                                 icons::SETTINGS,
                                                 14.5,
@@ -812,7 +813,7 @@ impl Editor {
                             .items_center()
                             .justify_center()
                             .tooltip(|window, cx| {
-                                Tooltip::new("Drag to resize sidebar").build(window, cx)
+                                Tooltip::new(t!("sidebar.resize")).build(window, cx)
                             })
                             .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| EmptyView))
                             .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
@@ -1208,7 +1209,7 @@ impl Editor {
             .flex()
             .items_center()
             .justify_start()
-            .tooltip(|window, cx| Tooltip::new("Click to expand sidebar").build(window, cx))
+            .tooltip(|window, cx| Tooltip::new(t!("sidebar.expand")).build(window, cx))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -1270,7 +1271,7 @@ impl Editor {
         };
         let name = self.folder_input.read(cx).value().trim().to_owned();
         if name.is_empty() {
-            self.status.set_error("Folder name cannot be empty");
+            self.status.set_error(t!("sidebar.folder_name_empty"));
             cx.notify();
             return;
         }
@@ -1279,8 +1280,9 @@ impl Editor {
                 if let Some(folder) = super::report(
                     &mut self.status,
                     self.state.create_folder(&name, parent_id),
-                    "Folder created",
+                    "",
                 ) {
+                    self.status.set_info(t!("sidebar.folder_created"));
                     self.expanded_folders.insert(folder.id);
                     if let Some(pid) = parent_id {
                         self.expanded_folders.insert(pid);
@@ -1289,13 +1291,10 @@ impl Editor {
                 }
             }
             FolderDraftMode::Rename { id } => {
-                if super::report(
-                    &mut self.status,
-                    self.state.rename_folder(id, &name),
-                    "Folder renamed",
-                )
-                .is_some()
+                if super::report(&mut self.status, self.state.rename_folder(id, &name), "")
+                    .is_some()
                 {
+                    self.status.set_info(t!("sidebar.folder_renamed"));
                     self.folder_draft = None;
                 }
             }

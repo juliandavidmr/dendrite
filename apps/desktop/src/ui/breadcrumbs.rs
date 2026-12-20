@@ -1,6 +1,7 @@
 //! Header navigation: back/forward arrows and a clickable breadcrumb (Notion's page path).
 
 use gpui::{Context, MouseButton, SharedString, div, prelude::*, px};
+use notes_i18n::{t, tn};
 
 use super::{Editor, theme, theme::SingleLine as _};
 use crate::app_state::Crumb;
@@ -63,7 +64,7 @@ impl Editor {
                             .enumerate()
                             .map(|(index, (crumb, label))| {
                                 let label: SharedString = if label.trim().is_empty() {
-                                    "Untitled".into()
+                                    t!("breadcrumbs.untitled").into()
                                 } else {
                                     label.into()
                                 };
@@ -141,11 +142,7 @@ impl Editor {
                         .pb_1()
                         .text_size(px(theme::TEXT_UI_SMALL))
                         .text_color(theme::ink_muted())
-                        .child(if count == 1 {
-                            "1 linked mention".to_owned()
-                        } else {
-                            format!("{count} linked mentions")
-                        }),
+                        .child(tn!("breadcrumbs.linked_mentions", count = count)),
                 )
                 .children(
                     backlinks

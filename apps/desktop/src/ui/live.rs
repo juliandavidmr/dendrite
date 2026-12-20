@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, HashMap};
 use gpui::{Context, Window};
 use notes_domain::{ControlValue, NoteId, SourceBinding, ViewSpecId};
 use notes_eval::{EvaluatedView, compute_drift_signature, normalize_zero};
+use notes_i18n::t;
 
-use super::{Editor, report};
+use super::Editor;
 use crate::{
     app_state::{Desktop, Result},
     bindings::{self, DocumentEdit},
@@ -14,7 +15,6 @@ use std::ops::Range;
 
 #[derive(Default)]
 pub(super) struct LiveState {
-    scenario: Option<Preview>,
     slider: Option<Preview>,
     binding_cache: BindingCache,
     eval_cache: Option<EvalCache>,
@@ -27,20 +27,6 @@ impl LiveState {
 
     pub(super) fn has_pending_slider(&self) -> bool {
         self.slider.is_some()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct WhatIfDiff {
-    pub line: usize,
-    label: String,
-    pub old_token: String,
-    pub new_token: String,
-}
-
-impl WhatIfDiff {
-    pub(super) fn summary(&self) -> String {
-        format!("{}: {} → {}", self.label, self.old_token, self.new_token)
     }
 }
 
@@ -71,7 +57,6 @@ struct EvalCache {
     view: ViewSpecId,
     markdown: String,
     referenced_revisions: Vec<(NoteId, i64)>,
-    preview_controls: BTreeMap<String, ControlValue>,
     view_controls: BTreeMap<String, ControlValue>,
     filters: HashMap<String, String>,
     result: std::result::Result<EvaluatedView, String>,
@@ -87,7 +72,6 @@ struct Preview {
     markdown: Option<String>,
     edits: BTreeMap<EditTarget, DocumentEdit>,
     numbers: BTreeMap<String, f64>,
-    controls: BTreeMap<String, ControlValue>,
 }
 
 impl Preview {
@@ -100,7 +84,6 @@ impl Preview {
             markdown: None,
             edits: BTreeMap::new(),
             numbers: BTreeMap::new(),
-            controls: BTreeMap::new(),
         })
     }
 
@@ -138,7 +121,7 @@ impl Preview {
                     self.numbers.insert(key, prev);
                 }
             }
-            Err("This value cannot be written to the note".into())
+            Err(t!("views.value_not_writable").into())
         }
     }
 }
@@ -146,26 +129,21 @@ impl Preview {
 impl Editor {
     fn live_preview(&self) -> Option<&Preview> {
         self.live
-            .scenario
+            .slider
             .as_ref()
-            .or(self.live.slider.as_ref())
             .filter(|preview| preview.current(&self.state))
     }
 
     pub(super) fn live_evaluated(&mut self) -> std::result::Result<EvaluatedView, String> {
         let Some(note) = self.state.note.as_ref() else {
-            return Err("No note selected".into());
+            return Err(t!("views.no_note"));
         };
         let Some(view) = self.state.view.as_ref() else {
-            return Err("No active Derived View".into());
+            return Err(t!("views.no_view"));
         };
-        let (markdown, preview_controls, use_binding_cache) = match self.live_preview() {
-            Some(preview) => (
-                preview.markdown().to_owned(),
-                preview.controls.clone(),
-                preview.markdown.is_none(),
-            ),
-            None => (note.markdown.clone(), BTreeMap::new(), true),
+        let (markdown, use_binding_cache) = match self.live_preview() {
+            Some(preview) => (preview.markdown().to_owned(), preview.markdown.is_none()),
+            None => (note.markdown.clone(), true),
         };
         let referenced_revisions = self.state.referenced_revisions(&view.referenced_notes);
         if let Some(cached) = self.live.eval_cache.as_ref()
@@ -173,7 +151,6 @@ impl Editor {
             && cached.view == view.id
             && cached.markdown == markdown
             && cached.referenced_revisions == referenced_revisions
-            && cached.preview_controls == preview_controls
             && cached.view_controls == view.controls_state
             && cached.filters == self.state.filters
         {
@@ -182,14 +159,13 @@ impl Editor {
         let bindings = use_binding_cache.then(|| self.live.binding_cache.get(&markdown));
         let result = self
             .state
-            .evaluated_with_bindings(&markdown, preview_controls.clone(), bindings)
-            .map_err(|error| error.to_string());
+            .evaluated_with_bindings(&markdown, BTreeMap::new(), bindings)
+            .map_err(|error| super::error_text::localize(&*error));
         self.live.eval_cache = Some(EvalCache {
             note: note.id,
             view: view.id,
             markdown,
             referenced_revisions,
-            preview_controls,
             view_controls: view.controls_state.clone(),
             filters: self.state.filters.clone(),
             result: result.clone(),
@@ -202,81 +178,8 @@ impl Editor {
         Some(self.live.binding_cache.get(markdown))
     }
 
-    pub(super) fn what_if_diffs(&self) -> Vec<WhatIfDiff> {
-        let Some(preview) = self
-            .live
-            .scenario
-            .as_ref()
-            .filter(|preview| preview.current(&self.state))
-        else {
-            return Vec::new();
-        };
-        let Some(updated_md) = preview.markdown.as_deref() else {
-            return Vec::new();
-        };
-        compute_what_if_diffs(&preview.source, updated_md)
-    }
-
-    pub(super) fn scenario_control_changes(&self) -> Vec<String> {
-        let Some(preview) = self
-            .live
-            .scenario
-            .as_ref()
-            .filter(|p| p.current(&self.state))
-        else {
-            return Vec::new();
-        };
-        let Some(view) = &self.state.view else {
-            return Vec::new();
-        };
-        let display = |value: &ControlValue| match value {
-            ControlValue::Text(s) => s.clone(),
-            ControlValue::Number(n) => n.to_string(),
-            ControlValue::Bool(b) => if *b { "On" } else { "Off" }.into(),
-        };
-        preview
-            .controls
-            .iter()
-            .filter_map(|(id, value)| {
-                let old = view.controls_state.get(id);
-                (old != Some(value)).then(|| {
-                    format!(
-                        "{id}: {} → {}",
-                        old.map(display).unwrap_or_else(|| "Default".into()),
-                        display(value)
-                    )
-                })
-            })
-            .collect()
-    }
-
-    pub(super) fn is_scenario(&self) -> bool {
-        self.live
-            .scenario
-            .as_ref()
-            .is_some_and(|preview| preview.current(&self.state))
-    }
-
-    pub(super) fn toggle_scenario(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_scenario() {
-            self.discard_scenario(window, cx);
-        } else {
-            self.cancel_job();
-            self.finish_slider(window, cx);
-            self.live.scenario = Preview::new(&self.state);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn discard_scenario(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.live.scenario = None;
-        self.live.invalidate_eval();
-        cx.notify();
-    }
-
     pub(super) fn discard_live_changes(&mut self) {
         self.live.slider = None;
-        self.live.scenario = None;
         self.live.invalidate_eval();
     }
 
@@ -297,9 +200,6 @@ impl Editor {
         let Some(note) = self.state.note.as_ref() else {
             return;
         };
-        if !self.is_scenario() {
-            self.live.scenario = None;
-        }
         if self
             .live
             .slider
@@ -313,24 +213,21 @@ impl Editor {
         let resolved_edit = resolve_control_edit(model, bind.as_ref(), &id, &label, &value);
 
         if let Some(edit) = resolved_edit {
-            let draft = self.live.scenario.as_mut().unwrap_or_else(|| {
-                self.live
-                    .slider
-                    .get_or_insert_with(|| Preview::new(&self.state).unwrap())
-            });
+            let draft = self
+                .live
+                .slider
+                .get_or_insert_with(|| Preview::new(&self.state).unwrap());
             if let Err(error) = draft.apply_edit(edit) {
-                self.status.set_error(error.to_string());
-            } else if immediate_commit && self.live.scenario.is_none() {
+                self.status.set_error(super::error_text::localize(&*error));
+            } else if immediate_commit {
                 self.finish_slider(window, cx);
             }
-        } else if let Some(preview) = &mut self.live.scenario {
-            preview.controls.insert(id, value);
         } else if immediate_commit {
             if let Err(error) = self.state.control(id, value) {
-                self.status.set_error(error.to_string());
+                self.status.set_error(super::error_text::localize(&*error));
             }
         } else if let Err(error) = self.state.stage_control(id, value) {
-            self.status.set_error(error.to_string());
+            self.status.set_error(super::error_text::localize(&*error));
         }
         self.live.invalidate_eval();
         cx.notify();
@@ -346,18 +243,14 @@ impl Editor {
         if self.state.note.is_none() {
             return;
         }
-        if !self.is_scenario() {
-            self.live.scenario = None;
-        }
         let edit = DocumentEdit::SetChecklist { index, checked };
-        let draft = self.live.scenario.as_mut().unwrap_or_else(|| {
-            self.live
-                .slider
-                .get_or_insert_with(|| Preview::new(&self.state).unwrap())
-        });
+        let draft = self
+            .live
+            .slider
+            .get_or_insert_with(|| Preview::new(&self.state).unwrap());
         if let Err(error) = draft.apply_edit(edit) {
-            self.status.set_error(error.to_string());
-        } else if self.live.scenario.is_none() {
+            self.status.set_error(super::error_text::localize(&*error));
+        } else {
             self.finish_slider(window, cx);
         }
         self.live.invalidate_eval();
@@ -367,34 +260,12 @@ impl Editor {
     pub(super) fn finish_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(preview) = self.live.slider.take() {
             if let Err(error) = self.apply_preview(&preview, window, cx) {
-                self.status.set_error(error.to_string());
+                self.status.set_error(super::error_text::localize(&*error));
             }
             cx.notify();
         }
         if let Err(error) = self.state.flush_controls() {
-            self.status.set_error(error.to_string());
-            cx.notify();
-        }
-    }
-
-    pub(super) fn commit_scenario(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(preview) = self.live.scenario.take() {
-            match self.apply_preview(&preview, window, cx) {
-                Ok(()) => {
-                    let result = (|| -> Result<()> {
-                        for (id, value) in preview.controls {
-                            self.state.stage_control(id, value)?;
-                        }
-                        self.state.flush_controls()
-                    })();
-                    self.live.invalidate_eval();
-                    report(&mut self.status, result, "What-if changes committed");
-                }
-                Err(error) => {
-                    self.live.scenario = Some(preview);
-                    self.status.set_error(error.to_string());
-                }
-            }
+            self.status.set_error(super::error_text::localize(&*error));
             cx.notify();
         }
     }
@@ -406,14 +277,14 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         if !preview.current(&self.state) {
-            return Err("The note or view changed; no preview changes were applied".into());
+            return Err(t!("views.preview_stale").into());
         }
         let edits: Vec<DocumentEdit> = preview.edits.values().cloned().collect();
         if edits.is_empty() {
             return Ok(());
         }
         let updated_doc = notes_eval::apply_edits_to_blocks(&self.blocks.doc, &edits)
-            .ok_or("The editor could not apply these changes to the block document")?;
+            .ok_or(t!("views.editor_apply_failed"))?;
         let preserve_ai =
             compute_drift_signature(&preview.source) == compute_drift_signature(preview.markdown());
         self.push_block_undo();
@@ -488,56 +359,6 @@ fn resolve_control_edit(
     }
 }
 
-fn compute_what_if_diffs(source: &str, updated: &str) -> Vec<WhatIfDiff> {
-    let old_model = bindings::parse_document(source);
-    let new_model = bindings::parse_document(updated);
-    let mut diffs = Vec::new();
-    for old_input in &old_model.inputs {
-        if let Some(new_input) = new_model.find_input_by_key(&old_input.key) {
-            let old_tok = &source[old_input.range.clone()];
-            let new_tok = &updated[new_input.range.clone()];
-            if old_tok != new_tok {
-                let prefix = old_input
-                    .format
-                    .currency
-                    .map(String::from)
-                    .unwrap_or_default();
-                diffs.push(WhatIfDiff {
-                    line: old_input.line,
-                    label: old_input.label.clone(),
-                    old_token: format!("{prefix}{old_tok}"),
-                    new_token: format!("{prefix}{new_tok}"),
-                });
-            }
-        }
-    }
-    for old_cell in &old_model.table_cells {
-        if let Some(new_cell) = new_model.match_table_cell(&old_cell.row_key, &old_cell.column_key)
-            && old_cell.text != new_cell.text
-        {
-            diffs.push(WhatIfDiff {
-                line: old_cell.line,
-                label: format!("{} / {}", old_cell.row_key, old_cell.column_key),
-                old_token: old_cell.text.clone(),
-                new_token: new_cell.text.clone(),
-            });
-        }
-    }
-    for old_item in &old_model.checklist_items {
-        if let Some(new_item) = new_model.match_checklist(old_item.index)
-            && old_item.checked != new_item.checked
-        {
-            diffs.push(WhatIfDiff {
-                line: old_item.line,
-                label: old_item.text.clone(),
-                old_token: if old_item.checked { "[x]" } else { "[ ]" }.to_owned(),
-                new_token: if new_item.checked { "[x]" } else { "[ ]" }.to_owned(),
-            });
-        }
-    }
-    diffs
-}
-
 impl BindingCache {
     fn get(&mut self, markdown: &str) -> &bindings::Inputs {
         if self.0.as_ref().is_none_or(|(base, _)| base != markdown) {
@@ -606,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn scenario_commit_is_one_unicode_safe_editor_replacement() {
+    fn changed_text_is_one_unicode_safe_replacement() {
         let source = "💡 Budget\nLunch: $20\nSnack: 7\nEnjoy!";
         let result = "💡 Budget\nLunch: $12\nSnack: 10\nEnjoy!";
         let (range, text) = changed_text(source, result).unwrap();
@@ -617,18 +438,5 @@ mod tests {
             18..29
         );
         assert_eq!(changed_text(source, source), None);
-    }
-
-    #[test]
-    fn what_if_diffs_report_changed_inputs_cells_and_checklists() {
-        let source = "- Arriendo: $820.000\n| Infra | 4500 |\n- [ ] Ship\n";
-        let updated = "- Arriendo: $750.000\n| Infra | 5000 |\n- [x] Ship\n";
-        let diffs = compute_what_if_diffs(source, updated);
-        assert_eq!(diffs.len(), 2); // Table has no separator row here so only input + checklist
-        assert_eq!(diffs[0].summary(), "Arriendo: $820.000 → $750.000");
-        assert_eq!(diffs[0].old_token, "$820.000");
-        assert_eq!(diffs[0].new_token, "$750.000");
-        assert_eq!(diffs[1].old_token, "[ ]");
-        assert_eq!(diffs[1].new_token, "[x]");
     }
 }

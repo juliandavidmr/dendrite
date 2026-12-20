@@ -26,6 +26,7 @@ use notes_runner::{
 use notes_storage::{Asset, AssetMeta, NoteCandidate, NoteStore, SqliteNoteStore};
 
 use crate::bindings;
+use notes_i18n::t;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const BASH_SETTING: &str = "allow_desktop_bash";
@@ -169,7 +170,7 @@ impl Desktop {
         trigger: ExecutionTrigger,
     ) -> Result<ExecutionOutput> {
         if !self.code_blocks().contains(block) {
-            return Err("This code block changed; review it before running".into());
+            return Err(t!("state.code_block_changed").into());
         }
         let policy = RunnerPolicy {
             allow_bash_desktop: self.allow_bash()?,
@@ -467,7 +468,10 @@ impl Desktop {
     pub fn open(&mut self, id: NoteId) -> Result<()> {
         // Never drop staged edits when switching notes, even if a caller forgot to flush.
         self.flush_edit()?;
-        let note = self.store.get(id)?.ok_or("Note no longer exists")?;
+        let note = self
+            .store
+            .get(id)?
+            .ok_or_else(|| t!("state.note_missing"))?;
         self.flush_controls()?;
         let pinned = self.store.list_pinned_views(id)?;
         self.leave()?;
@@ -509,7 +513,7 @@ impl Desktop {
 
         let markdown = "# Pizza dough
 
-Place the cursor on Servings and use the numeric controls. Try What if to preview a change.
+Place the cursor on Servings and use the numeric controls.
 
 Servings: 4
 Flour per serving: 125
@@ -609,7 +613,11 @@ Flour per serving: 125
 
     #[cfg(test)]
     pub fn delete(&mut self) -> Result<()> {
-        let id = self.note.as_ref().ok_or("No note selected")?.id;
+        let id = self
+            .note
+            .as_ref()
+            .ok_or_else(|| t!("state.no_note_selected"))?
+            .id;
         self.delete_note_by_id(id)
     }
 
@@ -642,7 +650,10 @@ Flour per serving: 125
     /// Copies a note next to the original (same folder/parent) as "Title (copy)" and opens it.
     pub fn duplicate_note(&mut self, id: NoteId) -> Result<NoteId> {
         self.flush_edit()?;
-        let source = self.store.get(id)?.ok_or("Note no longer exists")?;
+        let source = self
+            .store
+            .get(id)?
+            .ok_or_else(|| t!("state.note_missing"))?;
         let title = format!("{} (copy)", source.title);
         let markdown = match source.markdown.split_once('\n') {
             Some((first, rest)) if first.trim_start_matches('#').trim() == source.title => {
@@ -695,7 +706,10 @@ Flour per serving: 125
     }
 
     pub fn stage_edit(&mut self, markdown: String) -> Result<()> {
-        let note = self.note.as_mut().ok_or("No note selected")?;
+        let note = self
+            .note
+            .as_mut()
+            .ok_or_else(|| t!("state.no_note_selected"))?;
         if note.markdown != markdown {
             note.title = title_from_markdown(&markdown);
             note.markdown = markdown.clone();
@@ -714,7 +728,10 @@ Flour per serving: 125
     }
 
     pub fn stage_document(&mut self, document: BlockDocument) -> Result<()> {
-        let note = self.note.as_mut().ok_or("No note selected")?;
+        let note = self
+            .note
+            .as_mut()
+            .ok_or_else(|| t!("state.no_note_selected"))?;
         let persisted = document.without_ephemeral_views();
         let markdown = persisted.to_markdown();
         if note.document.as_ref() != Some(&persisted) || note.markdown != markdown {
@@ -747,7 +764,10 @@ Flour per serving: 125
         if !self.dirty {
             return Ok(false);
         }
-        let note = self.note.clone().ok_or("No note selected")?;
+        let note = self
+            .note
+            .clone()
+            .ok_or_else(|| t!("state.no_note_selected"))?;
         let saved = self.store.upsert_note(&note)?;
         self.update_header(&saved);
         self.note = Some(saved);
@@ -763,7 +783,11 @@ Flour per serving: 125
         if self.dirty {
             self.flush_edit()?;
         } else {
-            let id = self.note.as_ref().ok_or("No note selected")?.id;
+            let id = self
+                .note
+                .as_ref()
+                .ok_or_else(|| t!("state.no_note_selected"))?
+                .id;
             self.update_edges()?;
             self.graph.mark_dirty(id);
             self.graph.mark_clean(id);
@@ -892,7 +916,10 @@ Flour per serving: 125
     pub fn intent_candidates(&self, intent: &str) -> Result<Vec<(NoteId, String)>> {
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
-        let note = self.note.as_ref().ok_or("No note selected")?;
+        let note = self
+            .note
+            .as_ref()
+            .ok_or_else(|| t!("state.no_note_selected"))?;
         for id in self.linked_note_ids() {
             if let Some(header) = self.headers.iter().find(|h| h.id == id)
                 && seen.insert(id)
@@ -934,9 +961,12 @@ Flour per serving: 125
     }
 
     pub fn install(&mut self, mut spec: ViewSpec) -> Result<()> {
-        let note = self.note.as_ref().ok_or("No note selected")?;
+        let note = self
+            .note
+            .as_ref()
+            .ok_or_else(|| t!("state.no_note_selected"))?;
         if spec.source_note != note.id || spec.label.trim().is_empty() {
-            return Err("The View Spec must name this note and have a label".into());
+            return Err(t!("state.view_spec_invalid").into());
         }
         if self.view.as_ref().is_none_or(|view| view.id != spec.id) {
             self.flush_controls()?;
@@ -956,7 +986,10 @@ Flour per serving: 125
     }
 
     pub fn pin(&mut self, pinned: bool) -> Result<()> {
-        let mut spec = self.view.clone().ok_or("No active Derived View")?;
+        let mut spec = self
+            .view
+            .clone()
+            .ok_or_else(|| t!("state.no_active_view"))?;
         if !pinned && spec.pinned {
             self.store.delete_pinned_view(spec.id)?;
             self.pinned.retain(|view| view.id != spec.id);
@@ -970,7 +1003,7 @@ Flour per serving: 125
             .pinned
             .iter()
             .position(|spec| spec.id == id)
-            .ok_or("Pinned view no longer exists")?;
+            .ok_or_else(|| t!("state.pinned_view_missing"))?;
         self.flush_controls()?;
         self.filters.clear();
         self.view = Some(self.pinned[index].clone());
@@ -992,7 +1025,10 @@ Flour per serving: 125
     }
 
     fn evaluate(&self, spec: &ViewSpec) -> Result<EvaluatedView> {
-        let note = self.note.as_ref().ok_or("No note selected")?;
+        let note = self
+            .note
+            .as_ref()
+            .ok_or_else(|| t!("state.no_note_selected"))?;
         self.evaluate_text(spec, &note.markdown, BTreeMap::new(), None)
     }
 
@@ -1003,20 +1039,13 @@ Flour per serving: 125
         bindings: Option<&bindings::Inputs>,
     ) -> Result<EvaluatedView> {
         self.evaluate_text(
-            self.view.as_ref().ok_or("No active Derived View")?,
+            self.view
+                .as_ref()
+                .ok_or_else(|| t!("state.no_active_view"))?,
             markdown,
             controls,
             bindings,
         )
-    }
-
-    #[cfg(test)]
-    pub fn evaluated_preview(
-        &self,
-        markdown: &str,
-        controls: BTreeMap<String, ControlValue>,
-    ) -> Result<EvaluatedView> {
-        self.evaluated_with_bindings(markdown, controls, None)
     }
 
     fn evaluate_text(
@@ -1026,7 +1055,10 @@ Flour per serving: 125
         controls: BTreeMap<String, ControlValue>,
         cached_bindings: Option<&bindings::Inputs>,
     ) -> Result<EvaluatedView> {
-        let note = self.note.as_ref().ok_or("No note selected")?;
+        let note = self
+            .note
+            .as_ref()
+            .ok_or_else(|| t!("state.no_note_selected"))?;
         let mut ctx = EvalContext {
             controls,
             ..EvalContext::default()
@@ -1071,26 +1103,35 @@ Flour per serving: 125
 
     #[cfg(test)]
     pub fn evaluated(&self) -> Result<EvaluatedView> {
-        self.evaluate(self.view.as_ref().ok_or("No active Derived View")?)
+        self.evaluate(
+            self.view
+                .as_ref()
+                .ok_or_else(|| t!("state.no_active_view"))?,
+        )
     }
 
     pub fn inspect(&mut self, json: &str) -> Result<()> {
-        let current = self.view.as_ref().ok_or("No active Derived View")?;
+        let current = self
+            .view
+            .as_ref()
+            .ok_or_else(|| t!("state.no_active_view"))?;
         let mut spec: ViewSpec = serde_json::from_str(json)?;
         if spec.id != current.id || spec.source_note != current.source_note {
-            return Err("The view ID and source note cannot change".into());
+            return Err(t!("state.view_id_changed").into());
         }
         for &id in &spec.referenced_notes {
             if id == current.source_note || self.store.get(id)?.is_none() {
-                return Err(
-                    "Referenced notes must exist and be distinct from the source note".into(),
-                );
+                return Err(t!("state.view_refs_invalid").into());
             }
         }
         spec.pinned = current.pinned;
         // Use the same strict schema and reference validation as compiled views without calling a provider.
-        let spec = ViewSpecCompiler::new(MockProvider(json.to_owned()))
-            .recompile_on_drift(&spec, self.note.as_ref().ok_or("No note selected")?)?;
+        let spec = ViewSpecCompiler::new(MockProvider(json.to_owned())).recompile_on_drift(
+            &spec,
+            self.note
+                .as_ref()
+                .ok_or_else(|| t!("state.no_note_selected"))?,
+        )?;
         self.evaluate(&spec)?;
         self.install(spec)
     }
@@ -1111,10 +1152,16 @@ Flour per serving: 125
     }
 
     fn control_view(&mut self) -> Result<&mut ViewSpec> {
-        let view = self.view.as_mut().ok_or("No active Derived View")?;
-        let note = self.note.as_ref().ok_or("No note selected")?;
+        let view = self
+            .view
+            .as_mut()
+            .ok_or_else(|| t!("state.no_active_view"))?;
+        let note = self
+            .note
+            .as_ref()
+            .ok_or_else(|| t!("state.no_note_selected"))?;
         if view.source_note != note.id || view.label.trim().is_empty() {
-            return Err("The View Spec must name this note and have a label".into());
+            return Err(t!("state.view_spec_invalid").into());
         }
         Ok(view)
     }
@@ -1137,7 +1184,7 @@ Flour per serving: 125
             .pinned
             .iter_mut()
             .find(|pinned| pinned.id == view.id)
-            .ok_or("Pinned view no longer exists")?;
+            .ok_or_else(|| t!("state.pinned_view_missing"))?;
         if stored.controls_state != view.controls_state {
             self.store.save_pinned_view(view)?;
             stored.controls_state.clone_from(&view.controls_state);
@@ -1146,12 +1193,18 @@ Flour per serving: 125
     }
 
     pub fn apply(&mut self) -> Result<()> {
-        let spec = self.view.as_ref().ok_or("No active Derived View")?;
+        let spec = self
+            .view
+            .as_ref()
+            .ok_or_else(|| t!("state.no_active_view"))?;
         let body = summary(&self.evaluate(spec)?);
         if body.trim().is_empty() {
-            return Err("This view has no results to apply".into());
+            return Err(t!("state.view_no_results").into());
         }
-        let note = self.note.as_ref().ok_or("No note selected")?;
+        let note = self
+            .note
+            .as_ref()
+            .ok_or_else(|| t!("state.no_note_selected"))?;
         self.edit(format!(
             "{}\n\n## {}\n\n{}\n",
             note.markdown, spec.label, body
@@ -1160,7 +1213,7 @@ Flour per serving: 125
 
     pub fn export(&self, id: NoteId, path: &Path) -> Result<()> {
         if path.extension().is_none_or(|ext| ext != "md") {
-            return Err("The export path must end in .md".into());
+            return Err(t!("state.export_path_md").into());
         }
         let markdown = self.portable_markdown(id)?;
         use std::io::Write as _;
@@ -1176,7 +1229,10 @@ Flour per serving: 125
     /// Writes the note's images, byte-for-byte, to `assets/` next to the exported file.
     /// Files are named by content hash, so an existing file already holds the same bytes.
     fn export_assets(&self, id: NoteId, path: &Path) -> Result<()> {
-        let note = self.store.get(id)?.ok_or("Note no longer exists")?;
+        let note = self
+            .store
+            .get(id)?
+            .ok_or_else(|| t!("state.note_missing"))?;
         let hashes = note.resolved_document().image_assets();
         if hashes.is_empty() {
             return Ok(());
@@ -1207,7 +1263,10 @@ Flour per serving: 125
     /// Obsidian-compatible Markdown for a note: note links become `[[Title]]` wikilinks and
     /// blocks are separated so lists, quotes and tables don't swallow the next line.
     pub fn portable_markdown(&self, id: NoteId) -> Result<String> {
-        let note = self.store.get(id)?.ok_or("Note no longer exists")?;
+        let note = self
+            .store
+            .get(id)?
+            .ok_or_else(|| t!("state.note_missing"))?;
         let titles: HashMap<String, String> = self
             .headers
             .iter()
@@ -1272,7 +1331,7 @@ Flour per serving: 125
                     ..
                 }
             ) {
-                return Err("Use an environment variable instead of storing a raw API key".into());
+                return Err(t!("state.raw_api_key").into());
             }
         }
         self.store
@@ -1593,7 +1652,7 @@ fn merge_ai_annotations(
         };
         let (display, is_loading) = match display {
             Some(display) => (display, false),
-            None if ai_pending => ("Updating…".to_owned(), true),
+            None if ai_pending => (t!("state.updating"), true),
             None => continue,
         };
         let (line, trimmed_line, span, is_section_total) =
@@ -1925,80 +1984,6 @@ mod live_regressions {
         let id = note.id;
         app.install(spec).unwrap();
         (app, id)
-    }
-
-    #[test]
-    fn scenario_evaluates_source_and_linked_controls_without_changing_the_note_or_view() {
-        use notes_domain::{LayoutDirection, ViewPrimitive};
-
-        let (mut app, id) = app_with_active_view();
-        app.edit("Count = 2".into()).unwrap();
-        let mut spec = app.view.clone().unwrap();
-        spec.extraction_rules = vec![ExtractionRule::KeyValueNumbers {
-            pattern: String::new(),
-            output_var: "counts".into(),
-        }];
-        spec.primitive = ViewPrimitive::Stack {
-            direction: LayoutDirection::Vertical,
-            children: vec![
-                ViewPrimitive::Slider {
-                    id: "count".into(),
-                    label: "Count".into(),
-                    min: 1.0,
-                    max: 10.0,
-                    step: 1.0,
-                    default_value: 1.0,
-                    bind: None,
-                },
-                ViewPrimitive::Metric {
-                    label: "Result".into(),
-                    value: Expr::Add(
-                        Box::new(Expr::Add(
-                            Box::new(Expr::Sum(Box::new(Expr::Var("counts".into())))),
-                            Box::new(Expr::Control("count".into())),
-                        )),
-                        Box::new(Expr::Control("extra".into())),
-                    ),
-                    unit: None,
-                },
-                ViewPrimitive::Slider {
-                    id: "extra".into(),
-                    label: "Extra".into(),
-                    min: 1.0,
-                    max: 10.0,
-                    step: 1.0,
-                    default_value: 1.0,
-                    bind: None,
-                },
-            ],
-        };
-        app.install(spec).unwrap();
-        app.pin(true).unwrap();
-        let expected_live = app.evaluated().unwrap();
-        let preview = app
-            .evaluated_preview(
-                "Count = 7",
-                [("extra".into(), ControlValue::Number(3.0))].into(),
-            )
-            .unwrap();
-        let result = |view| match view {
-            EvaluatedView::Stack { children, .. } => match &children[1] {
-                EvaluatedView::Metric { value, .. } => value.clone(),
-                other => panic!("expected metric, got {other:?}"),
-            },
-            other => panic!("expected stack, got {other:?}"),
-        };
-        assert_eq!(result(expected_live.clone()), EvalValue::Number(5.0));
-        assert_eq!(result(preview), EvalValue::Number(17.0));
-        assert_eq!(app.evaluated().unwrap(), expected_live);
-        assert_eq!(app.note.as_ref().unwrap().markdown, "Count = 2");
-        assert_eq!(app.store.get(id).unwrap().unwrap().markdown, "Count = 2");
-        assert!(
-            app.store.list_pinned_views(id).unwrap()[0]
-                .controls_state
-                .is_empty()
-        );
-        assert!(!app.is_dirty());
     }
 
     #[test]

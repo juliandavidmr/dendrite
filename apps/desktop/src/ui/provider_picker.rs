@@ -16,6 +16,7 @@ use gpui_component::{
 };
 use notes_context::{Exec, SystemExec};
 use notes_domain::{CloudProviderKind, DesktopCli, ProviderConfig};
+use notes_i18n::t;
 
 use super::{
     Editor, icons, report,
@@ -273,9 +274,10 @@ impl Editor {
         {
             let model = settings::provider_model(&route);
             if self.apply_default_route(route, window, cx) {
-                self.status.set_info(format!(
-                    "AI ready: {model} via {}",
-                    settings::provider_label(kind)
+                self.status.set_info(t!(
+                    "providers.ai_ready",
+                    model = model,
+                    provider = settings::provider_label(kind)
                 ));
             }
         }
@@ -283,8 +285,7 @@ impl Editor {
             if self.provider_configured() {
                 self.picker.guide = None;
             } else {
-                self.status
-                    .set_info("Nothing found yet. Finish the steps, then check again.");
+                self.status.set_info(t!("providers.nothing_found"));
             }
         }
         cx.notify();
@@ -324,9 +325,10 @@ impl Editor {
         if let Some(route) = route_for(kind, model, current.as_ref(), None)
             && self.apply_default_route(route, window, cx)
         {
-            self.status.set_info(format!(
-                "Default model: {model} via {}",
-                settings::provider_label(kind)
+            self.status.set_info(t!(
+                "providers.default_model",
+                model = model,
+                provider = settings::provider_label(kind)
             ));
         }
         self.close_model_picker();
@@ -393,14 +395,13 @@ impl Editor {
                             exec.run(&osascript, &["-e".into(), script], Duration::from_secs(10));
                     })
                     .detach();
-                self.status
-                    .set_info("Opened Terminal. Come back here when it finishes.");
+                self.status.set_info(t!("providers.terminal_opened"));
                 cx.notify();
                 return;
             }
         }
         self.status
-            .set_info(format!("Copied “{command}”: run it in a terminal"));
+            .set_info(t!("providers.copied_command", command = command));
         cx.notify();
     }
 
@@ -439,9 +440,9 @@ impl Editor {
                 let focused = kind == focus;
                 let hint = match readiness {
                     Readiness::Ready | Readiness::Checking => None,
-                    Readiness::NotInstalled => Some("Not installed"),
-                    Readiness::NeedsKey => Some("No key"),
-                    Readiness::NeedsEndpoint => Some("Setup"),
+                    Readiness::NotInstalled => Some(t!("providers.not_installed")),
+                    Readiness::NeedsKey => Some(t!("providers.no_key")),
+                    Readiness::NeedsEndpoint => Some(t!("providers.setup")),
                 };
                 div()
                     .id(("picker-provider", index))
@@ -550,11 +551,11 @@ impl Editor {
                             .truncate()
                             .text_size(px(theme::TEXT_UI_TINY))
                             .text_color(theme::ink_muted())
-                            .child("Reasoning and per-task routes are in Settings."),
+                            .child(t!("providers.reasoning_hint")),
                     )
                     .child(
                         Button::new("picker-open-settings")
-                            .label("Settings")
+                            .label(t!("providers.settings"))
                             .ghost()
                             .xsmall()
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -593,44 +594,49 @@ impl Editor {
                 .pb_1()
                 .text_size(px(theme::TEXT_UI_SMALL))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(label),
+                .child(label.clone()),
         );
         let readiness = self.readiness(kind);
         if readiness != Readiness::Ready {
-            let (message, action): (SharedString, Option<(&'static str, GuidePath, DesktopCli)>) =
+            let (message, action): (SharedString, Option<(String, GuidePath, DesktopCli)>) =
                 match (readiness, kind) {
-                    (Readiness::Checking, _) => ("Looking for installed tools…".into(), None),
+                    (Readiness::Checking, _) => (t!("providers.looking_for_tools").into(), None),
                     (
                         Readiness::NotInstalled,
                         Kind::Cli(cli @ (DesktopCli::Claude | DesktopCli::Codex)),
                     ) => (
-                        format!(
-                            "{label} isn't on this computer yet. Setup takes about two minutes."
-                        )
-                        .into(),
-                        Some(("Show me how", GuidePath::Plan, cli)),
+                        t!("providers.cli_not_installed", name = label).into(),
+                        Some((t!("providers.show_me_how"), GuidePath::Plan, cli)),
                     ),
                     (Readiness::NotInstalled, Kind::Cli(cli)) => (
-                        format!("Install `{}`, then check again.", settings::cli_binary(cli))
-                            .into(),
+                        t!(
+                            "providers.install_then_check",
+                            binary = settings::cli_binary(cli)
+                        )
+                        .into(),
                         None,
                     ),
                     (Readiness::NotInstalled, _) => (
-                        "Ollama runs models privately on this computer, for free.".into(),
-                        Some(("Show me how", GuidePath::Local, DesktopCli::Claude)),
+                        t!("providers.ollama_private").into(),
+                        Some((
+                            t!("providers.show_me_how"),
+                            GuidePath::Local,
+                            DesktopCli::Claude,
+                        )),
                     ),
                     (Readiness::NeedsKey, kind) => (
-                        format!(
-                            "Set {} where Dendrite can read it, then restart Dendrite.",
-                            settings::default_endpoint_and_key(kind).1
+                        t!(
+                            "providers.set_key_env",
+                            variable = settings::default_endpoint_and_key(kind).1
                         )
                         .into(),
-                        Some(("Show me how", GuidePath::ApiKey, DesktopCli::Claude)),
+                        Some((
+                            t!("providers.show_me_how"),
+                            GuidePath::ApiKey,
+                            DesktopCli::Claude,
+                        )),
                     ),
-                    _ => (
-                        "Needs an endpoint and a model. Add them in Settings.".into(),
-                        None,
-                    ),
+                    _ => (t!("providers.needs_endpoint").into(), None),
                 };
             let needs_settings = readiness == Readiness::NeedsEndpoint;
             let can_recheck = matches!(readiness, Readiness::NotInstalled) && action.is_none();
@@ -664,7 +670,7 @@ impl Editor {
                         .when(needs_settings, |col| {
                             col.child(
                                 Button::new("picker-endpoint-settings")
-                                    .label("Open Settings")
+                                    .label(t!("providers.open_settings"))
                                     .primary()
                                     .xsmall()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -679,7 +685,7 @@ impl Editor {
                         .when(can_recheck, |col| {
                             col.child(
                                 Button::new("picker-recheck")
-                                    .label("Check again")
+                                    .label(t!("providers.check_again"))
                                     .ghost()
                                     .xsmall()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -720,9 +726,9 @@ impl Editor {
                             .truncate()
                             .when(selected, |text| text.font_weight(FontWeight::MEDIUM))
                             .child(if model == "default" {
-                                "CLI default"
+                                t!("providers.cli_default")
                             } else {
-                                model
+                                model.to_owned()
                             }),
                     )
                     .when(cheapest == Some(model), |row| {
@@ -736,7 +742,7 @@ impl Editor {
                                 .border_color(theme::tint_warm_border())
                                 .text_size(px(theme::TEXT_UI_TINY))
                                 .text_color(theme::claude_warm())
-                                .child("cheapest"),
+                                .child(t!("providers.cheapest")),
                         )
                     })
                     .child(div().flex_none().w(px(13.)).when(selected, |slot| {
@@ -797,13 +803,13 @@ impl Editor {
                             .text_size(px(theme::TEXT_UI_SMALL))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::ink())
-                            .child("Connect an AI provider"),
+                            .child(t!("providers.connect_provider")),
                     )
                     .child(
                         div()
                             .text_size(px(theme::TEXT_UI_TINY))
                             .text_color(theme::ink_muted())
-                            .child("Dendrite works better with one. Two minutes to set up."),
+                            .child(t!("providers.nudge_detail")),
                     ),
             )
     }
@@ -817,7 +823,7 @@ impl Editor {
             GuidePath::Local => self.local_steps(cx),
             GuidePath::ApiKey => self.api_key_steps(cx),
         };
-        let tab = |id: &'static str, label: &'static str, path: GuidePath| {
+        let tab = |id: &'static str, label: String, path: GuidePath| {
             let selected = guide.path == path;
             div()
                 .id(id)
@@ -849,9 +855,9 @@ impl Editor {
                 .child(label)
         };
         let computer = if cfg!(target_os = "macos") {
-            "Free, on this Mac"
+            t!("providers.tab_local_mac")
         } else {
-            "Free, on this PC"
+            t!("providers.tab_local_pc")
         };
 
         let close = cx.listener(|this, _, _, cx| {
@@ -901,11 +907,11 @@ impl Editor {
                                             div()
                                                 .font_family(SharedString::from(theme::FONT_SERIF))
                                                 .text_size(px(22.))
-                                                .child("Connect an AI provider"),
+                                                .child(t!("providers.connect_provider")),
                                         )
                                         .child(
                                             Button::new("provider-guide-close")
-                                                .label("Not now")
+                                                .label(t!("providers.not_now"))
                                                 .ghost()
                                                 .xsmall()
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -918,9 +924,7 @@ impl Editor {
                                     div()
                                         .text_size(px(theme::TEXT_UI_SMALL))
                                         .text_color(theme::ink_muted())
-                                        .child(
-                                            "Dendrite uses AI to turn notes into views and suggestions. Pick what fits you.",
-                                        ),
+                                        .child(t!("providers.guide_intro")),
                                 ),
                         )
                         .child(
@@ -931,9 +935,17 @@ impl Editor {
                                     .bg(theme::segmented_track())
                                     .flex()
                                     .gap_0p5()
-                                    .child(tab("guide-plan", "Claude or ChatGPT plan", GuidePath::Plan))
+                                    .child(tab(
+                                        "guide-plan",
+                                        t!("providers.tab_plan"),
+                                        GuidePath::Plan,
+                                    ))
                                     .child(tab("guide-local", computer, GuidePath::Local))
-                                    .child(tab("guide-key", "API key", GuidePath::ApiKey)),
+                                    .child(tab(
+                                        "guide-key",
+                                        t!("providers.tab_api_key"),
+                                        GuidePath::ApiKey,
+                                    )),
                             ),
                         )
                         .child(
@@ -964,11 +976,15 @@ impl Editor {
                                         .min_w_0()
                                         .text_size(px(theme::TEXT_UI_TINY))
                                         .text_color(theme::ink_muted())
-                                        .child("Done? Dendrite picks the cheapest current model for you."),
+                                        .child(t!("providers.guide_footer")),
                                 )
                                 .child(
                                     Button::new("provider-guide-check")
-                                        .label(if checking { "Checking…" } else { "Check again" })
+                                        .label(if checking {
+                                            t!("providers.checking")
+                                        } else {
+                                            t!("providers.check_again")
+                                        })
                                         .primary()
                                         .small()
                                         .disabled(checking)
@@ -1022,25 +1038,25 @@ impl Editor {
                 .gap_2()
                 .text_size(px(theme::TEXT_UI_SMALL))
                 .text_color(theme::ink_muted())
-                .child("I pay for")
+                .child(t!("providers.i_pay_for"))
                 .child(product("guide-claude", "Claude", DesktopCli::Claude))
                 .child(product("guide-codex", "ChatGPT", DesktopCli::Codex))
                 .into_any_element(),
             guide_step(
                 1,
-                "Install the helper",
+                t!("providers.install_helper"),
                 if cli == DesktopCli::Codex {
-                    "Opens Terminal and installs Codex. Needs Node.js from nodejs.org."
+                    t!("providers.install_codex_detail")
                 } else {
-                    "Opens Terminal and runs the official installer."
+                    t!("providers.install_detail")
                 },
             )
             .child(command_box("guide-install-copy", install, cx))
             .child(if installed {
-                done_label("Installed")
+                done_label(t!("providers.installed"))
             } else {
                 Button::new("guide-install")
-                    .label("Install in Terminal")
+                    .label(t!("providers.install_in_terminal"))
                     .primary()
                     .xsmall()
                     .on_click(cx.listener(move |this, _, _, cx| this.run_in_terminal(install, cx)))
@@ -1049,13 +1065,13 @@ impl Editor {
             .into_any_element(),
             guide_step(
                 2,
-                "Sign in with your plan",
-                "Your browser opens to log in. No API key needed.",
+                t!("providers.sign_in_plan"),
+                t!("providers.login_detail"),
             )
             .child(command_box("guide-login-copy", login, cx))
             .child(
                 Button::new("guide-login")
-                    .label("Sign in")
+                    .label(t!("providers.sign_in"))
                     .ghost()
                     .xsmall()
                     .on_click(cx.listener(move |this, _, _, cx| this.run_in_terminal(login, cx))),
@@ -1069,25 +1085,25 @@ impl Editor {
         vec![
             guide_step(
                 1,
-                "Download Ollama",
-                "A free app that runs AI models privately, without an account.",
+                t!("providers.download_ollama"),
+                t!("providers.ollama_download_detail"),
             )
             .child(if self.settings.ollama_installed {
-                done_label("Installed")
+                done_label(t!("providers.installed"))
             } else {
                 Button::new("guide-ollama-download")
-                    .label("Open download page")
+                    .label(t!("providers.open_download_page"))
                     .primary()
                     .xsmall()
                     .on_click(|_, _, cx| cx.open_url(OLLAMA_DOWNLOAD_URL))
                     .into_any_element()
             })
             .into_any_element(),
-            guide_step(2, "Get a model", "About 5 GB, downloaded once.")
+            guide_step(2, t!("providers.get_model"), t!("providers.model_size"))
                 .child(command_box("guide-pull-copy", PULL, cx))
                 .child(
                     Button::new("guide-pull")
-                        .label("Run in Terminal")
+                        .label(t!("providers.run_in_terminal"))
                         .ghost()
                         .xsmall()
                         .on_click(cx.listener(|this, _, _, cx| this.run_in_terminal(PULL, cx))),
@@ -1101,19 +1117,19 @@ impl Editor {
         vec![
             guide_step(
                 1,
-                "Expose your key",
-                "Dendrite reads it from the environment and never stores it. OPENAI_API_KEY and GEMINI_API_KEY work too.",
+                t!("providers.expose_key"),
+                t!("providers.expose_key_detail"),
             )
             .child(command_box("guide-key-copy", SETENV, cx))
             .into_any_element(),
             guide_step(
                 2,
-                "Restart Dendrite",
-                "Keys are read at launch. Custom endpoints go in Settings.",
+                t!("providers.restart_dendrite"),
+                t!("providers.restart_detail"),
             )
             .child(
                 Button::new("guide-key-settings")
-                    .label("Open Settings")
+                    .label(t!("providers.open_settings"))
                     .ghost()
                     .xsmall()
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1130,7 +1146,7 @@ impl Editor {
 }
 
 /// A numbered step: badge, title, one line of detail; callers append its actions.
-fn guide_step(number: usize, title: &'static str, detail: &'static str) -> Div {
+fn guide_step(number: usize, title: String, detail: String) -> Div {
     div().flex().flex_col().items_start().gap_2().child(
         div()
             .flex()
@@ -1210,14 +1226,14 @@ fn command_box(
                 .hover(|copy| copy.bg(theme::sidebar_hover()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()));
-                    this.status.set_info("Copied");
+                    this.status.set_info(t!("providers.copied"));
                     cx.notify();
                 }))
                 .child(icons::icon_sized(icons::COPY, 12.5, theme::ink_muted())),
         )
 }
 
-fn done_label(text: &'static str) -> AnyElement {
+fn done_label(text: String) -> AnyElement {
     div()
         .ml(px(30.))
         .flex()

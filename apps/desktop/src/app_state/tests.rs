@@ -543,7 +543,7 @@ fn example_2_masa_de_pizza_bindings_annotations_and_smart_step() {
 }
 
 #[test]
-fn example_3_presupuesto_table_cell_and_what_if_non_slider_edits() {
+fn example_3_presupuesto_table_cell_and_non_slider_edits() {
     use notes_eval::{DocumentEdit, apply_document_edits};
 
     let md = "# Presupuesto Q3\n\n| Área | Presupuesto | Gastado | Estado |\n| --- | --- | --- | --- |\n| Infra | 4500 | 3200 | Activo |\n| Diseño | 2800 | 2600 | Activo |\n\n- [ ] Revisar Infra\n";

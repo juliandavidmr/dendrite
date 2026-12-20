@@ -50,6 +50,11 @@ fn allowed(
             &["serde", "serde_json", "uuid"],
         ),
         "notes-context" => ("crates/notes-context", &[], &["serde", "serde_json"]),
+        "notes-i18n" => (
+            "crates/notes-i18n",
+            &[],
+            &["rust-i18n", "serde_yaml", "sys-locale"],
+        ),
         "notes-desktop" => (
             "apps/desktop",
             &[
@@ -61,6 +66,7 @@ fn allowed(
                 "notes-runner",
                 "notes-sync",
                 "notes-context",
+                "notes-i18n",
             ],
             &[
                 "core-foundation",
@@ -122,8 +128,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    if metadata.packages.len() != 11 {
-        return Err("Expected eleven workspace packages".into());
+    if metadata.packages.len() != 12 {
+        return Err("Expected twelve workspace packages".into());
     }
     println!(
         "Layer boundaries valid ({} packages)",

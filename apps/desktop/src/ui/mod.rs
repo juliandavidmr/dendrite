@@ -9,6 +9,7 @@ mod context_view;
 mod derived;
 #[cfg(test)]
 mod editor_tests;
+mod error_text;
 pub mod icons;
 mod image_block;
 mod inline;
@@ -49,6 +50,7 @@ use notes_domain::{
     AiRoutingConfig, CompiledInlineCalc, FolderId, InlineCalcKind, Note, NoteId, ProactiveAnalysis,
     ProviderConfig, Suggestion, TaskCategory, ViewSpec, ViewSpecId,
 };
+use notes_i18n::t;
 use notes_storage::NoteCandidate;
 use theme::SingleLine as _;
 
@@ -210,22 +212,27 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-fn field(placeholder: &str, window: &mut Window, cx: &mut Context<Editor>) -> InputEntity {
-    cx.new(|cx| InputState::new(window, cx).placeholder(placeholder.to_owned()))
+fn field(placeholder: String, window: &mut Window, cx: &mut Context<Editor>) -> InputEntity {
+    cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
 }
 
 /// Records `result` in the status line: errors stay until dismissed, successes only replace
 /// the status when `success` is non-empty (routine saves are silent, like Notion).
-fn report<T>(status: &mut status::Status, result: Result<T>, success: &'static str) -> Option<T> {
+fn report<T>(
+    status: &mut status::Status,
+    result: Result<T>,
+    success: impl Into<String>,
+) -> Option<T> {
     match result {
         Ok(value) => {
+            let success: String = success.into();
             if !success.is_empty() {
                 status.set_info(success);
             }
             Some(value)
         }
         Err(error) => {
-            status.set_error(error.to_string());
+            status.set_error(error_text::localize(&*error));
             None
         }
     }
@@ -237,15 +244,15 @@ impl Editor {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .multi_line(true)
-                .placeholder("Start writing… Type @ to link a note.")
+                .placeholder(t!("app.placeholder.editor"))
         });
-        let search = field("Search notes", window, cx);
-        let folder_input = field("Folder name", window, cx);
-        let ask = field("Ask Dendrite to create a view…", window, cx);
-        let refine = field("Refine this view…", window, cx);
+        let search = field(t!("app.placeholder.search"), window, cx);
+        let folder_input = field(t!("app.placeholder.folder_name"), window, cx);
+        let ask = field(t!("app.placeholder.ask_view"), window, cx);
+        let refine = field(t!("app.placeholder.refine_view"), window, cx);
         let inspector = cx.new(|cx| InputState::new(window, cx).multi_line(true).rows(12));
         let settings = settings::Settings::new(window, cx);
-        let palette_input = field("Search notes or type a command…", window, cx);
+        let palette_input = field(t!("app.placeholder.palette"), window, cx);
         let subscriptions = vec![
             cx.subscribe_in(
                 &palette_input,
@@ -374,6 +381,8 @@ impl Editor {
             _subscriptions: subscriptions,
         };
         editor.restore_ui_state();
+        // The saved language may differ from the system one the menus were built with.
+        cx.set_menus(actions::menus());
         theme::apply(window, cx);
         editor
             ._subscriptions
@@ -705,7 +714,10 @@ impl Editor {
                             editor.refresh_analysis_for_context(window, cx);
                         }
                         Err(error) => {
-                            editor.status.set_error(format!("AI: {error}"));
+                            editor.status.set_error(t!(
+                                "app.ai_error",
+                                error = error_text::localize(&error)
+                            ));
                         }
                         Ok(_) => {}
                     }
@@ -811,7 +823,7 @@ impl Editor {
 
     pub(super) fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let intent = self.ask.read(cx).value().trim().to_owned();
-        if self.is_scenario() || intent.is_empty() || !self.flush_editor(cx) {
+        if intent.is_empty() || !self.flush_editor(cx) {
             return;
         }
         if let Some(candidates) =
@@ -941,9 +953,7 @@ impl Editor {
                 }
                 match result {
                     Ok(JobResult::View(view)) => {
-                        if !editor.is_scenario()
-                            && report(&mut editor.status, editor.state.install(*view), "").is_some()
-                        {
+                        if report(&mut editor.status, editor.state.install(*view), "").is_some() {
                             editor.activate_view_ui();
                         }
                     }
@@ -956,7 +966,7 @@ impl Editor {
                         let empty =
                             analysis.suggestions.is_empty() && analysis.inline_calcs.is_empty();
                         if empty {
-                            editor.status.set_info("No additional suggestions");
+                            editor.status.set_info(t!("app.no_more_suggestions"));
                         }
                         if selected_analysis {
                             editor.install_analysis(&note_markdown, analysis);
@@ -972,7 +982,7 @@ impl Editor {
                     }
                     Err(error) => editor
                         .status
-                        .set_error(format!("Could not generate the view: {error}")),
+                        .set_error(t!("app.view_failed", error = error_text::localize(&error))),
                 }
                 cx.notify();
             });
@@ -984,7 +994,13 @@ impl Editor {
         if !self.flush_editor(cx) {
             return;
         }
-        if report(&mut self.status, self.state.apply(), "Applied to note").is_some() {
+        if report(
+            &mut self.status,
+            self.state.apply(),
+            t!("app.applied_to_note"),
+        )
+        .is_some()
+        {
             self.load_editor(window, cx);
         }
     }
@@ -999,7 +1015,8 @@ impl Editor {
             return;
         }
         let dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
-        let path = cx.prompt_for_new_path(&dir, Some("Note.md"));
+        let default_name = t!("app.export_default_name");
+        let path = cx.prompt_for_new_path(&dir, Some(default_name.as_str()));
         cx.spawn_in(window, async move |this, cx| {
             let result = path.await;
             let _ = this.update_in(cx, |this, _, cx| {
@@ -1008,12 +1025,12 @@ impl Editor {
                         report(
                             &mut this.status,
                             this.state.export(id, &path),
-                            "Exported Markdown",
+                            t!("app.exported_markdown"),
                         );
                     }
                     Ok(Ok(None)) => {}
-                    Ok(Err(error)) => this.status.set_error(error.to_string()),
-                    Err(_) => this.status.set_info("Export picker closed"),
+                    Ok(Err(error)) => this.status.set_error(error_text::localize(&*error)),
+                    Err(_) => this.status.set_info(t!("app.export_picker_closed")),
                 }
                 cx.notify();
             });
@@ -1145,7 +1162,7 @@ impl Editor {
                 .map(|id| id.0.to_string().chars().take(8).collect::<String>())
                 .collect::<Vec<_>>()
                 .join(" → ");
-            format!("Dependency cycle: {labels}")
+            t!("app.dependency_cycle", labels = labels)
         });
         let is_macos = cfg!(target_os = "macos");
         let left_pad = if !self.sidebar && is_macos && !window.is_fullscreen() {
@@ -1168,9 +1185,9 @@ impl Editor {
         let views_panel_open = self.views_panel;
         let ai_processing = self.suggest_busy || self.busy;
         let ai_tooltip = if self.busy {
-            "Generating view… Click to cancel"
+            t!("app.generating_view_tooltip")
         } else {
-            "Analyzing note… Click to cancel"
+            t!("app.analyzing_note_tooltip")
         };
         let views_icon_color = if views_panel_open || total_views_count > 0 {
             theme::claude_warm()
@@ -1204,7 +1221,7 @@ impl Editor {
                     .when(!self.sidebar, |left| {
                         left.child(
                             Button::new("sidebar-toggle")
-                                .tooltip("Show sidebar")
+                                .tooltip(t!("app.show_sidebar"))
                                 .ghost()
                                 .small()
                                 .compact()
@@ -1230,7 +1247,7 @@ impl Editor {
                                 .size(px(28.))
                                 .px_0()
                                 .rounded(px(theme::RADIUS_MD))
-                                .tooltip("Settings")
+                                .tooltip(t!("app.settings"))
                                 .child(icons::icon_sized(icons::SETTINGS, 15.0, theme::ink_muted()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_settings(window, cx)
@@ -1287,7 +1304,7 @@ impl Editor {
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme::sidebar_hover()))
                                         .tooltip(move |window, cx| {
-                                            Tooltip::new(ai_tooltip).build(window, cx)
+                                            Tooltip::new(ai_tooltip.clone()).build(window, cx)
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.cancel_job();
@@ -1306,7 +1323,7 @@ impl Editor {
                                     .when(total_views_count > 0, |b| b.h(px(28.)).px_2())
                                     .rounded(px(theme::RADIUS_MD))
                                     .when(views_panel_open, |b| b.bg(theme::sidebar_active()))
-                                    .tooltip("Ask Dendrite & views")
+                                    .tooltip(t!("app.ask_views"))
                                     .child(
                                         div()
                                             .flex()
@@ -1346,7 +1363,7 @@ impl Editor {
                                     .size(px(28.))
                                     .px_0()
                                     .rounded(px(theme::RADIUS_MD))
-                                    .tooltip("Note actions")
+                                    .tooltip(t!("app.note_actions"))
                                     .child(icons::icon_sized(
                                         icons::MORE_HORIZONTAL,
                                         16.0,
@@ -1396,7 +1413,7 @@ impl Editor {
                 )
                 .child(
                     Button::new("dismiss-status-error")
-                        .label("Dismiss")
+                        .label(t!("app.dismiss"))
                         .ghost()
                         .xsmall()
                         .compact()
@@ -1455,7 +1472,7 @@ impl Editor {
                         div()
                             .text_size(px(14.5))
                             .text_color(theme::ink_muted())
-                            .child("Write plain notes that compute and project live views."),
+                            .child(t!("app.empty.tagline")),
                     )
                     .child(
                         div()
@@ -1465,7 +1482,7 @@ impl Editor {
                             .gap_2()
                             .child(
                                 Button::new("empty-new")
-                                    .label("+ New note")
+                                    .label(t!("app.empty.new_note"))
                                     .primary()
                                     .small()
                                     .rounded(px(theme::RADIUS_MD))
@@ -1477,7 +1494,7 @@ impl Editor {
                             )
                             .child(
                                 Button::new("empty-try-example")
-                                    .label("Try an interactive note")
+                                    .label(t!("app.empty.try_example"))
                                     .custom(theme::subtle_button(cx))
                                     .small()
                                     .rounded(px(theme::RADIUS_MD))
@@ -1494,7 +1511,7 @@ impl Editor {
                             )
                             .child(
                                 Button::new("empty-new-folder")
-                                    .label("New folder")
+                                    .label(t!("app.empty.new_folder"))
                                     .custom(theme::subtle_button(cx))
                                     .small()
                                     .rounded(px(theme::RADIUS_MD))
@@ -1655,7 +1672,7 @@ fn format_annotation_label(
     is_loading: bool,
 ) -> String {
     if is_loading {
-        return "Updating…".to_owned();
+        return t!("app.updating");
     }
     match kind {
         InlineCalcKind::Equality => {

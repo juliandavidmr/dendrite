@@ -1,0 +1,138 @@
+_version: 2
+# Texts for error types of the domain crates (notes-ai, notes-eval, notes-runner, notes-storage,
+# notes-sync). Those crates stay language-neutral; apps map their variants to these keys.
+errors.ai.provider_disabled:
+  en: AI provider is disabled
+  es: El proveedor de IA está desactivado
+errors.ai.missing_api_key:
+  en: Cloud AI API key is not configured
+  es: La clave de API de la IA en la nube no está configurada
+errors.ai.invalid_endpoint:
+  en: Invalid AI endpoint
+  es: Endpoint de IA no válido
+errors.ai.unsupported_platform:
+  en: AI transport is unavailable on this platform
+  es: La conexión con la IA no está disponible en esta plataforma
+errors.ai.transport_failed:
+  en: AI HTTP request failed
+  es: Falló la solicitud HTTP a la IA
+errors.ai.cli_not_found:
+  en: "Desktop CLI not found: %{cli}"
+  es: "No se encontró la CLI de escritorio: %{cli}"
+errors.ai.cli_failed:
+  en: "AI CLI failed: %{message}"
+  es: "Falló la CLI de IA: %{message}"
+errors.ai.invalid_response:
+  en: Invalid AI response
+  es: Respuesta de IA no válida
+errors.ai.invalid_selection:
+  en: Selection is not a valid UTF-8 byte range
+  es: La selección no es un rango de bytes UTF-8 válido
+errors.ai.invalid_view_spec:
+  en: Invalid View Spec
+  es: View Spec no válida
+errors.eval.missing_variable:
+  en: "Unknown variable: %{name}"
+  es: "Variable desconocida: %{name}"
+errors.eval.missing_control:
+  en: "Unknown control: %{name}"
+  es: "Control desconocido: %{name}"
+errors.eval.missing_note:
+  en: "Unknown note: %{id}"
+  es: "Nota desconocida: %{id}"
+errors.eval.missing_note_variable:
+  en: "Unknown variable %{name} in note %{id}"
+  es: "Variable %{name} desconocida en la nota %{id}"
+errors.eval.missing_field:
+  en: "Unknown field: %{field}"
+  es: "Campo desconocido: %{field}"
+errors.eval.type_mismatch:
+  en: "Expected %{expected}"
+  es: "Se esperaba %{expected}"
+errors.eval.division_by_zero:
+  en: Division by zero
+  es: División por cero
+errors.eval.non_finite_number:
+  en: Non-finite number
+  es: Número no finito
+errors.eval.empty_aggregate:
+  en: Cannot aggregate an empty collection
+  es: No se puede agregar una colección vacía
+errors.eval.depth_limit:
+  en: View Spec nesting limit exceeded
+  es: Se superó el límite de anidamiento de la View Spec
+errors.runner.manual_trigger_required:
+  en: Code execution requires a manual user click
+  es: Ejecutar código requiere un clic manual
+errors.runner.javascript_disabled:
+  en: JavaScript execution is disabled
+  es: La ejecución de JavaScript está desactivada
+errors.runner.bash_opt_in_required:
+  en: Bash execution is turned off. Enable it in Settings → Code execution → Allow Desktop Bash Execution
+  es: La ejecución de Bash está desactivada. Actívala en Ajustes → Ejecución de código → Permitir ejecución de Bash en escritorio
+errors.runner.unsupported_on_web:
+  en: Bash is unavailable on the web
+  es: Bash no está disponible en la web
+errors.runner.bash_unavailable:
+  en: Desktop Bash requires Unix and /bin/bash
+  es: Bash en escritorio requiere Unix y /bin/bash
+errors.runner.step_limit_exceeded:
+  en: JavaScript execution exhausted its step budget
+  es: La ejecución de JavaScript agotó su límite de pasos
+errors.runner.javascript:
+  en: "JavaScript: %{reason}"
+  es: "JavaScript: %{reason}"
+errors.runner.bash_io:
+  en: "Bash: %{reason}"
+  es: "Bash: %{reason}"
+errors.store.stale_revision:
+  en: The note was updated elsewhere. Reopen it before saving.
+  es: La nota se actualizó en otro lugar. Vuelve a abrirla antes de guardar.
+errors.store.note_not_found:
+  en: Note %{id} was not found.
+  es: No se encontró la nota %{id}.
+errors.store.folder_not_found:
+  en: Folder %{id} was not found.
+  es: No se encontró la carpeta %{id}.
+errors.store.max_depth_exceeded:
+  en: Maximum nesting depth of %{max} levels exceeded.
+  es: Se superó la profundidad máxima de %{max} niveles.
+errors.store.cycle_detected:
+  en: Cannot move an item inside itself or one of its descendants.
+  es: No se puede mover un elemento dentro de sí mismo o de uno de sus descendientes.
+errors.store.invalid_folder_name:
+  en: Folder name cannot be empty.
+  es: El nombre de la carpeta no puede estar vacío.
+errors.store.unsupported_schema:
+  en: "Unsupported storage schema: %{version}."
+  es: "Esquema de almacenamiento no compatible: %{version}."
+errors.store.unsupported_image:
+  en: Unsupported image. Use PNG, JPEG, WebP, GIF, BMP, TIFF or SVG.
+  es: Imagen no compatible. Usa PNG, JPEG, WebP, GIF, BMP, TIFF o SVG.
+errors.store.asset_too_large:
+  en: The image is larger than %{max} MiB.
+  es: La imagen pesa más de %{max} MiB.
+errors.sync.authentication_failed:
+  en: sync envelope authentication failed
+  es: falló la autenticación del paquete de sincronización
+errors.sync.clock_exhausted:
+  en: hybrid logical clock exhausted
+  es: se agotó el reloj lógico híbrido
+errors.sync.invalid_local_timestamp:
+  en: local timestamp must advance the replica clock
+  es: la marca de tiempo local debe avanzar el reloj de la réplica
+errors.sync.conflicting_timestamp:
+  en: conflicting operations at %{timestamp}
+  es: operaciones en conflicto en %{timestamp}
+errors.sync.unsupported_version:
+  en: unsupported sync version %{version}
+  es: versión de sincronización no compatible %{version}
+errors.sync.unpinned_view:
+  en: only pinned views can be synced
+  es: solo se pueden sincronizar las vistas fijadas
+errors.sync.message_too_large:
+  en: sync message exceeds the ChaCha20 counter limit
+  es: el mensaje de sincronización supera el límite del contador ChaCha20
+errors.sync.codec:
+  en: invalid sync JSON payload
+  es: contenido JSON de sincronización no válido

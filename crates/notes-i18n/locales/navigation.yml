@@ -1,0 +1,185 @@
+_version: 2
+# Sidebar, trash, breadcrumbs, command palette and context menu.
+sidebar.folder_fallback:
+  en: "folder"
+  es: "carpeta"
+sidebar.new_subfolder_in:
+  en: "New subfolder in %{name}"
+  es: "Nueva subcarpeta en %{name}"
+sidebar.new_folder:
+  en: "New folder"
+  es: "Nueva carpeta"
+sidebar.rename_folder:
+  en: "Rename folder"
+  es: "Renombrar carpeta"
+sidebar.choose_model:
+  en: "Choose an AI model"
+  es: "Elige un modelo de IA"
+sidebar.collapse:
+  en: "Collapse sidebar"
+  es: "Contraer barra lateral"
+sidebar.expand:
+  en: "Click to expand sidebar"
+  es: "Haz clic para expandir la barra lateral"
+sidebar.resize:
+  en: "Drag to resize sidebar"
+  es: "Arrastra para cambiar el ancho de la barra lateral"
+sidebar.new_note:
+  en: "New note"
+  es: "Nueva nota"
+sidebar.trash:
+  en: "Trash"
+  es: "Papelera"
+sidebar.settings:
+  en: "Settings"
+  es: "Ajustes"
+sidebar.folder_name_empty:
+  en: "Folder name cannot be empty"
+  es: "El nombre de la carpeta no puede estar vacío"
+sidebar.folder_created:
+  en: "Folder created"
+  es: "Carpeta creada"
+sidebar.folder_renamed:
+  en: "Folder renamed"
+  es: "Carpeta renombrada"
+trash.title:
+  en: "Trash"
+  es: "Papelera"
+trash.done:
+  en: "Done"
+  es: "Listo"
+trash.restore:
+  en: "Restore"
+  es: "Restaurar"
+trash.restored:
+  en: "Restored"
+  es: "Nota restaurada"
+trash.delete_forever:
+  en: "Delete forever"
+  es: "Eliminar para siempre"
+trash.deleted_permanently:
+  en: "Deleted permanently"
+  es: "Nota eliminada permanentemente"
+trash.empty:
+  en: "Trash is empty. Deleted notes appear here."
+  es: "La papelera está vacía. Las notas eliminadas aparecen aquí."
+breadcrumbs.untitled:
+  en: "Untitled"
+  es: "Sin título"
+breadcrumbs.linked_mentions.one:
+  en: "%{count} linked mention"
+  es: "%{count} mención enlazada"
+breadcrumbs.linked_mentions.other:
+  en: "%{count} linked mentions"
+  es: "%{count} menciones enlazadas"
+palette.hint_open:
+  en: "↵ open   esc dismiss"
+  es: "↵ abrir   esc cerrar"
+palette.hint_run:
+  en: "↵ run   esc dismiss"
+  es: "↵ ejecutar   esc cerrar"
+palette.hint_link:
+  en: "↵ link   esc dismiss"
+  es: "↵ enlazar   esc cerrar"
+palette.create_note:
+  en: "Create “%{title}”"
+  es: "Crear “%{title}”"
+palette.link_to:
+  en: "Link to %{url}"
+  es: "Enlazar a %{url}"
+palette.no_matches:
+  en: "No matches"
+  es: "Sin coincidencias"
+palette.command.new_note:
+  en: "Create new note"
+  es: "Crear nota nueva"
+palette.command.new_folder:
+  en: "Create new folder"
+  es: "Crear carpeta nueva"
+palette.command.quick_switcher:
+  en: "Quick switcher: open note"
+  es: "Cambio rápido: abrir nota"
+palette.command.search_notes:
+  en: "Search all notes"
+  es: "Buscar en todas las notas"
+palette.command.go_back:
+  en: "Navigate back"
+  es: "Ir atrás"
+palette.command.go_forward:
+  en: "Navigate forward"
+  es: "Ir adelante"
+palette.command.toggle_sidebar:
+  en: "Toggle sidebar"
+  es: "Mostrar u ocultar barra lateral"
+palette.command.toggle_views_panel:
+  en: "Toggle views panel"
+  es: "Mostrar u ocultar panel de vistas"
+palette.command.toggle_theme:
+  en: "Toggle light/dark theme"
+  es: "Cambiar tema claro/oscuro"
+palette.command.export_note:
+  en: "Export current note as Markdown"
+  es: "Exportar nota actual como Markdown"
+palette.command.move_note_to_trash:
+  en: "Move current note to trash"
+  es: "Mover nota actual a la papelera"
+palette.command.open_trash:
+  en: "Open trash"
+  es: "Abrir papelera"
+palette.command.open_settings:
+  en: "Open settings"
+  es: "Abrir ajustes"
+menu.new_subnote:
+  en: "New sub-note"
+  es: "Nueva subnota"
+menu.move_to_root:
+  en: "Move to root"
+  es: "Mover a la raíz"
+menu.note_moved_to_root:
+  en: "Moved to root"
+  es: "Nota movida a la raíz"
+menu.folder_moved_to_root:
+  en: "Moved folder to root"
+  es: "Carpeta movida a la raíz"
+menu.export_markdown:
+  en: "Export as Markdown"
+  es: "Exportar como Markdown"
+menu.duplicate:
+  en: "Duplicate"
+  es: "Duplicar"
+menu.copy_link:
+  en: "Copy link"
+  es: "Copiar enlace"
+menu.link_copied:
+  en: "Link copied"
+  es: "Enlace copiado"
+menu.move_to_trash:
+  en: "Move to trash"
+  es: "Mover a la papelera"
+menu.new_note_in_folder:
+  en: "New note in folder"
+  es: "Nueva nota en la carpeta"
+menu.new_subfolder:
+  en: "New subfolder"
+  es: "Nueva subcarpeta"
+menu.new_subfolder_max_depth:
+  en: "New subfolder (max depth)"
+  es: "Nueva subcarpeta (profundidad máxima)"
+menu.rename_folder:
+  en: "Rename folder"
+  es: "Renombrar carpeta"
+menu.delete_folder:
+  en: "Delete folder"
+  es: "Eliminar carpeta"
+menu.confirm_delete_folder:
+  en: "Confirm delete folder"
+  es: "Confirmar eliminación de carpeta"
+menu.folder_deleted:
+  en: "Folder deleted"
+  es: "Carpeta eliminada"
+menu.new_note:
+  en: "New note"
+  es: "Nueva nota"
+menu.new_folder:
+  en: "New folder"
+  es: "Nueva carpeta"

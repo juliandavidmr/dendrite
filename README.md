@@ -32,7 +32,6 @@ Dendrite reads what you write, understands the context, and acts on it: it does 
 | ✨ | **Proactive suggestions** | Dendrite proposes useful views for each note without being asked. |
 | 📊 | **Interactive views** | Ask for a table, chart, checklist, grouped list, or simulator in one sentence. Pin the ones you want to keep. |
 | 🎚️ | **Live controls** | Nudge any named number with **−** / **+**, or drag a slider, and every linked result updates. |
-| 🔮 | **What-if scenarios** | Preview a change across the whole note, then **Apply** or **Discard** it. |
 | 🔗 | **Linked notes** | Type `@` to reference another note and use its content in views. |
 | ▶️ | **Runnable code blocks** | Run JavaScript in a sandbox, or Bash on desktop. Nothing runs unless you click **Run**. |
 | 💾 | **Local-first and portable** | Data stays in SQLite on your machine, exports as Markdown, and syncs through encrypted files. |
@@ -76,7 +75,7 @@ Income: $3,200
 > [!question] How much can I save this month?
 ```
 
-Dendrite answers the question inline. Ask for *"a pie chart of my expenses and a slider for groceries"* to get a view you can play with; **What if** shows what changes before you **Apply** it.
+Dendrite answers the question inline. Ask for *"a pie chart of my expenses and a slider for groceries"* to get a view you can play with.
 
 </details>
 
@@ -183,7 +182,7 @@ subtotal = hours * rate
 Total with 19% tax: subtotal * 1.19 =
 ```
 
-Change `hours` or `rate` in place to update the quote. Use **What if** to compare a discounted rate before you send it.
+Change `hours` or `rate` in place to update the quote.
 
 </details>
 
@@ -225,13 +224,9 @@ Download an installer from [GitHub Releases](https://github.com/juliandavidmr/De
 </details>
 
 <details>
-<summary><strong>🎚️ Live controls and what-if scenarios</strong></summary>
+<summary><strong>🎚️ Live controls</strong></summary>
 
 Place the caret on a number's line and use **−** or **+** to adjust it, or **Edit** to enter a specific value. Controls in a view can be linked to a number in the note.
-
-- **What if** previews changes without writing to the note.
-- **Apply** writes the changes listed under **Will apply**; **Discard** drops them.
-- **Result preview** shows how metrics respond without storing their calculated values.
 
 </details>
 
