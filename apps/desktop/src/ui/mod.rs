@@ -153,7 +153,6 @@ pub struct Editor {
     sidebar: bool,
     sidebar_width: f32,
     views_panel: bool,
-    writing_scroll: gpui::ScrollHandle,
     inspecting: bool,
     show_settings: bool,
     annotations_dirty: bool,
@@ -334,7 +333,6 @@ impl Editor {
             sidebar: true,
             sidebar_width: theme::SIDEBAR_WIDTH,
             views_panel: false,
-            writing_scroll: gpui::ScrollHandle::new(),
             inspecting: false,
             show_settings: false,
             annotations_dirty: true,
@@ -443,7 +441,6 @@ impl Editor {
         self.cancel_suggest_job();
         self.code_output.clear();
         self.selection = None;
-        self.writing_scroll = gpui::ScrollHandle::new();
         self.ai_suggestions.clear();
         self.ai_inline_calcs.clear();
         self.ai_calc_snapshots = InlineCalcSnapshot::default();

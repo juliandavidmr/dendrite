@@ -7,7 +7,7 @@ use std::{
 use gpui::{
     AnyElement, Bounds, Context, Corner, EntityInputHandler, Focusable, FontStyle, FontWeight,
     HighlightStyle, KeyDownEvent, MouseButton, Pixels, Point, SharedString, StyledText,
-    UnderlineStyle, Window, anchored, deferred, div, point, prelude::*, px,
+    UnderlineStyle, Window, anchored, deferred, div, list, point, prelude::*, px,
 };
 use gpui_component::{
     RopeExt as _, Sizable, StyledExt,
@@ -510,7 +510,30 @@ pub(super) struct BlockEditorState {
     pub images: std::collections::HashMap<String, Option<super::image_block::LoadedImage>>,
     /// Image being resized and its live width percentage, committed on mouse up.
     pub image_resize: Option<(BlockId, u8)>,
+    /// Virtualized block rows plus one trailing item (add-block button and backlinks): only
+    /// rows near the viewport are built, laid out and painted each frame.
+    pub list: gpui::ListState,
+    /// Block ids the list state was last spliced for, to keep cached row heights and the
+    /// scroll position across edits.
+    list_ids: Vec<BlockId>,
+    /// Block whose row the list keeps rendered while it is scrolled out of view, so the
+    /// focused input keeps receiving keys.
+    list_focus: Option<BlockId>,
+    /// Per-row inputs computed once per frame, read by the list's row renderer.
+    row_plans: Vec<RowPlan>,
 }
+
+/// What a block row needs besides the block itself, computed in one pass over the document.
+#[derive(Clone, Default)]
+pub(super) struct RowPlan {
+    list_number: usize,
+    code_entry: Option<(usize, notes_runner::CodeBlock)>,
+    compact: bool,
+    annotations: Vec<BlockAnnotation>,
+}
+
+/// Rows rendered beyond the viewport so scrolling doesn't pop in blank space.
+const LIST_OVERDRAW: f32 = 800.0;
 
 const SLASH_MENU_MAX_HEIGHT: f32 = 320.0;
 
@@ -561,6 +584,10 @@ impl BlockEditorState {
             input_placeholder: "",
             images: std::collections::HashMap::new(),
             image_resize: None,
+            list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(LIST_OVERDRAW)),
+            list_ids: Vec::new(),
+            list_focus: None,
+            row_plans: Vec::new(),
         }
     }
 
@@ -573,6 +600,10 @@ impl BlockEditorState {
         self.doc = doc;
         self.doc.ensure_non_empty();
         self.history.clear();
+        self.list.reset(0);
+        self.list_ids.clear();
+        self.list_focus = None;
+        self.row_plans.clear();
         self.typing = None;
         self.selected_blocks.clear();
         self.selection_anchor = None;
@@ -681,6 +712,75 @@ fn context_slot(line: usize, block_id: BlockId) -> AnnotationRow {
         is_loading: false,
         context_block: Some(block_id),
     }
+}
+
+/// Row inputs for every block in one pass: list numbers, executable code entries, compact
+/// list spacing and the calculation pills of each block's lines. Replaces per-row scans of
+/// all spans and all annotations (quadratic in the note's length).
+fn plan_rows(
+    doc: &BlockDocument,
+    projection: &notes_domain::MarkdownProjection,
+    annotations: &[AnnotationRow],
+    rendered_code_blocks: &[notes_runner::CodeBlock],
+    code_blocks: &[notes_runner::CodeBlock],
+) -> Vec<RowPlan> {
+    let spans: std::collections::HashMap<BlockId, &notes_domain::BlockLineSpan> = projection
+        .spans
+        .iter()
+        .map(|span| (span.block_id, span))
+        .collect();
+    // Spans are in document order and don't overlap, so each annotation's line maps to at
+    // most one span by binary search on the span starts.
+    let mut ordered: Vec<&notes_domain::BlockLineSpan> = projection.spans.iter().collect();
+    ordered.sort_by_key(|span| span.lines.start);
+    let mut by_block: std::collections::HashMap<BlockId, Vec<BlockAnnotation>> =
+        std::collections::HashMap::new();
+    for row in annotations {
+        let at = ordered.partition_point(|span| span.lines.start <= row.line);
+        if let Some(span) = at.checked_sub(1).map(|i| ordered[i])
+            && span.lines.contains(&row.line)
+        {
+            by_block
+                .entry(span.block_id)
+                .or_default()
+                .push((row.line - span.lines.start, row.clone()));
+        }
+    }
+
+    let mut numbered_counters: Vec<usize> = vec![0; 8];
+    let mut plans = Vec::with_capacity(doc.blocks.len());
+    for (index, block) in doc.blocks.iter().enumerate() {
+        if !matches!(block.kind, BlockKind::NumberedList { .. }) {
+            numbered_counters.fill(0);
+        }
+        let list_number = match &block.kind {
+            BlockKind::NumberedList { indent, .. } => {
+                let lvl = (*indent as usize).min(7);
+                numbered_counters[lvl] += 1;
+                for lower in &mut numbered_counters[lvl + 1..] {
+                    *lower = 0;
+                }
+                numbered_counters[lvl]
+            }
+            _ => 0,
+        };
+        let span = spans.get(&block.id).copied();
+        let code_entry = if matches!(block.kind, BlockKind::Code { .. }) {
+            span.and_then(|span| executable_for_block(rendered_code_blocks, code_blocks, span))
+        } else {
+            None
+        };
+        let compact = is_list_block(block) && index > 0 && is_list_block(&doc.blocks[index - 1]);
+        plans.push(RowPlan {
+            list_number,
+            code_entry,
+            compact,
+            annotations: span
+                .and_then(|_| by_block.remove(&block.id))
+                .unwrap_or_default(),
+        });
+    }
+    plans
 }
 
 /// Converts a slice of `TextRun`s into a GPUI `StyledText` with native highlights
@@ -1212,6 +1312,7 @@ impl Editor {
             input.focus(window, cx);
         });
         self.blocks.syncing_input = false;
+        self.reveal_block(id);
         cx.notify();
     }
 
@@ -3075,67 +3176,80 @@ impl Editor {
             && !self.blocks.selected_blocks.is_empty())
         .then(|| self.render_block_selection_bar(cx));
 
-        let blocks_snapshot: Vec<Block> = self.blocks.doc.blocks.clone();
-        let mut numbered_counters: Vec<usize> = vec![0; 8];
-        let mut block_elements: Vec<AnyElement> = Vec::with_capacity(blocks_snapshot.len());
-
-        for (index, block) in blocks_snapshot.iter().enumerate() {
-            if !matches!(block.kind, BlockKind::NumberedList { .. }) {
-                numbered_counters.fill(0);
-            }
-            let list_number = match &block.kind {
-                BlockKind::NumberedList { indent, .. } => {
-                    let lvl = (*indent as usize).min(7);
-                    numbered_counters[lvl] += 1;
-                    for lower in &mut numbered_counters[lvl + 1..] {
-                        *lower = 0;
-                    }
-                    numbered_counters[lvl]
-                }
-                _ => 0,
-            };
-
-            let code_entry = if matches!(block.kind, BlockKind::Code { .. }) {
-                projection.span_for_block(block.id).and_then(|span| {
-                    executable_for_block(&rendered_code_blocks, &code_blocks, span)
-                })
-            } else {
-                None
-            };
-            let compact =
-                is_list_block(block) && index > 0 && is_list_block(&blocks_snapshot[index - 1]);
-
-            let span = projection.span_for_block(block.id);
-            let mut block_annotations: Vec<_> = span
-                .map(|span| {
-                    annotations
-                        .iter()
-                        .filter(|row| span.lines.contains(&row.line))
-                        .map(|row| (row.line - span.lines.start, row.clone()))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+        self.blocks.row_plans = plan_rows(
+            &self.blocks.doc,
+            &projection,
+            &annotations,
+            &rendered_code_blocks,
+            &code_blocks,
+        );
+        for (index, block) in self.blocks.doc.blocks.iter().enumerate() {
             if self.has_context_pills(block.id) {
                 // Context pills ride on the block's last line, after any calculation pill.
-                let (global, local) = span
+                let (global, local) = projection
+                    .span_for_block(block.id)
                     .filter(|span| !span.lines.is_empty())
                     .map_or((0, 0), |span| (span.lines.end - 1, span.lines.len() - 1));
-                block_annotations.push((local, context_slot(global, block.id)));
+                self.blocks.row_plans[index]
+                    .annotations
+                    .push((local, context_slot(global, block.id)));
             }
+        }
+        self.sync_block_list(cx);
 
-            let row_el = self.render_block_row(
-                index,
-                block,
-                list_number,
-                code_entry,
-                block_annotations,
-                compact,
+        let collapsed_or_floating = match self.effective_lens_mode() {
+            Some(inline::LensMode::Collapsed) => self.render_collapsed_view(window, cx),
+            Some(inline::LensMode::Floating) => self.render_floating_view(
+                editor_width,
+                (px(self.content_pad_x), px(64.0), px(24.0)),
                 window,
                 cx,
-            );
-            block_elements.push(row_el);
-        }
+            ),
+            _ => None,
+        };
+        // Fill the pane edge to edge with padding that scales with its width, so blocks never
+        // touch the borders on narrow windows and don't float in empty space on wide ones.
+        self.content_pad_x = content_pad_x(editor_width);
+        let suggestion_strip = self.render_suggestion_strip(cx);
 
+        div()
+            .id("block-editor-root")
+            .track_focus(&self.blocks.selection_focus)
+            .capture_any_mouse_up(cx.listener(|this, _, window, cx| {
+                this.release_pointer_drag(window, cx);
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.release_pointer_drag(window, cx)),
+            )
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_block_key_down(event, window, cx);
+            }))
+            .when_some(suggestion_strip, |col, strip| col.child(strip))
+            .child(
+                list(
+                    self.blocks.list.clone(),
+                    cx.processor(|this, ix, window, cx| this.render_list_item(ix, window, cx)),
+                )
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .pt_4()
+                .pb(px(96.)),
+            )
+            .when_some(block_selection_toolbar, |root, bar| root.child(bar))
+            .when_some(block_menu_popover, |root, menu| root.child(menu))
+            .when_some(collapsed_or_floating, |root, view| root.child(view))
+            .into_any_element()
+    }
+
+    /// The list's trailing item: the add-block button and the note's backlinks.
+    fn render_list_footer(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let add_bottom_btn = div()
             .id("block-add-bottom")
             .ml(px(48.))
@@ -3179,65 +3293,120 @@ impl Editor {
             .child("+ Click to add a block, or type '/' for commands");
 
         let backlinks = self.render_backlinks(cx);
-        let collapsed_or_floating = match self.effective_lens_mode() {
-            Some(inline::LensMode::Collapsed) => self.render_collapsed_view(window, cx),
-            Some(inline::LensMode::Floating) => self.render_floating_view(
-                editor_width,
-                (px(self.content_pad_x), px(64.0), px(24.0)),
-                window,
-                cx,
-            ),
-            _ => None,
-        };
-        // Fill the pane edge to edge with padding that scales with its width, so blocks never
-        // touch the borders on narrow windows and don't float in empty space on wide ones.
-        self.content_pad_x = content_pad_x(editor_width);
-        let suggestion_strip = self.render_suggestion_strip(cx);
-
         div()
-            .id("block-editor-root")
-            .track_focus(&self.blocks.selection_focus)
-            .capture_any_mouse_up(cx.listener(|this, _, window, cx| {
-                this.release_pointer_drag(window, cx);
-            }))
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.release_pointer_drag(window, cx)),
-            )
-            .relative()
-            .flex_1()
-            .min_h_0()
+            .w_full()
+            .px(px(self.content_pad_x))
             .flex()
             .flex_col()
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.handle_block_key_down(event, window, cx);
-            }))
-            .when_some(suggestion_strip, |col, strip| col.child(strip))
-            .child(
-                div()
-                    .id("block-editor-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.writing_scroll)
-                    .px(px(self.content_pad_x))
-                    .pt_4()
-                    .pb(px(96.))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .children(block_elements)
-                            .child(add_bottom_btn)
-                            .children(backlinks),
-                    ),
-            )
-            .when_some(block_selection_toolbar, |root, bar| root.child(bar))
-            .when_some(block_menu_popover, |root, menu| root.child(menu))
-            .when_some(collapsed_or_floating, |root, view| root.child(view))
+            .child(add_bottom_btn)
+            .children(backlinks)
             .into_any_element()
+    }
+
+    /// Renders one row of the virtualized block list (called only for rows near the viewport).
+    fn render_list_item(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(block) = self.blocks.doc.blocks.get(ix).cloned() else {
+            return self.render_list_footer(cx);
+        };
+        let plan = self.blocks.row_plans.get(ix).cloned().unwrap_or_default();
+        let row = self.render_block_row(
+            ix,
+            &block,
+            plan.list_number,
+            plan.code_entry,
+            plan.annotations,
+            plan.compact,
+            window,
+            cx,
+        );
+        div()
+            .w_full()
+            .min_w_0()
+            .px(px(self.content_pad_x))
+            .flex()
+            .flex_col()
+            .child(row)
+            .into_any_element()
+    }
+
+    /// Keeps the list state in step with the document: splices only the changed run of
+    /// rows (so cached heights and the scroll position survive edits) and keeps the focused
+    /// row rendered even when it is scrolled out of view.
+    fn sync_block_list(&mut self, cx: &mut Context<Self>) {
+        let state = &mut self.blocks;
+        let ids: Vec<BlockId> = state.doc.blocks.iter().map(|b| b.id).collect();
+        if state.list.item_count() != state.list_ids.len() + 1 {
+            state.list.reset(ids.len() + 1);
+            state.list_focus = None;
+        } else if state.list_ids != ids {
+            let old = &state.list_ids;
+            let prefix = old.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+            let room = old.len().min(ids.len()) - prefix;
+            let suffix = old
+                .iter()
+                .rev()
+                .zip(ids.iter().rev())
+                .take(room)
+                .take_while(|(a, b)| a == b)
+                .count();
+            state
+                .list
+                .splice(prefix..old.len() - suffix, ids.len() - prefix - suffix);
+            // A spliced focused row lost its focus handle; re-register it below.
+            if state
+                .list_focus
+                .and_then(|id| ids.iter().position(|b| *b == id))
+                .is_some_and(|ix| ix >= prefix && ix < ids.len() - suffix)
+            {
+                state.list_focus = None;
+            }
+        }
+        if state.list_focus != state.focused_block {
+            if let Some(ix) = state
+                .list_focus
+                .and_then(|id| ids.iter().position(|b| *b == id))
+            {
+                state.list.splice(ix..ix + 1, 1);
+            }
+            if let Some(ix) = state
+                .focused_block
+                .and_then(|id| ids.iter().position(|b| *b == id))
+            {
+                let handle = state.active_input.read(cx).focus_handle(cx);
+                state.list.splice_focusable(ix..ix + 1, [Some(handle)]);
+            }
+            state.list_focus = state.focused_block;
+        }
+        state.list_ids = ids;
+    }
+
+    /// Scrolls a block into view when keyboard navigation moves focus to a row that is not
+    /// on screen. Rows that are at least partly visible are left alone, so clicking inside a
+    /// tall block never jumps.
+    pub(super) fn reveal_block(&self, id: BlockId) {
+        let Some(ix) = self.blocks.doc.index_of(id) else {
+            return;
+        };
+        let list = &self.blocks.list;
+        let viewport = list.viewport_bounds();
+        match list.bounds_for_item(ix) {
+            Some(bounds)
+                if bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom() => {}
+            // Measured (near the viewport, e.g. ↑/↓ onto the next row): minimal scroll.
+            Some(_) => list.scroll_to_reveal_item(ix),
+            // Far rows have no measured height yet, so the minimal-scroll math can't place
+            // them: jump so the row starts the viewport.
+            None if ix <= list.logical_scroll_top().item_ix => list.scroll_to_reveal_item(ix),
+            None => list.scroll_to(gpui::ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            }),
+        }
     }
 
     fn render_inline_format_toolbar(

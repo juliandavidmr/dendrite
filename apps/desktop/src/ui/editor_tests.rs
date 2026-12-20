@@ -1081,3 +1081,68 @@ fn rest_refresh_stays_within_the_hourly_budget_and_due_facts_coalesce(cx: &mut T
         assert!(!editor.is_due("github_pr", now - ttl + 120_000, now));
     });
 }
+
+fn long_note(paragraphs: usize) -> String {
+    let mut md = String::from("# Long");
+    for i in 0..paragraphs {
+        md.push_str(&format!(
+            "\nParagraph {i} with enough words to wrap a little"
+        ));
+    }
+    md
+}
+
+#[gpui::test]
+fn long_notes_only_build_rows_near_the_viewport(cx: &mut TestAppContext) {
+    let md = long_note(400);
+    let (editor, cx, _) = setup(cx, &[md.as_str()]);
+    cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(700.)));
+    cx.run_until_parked();
+    let built = editor.read_with(cx, |editor, _| editor.blocks.text_layouts.borrow().len());
+    assert!(
+        built > 0 && built < 100,
+        "only rows around the viewport are rendered, got {built} of 401"
+    );
+}
+
+#[gpui::test]
+fn focused_row_keeps_typing_after_it_is_scrolled_out_of_view(cx: &mut TestAppContext) {
+    let md = long_note(400);
+    let (editor, cx, _) = setup(cx, &[md.as_str()]);
+    cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(700.)));
+    focus_block(&editor, cx, 1, 0);
+    editor.update(cx, |editor, cx| {
+        editor.blocks.list.scroll_to(gpui::ListOffset {
+            item_ix: 300,
+            offset_in_item: gpui::px(0.),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_input("x");
+    assert_eq!(
+        texts(&editor, cx)[1],
+        "xParagraph 0 with enough words to wrap a little"
+    );
+}
+
+#[gpui::test]
+fn focusing_an_offscreen_block_scrolls_it_into_view(cx: &mut TestAppContext) {
+    let md = long_note(400);
+    let (editor, cx, _) = setup(cx, &[md.as_str()]);
+    cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(700.)));
+    cx.run_until_parked();
+    focus_block(&editor, cx, 350, 0);
+    let visible = editor.read_with(cx, |editor, _| {
+        let list = &editor.blocks.list;
+        let viewport = list.viewport_bounds();
+        list.bounds_for_item(350)
+            .is_some_and(|b| b.bottom() > viewport.top() && b.top() < viewport.bottom())
+    });
+    assert!(visible, "the focused block is scrolled into view");
+    cx.simulate_input("y");
+    assert_eq!(
+        texts(&editor, cx)[350],
+        "yParagraph 349 with enough words to wrap a little"
+    );
+}
